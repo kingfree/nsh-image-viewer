@@ -1,14 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! nsh-image-viewer: the app's Rust UI (NSH Rust mode).
 //!
-//! Skeleton milestone: a window whose content is a GPU view filled by
-//! `siv_render::CanvasRenderer`, with a thin status line under it. The real
-//! viewer (file list, loader, settings, dialogs) grows from here.
+//! Wave 1 (application shell): the main window hosts the GPU canvas with the
+//! OSD drawn over its frame, the status bar, a placeholder settings panel,
+//! input → `AppAction` dispatch, and the platform plumbing (fullscreen,
+//! tray + close-to-tray, single instance, file dialog, i18n, theme).
+//! Viewer logic (file list, loader, settings, dialogs) arrives from the core
+//! role in later waves; see the `TODO(core)` markers.
 
 use nsh_base::theme;
+use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
-use nsh_gpu::GpuViewExt;
-use siv_render::{CanvasBridge, CanvasRenderer};
+
+use crate::canvas::CanvasBridge;
+use crate::state::AppState;
+
+// Upstream's locale files live at the repository root; rust-i18n resolves
+// the path against this crate's manifest dir (`app/`).
+rust_i18n::i18n!("../locales", fallback = "en");
+
+pub mod actions;
+mod canvas;
+pub mod i18n;
+pub mod keys;
+pub mod osd;
+mod platform;
+mod state;
+mod ui;
+
+pub use actions::AppAction;
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import.
 #[native_module("nsh-image-viewer/native")]
@@ -16,38 +37,62 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// The application's root component: the main window's content.
+/// The application's root component: the first window and its content on
+/// the desktops, the app's screen off them.
 #[component]
 pub fn App() -> impl IntoElement {
-    let bridge = CanvasBridge::new();
-    let canvas_bridge = bridge.clone();
+    // Resolve the system language before any text is built so the first
+    // render (initial status, window title, OSD) is already localized.
+    let initial_locale = i18n::apply_locale(i18n::system_locale());
+    let locale: Signal<&'static str> = signal(initial_locale);
+    let bridge = canvas::new_bridge();
 
-    let content = move || {
-        let renderer_bridge = canvas_bridge.clone();
-        view()
-            .flex_1()
-            .size_full()
-            .flex_col()
-            .bg(move || theme().background)
-            .text_color(move || theme().foreground)
-            .child(
-                gpu_view()
-                    .flex_1()
-                    .renderer(move || CanvasRenderer::new(renderer_bridge.clone())),
-            )
-            .child(
-                view()
-                    .h(px(24.0))
-                    .px(px(10.0))
-                    .items_center()
-                    .bg(move || theme().muted)
-                    .child(
-                        text("nsh-image-viewer")
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
-            )
+    let title_locale = locale.clone();
+    let title = move || {
+        let _ = title_locale.get();
+        rust_i18n::t!("app.title").into_owned()
     };
 
-    app_window().id("main").content(content)
+    // Close presses are intercepted (on_close_press) so the window can
+    // minimize to the tray instead of closing; `on_close_requested` decides.
+    let mut attributes = WindowAttributes::default();
+    attributes.min_size = Some(Some(size(px(640.0), px(400.0))));
+    attributes.close_on_press = Some(false);
+
+    app_window()
+        .id("main")
+        .title(title)
+        .attributes(attributes)
+        .content(move || app_content(locale.clone(), bridge.clone()))
+}
+
+/// Builds the main window's content. Runs once while the window is built;
+/// `current_window()` here is the main window's ref.
+fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoElement {
+    let window = nsh_core::element::desktop::current_window();
+    let root_ref = element_ref();
+    let state = AppState::new(window, bridge, root_ref, locale);
+
+    // Startup language (system → shipped locale) and theme.
+    state.apply_initial_preferences();
+    // Focus, window hooks, tray, single-instance / open-files listeners.
+    platform::install(&state);
+
+    let s_key = state.clone();
+    view()
+        .flex_1()
+        .size_full()
+        .flex_col()
+        .bg(move || theme().background)
+        .text_color(move || theme().foreground)
+        // The root is a keyboard focus stop and captures every key, so the
+        // platform defaults (F11, Ctrl+Q, Tab traversal) do not fire and the
+        // key table sees them. Alt+F4 is never capturable and reaches
+        // `on_close_press` instead.
+        .focusable(true)
+        .element_ref(&root_ref)
+        .capture_keys(KeyCapture::All)
+        .on_key_down(move |event: &KeyEvent| s_key.on_key_event(event))
+        .child(ui::canvas_area(&state))
+        .child(ui::status_bar(&state))
 }

@@ -11,6 +11,7 @@ nsh-base.workspace = true
 nsh-gpu.workspace = true
 env_logger = "0.11"
 log = "0.4"
+rust-i18n = "4"
 siv-render = { path = "../crates/siv-render" }
 siv-ui = { path = "../crates/siv-ui" }
 
