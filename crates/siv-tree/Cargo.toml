@@ -1,0 +1,16 @@
+# nsh-image-viewer — headless directory-tree model for the embedded sidebar / detached tree window.
+# GPL-3.0-only (see LICENSE). Upstream: https://github.com/z16166/SimpleImageViewer
+[package]
+name = "siv-tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# siv-core's library crate is named `simple_image_viewer`; rename the dependency so
+# this crate reads `siv_core::...` (the workspace role name).
+siv_core = { package = "siv-core", path = "../siv-core" }
+crossbeam-channel = "0.5"
+parking_lot = "0.13"
+log = "0.4"
