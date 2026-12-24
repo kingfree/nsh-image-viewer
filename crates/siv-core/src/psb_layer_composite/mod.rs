@@ -324,6 +324,53 @@ pub(crate) fn composite_layers_with_visibility_from_info(
     })
 }
 
+// ── Viewer layer probe (nsh-image-viewer) ─────────────────────────────────
+
+/// nsh-image-viewer: lightweight PSD/PSB header + layer-stack probe for the viewer's
+/// `PsdInfo` snapshot (no pixel decode). Counts non-divider layer records and the
+/// strict-visibility drawable subset using the compositor's own parser/visibility rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsdLayerProbe {
+    /// Raw layer records including group section dividers.
+    pub layer_records: usize,
+    /// Non-divider layers (leaf layers and group folder records).
+    pub layers: usize,
+    /// Strict-visibility layers with non-empty bounds and non-zero opacity.
+    pub visible_layers: usize,
+    pub color_mode: u16,
+    pub depth: u16,
+    pub width: u32,
+    pub height: u32,
+    pub is_psb: bool,
+}
+
+/// nsh-image-viewer: public probe used by siv-viewer (worker thread) to fill `PsdInfo`.
+pub fn probe_psd_layers(bytes: &[u8]) -> Result<PsdLayerProbe, String> {
+    let info = parse_layer_records(bytes)?;
+    let visible = compute_effective_visibility(&info.records);
+    let mut layers = 0usize;
+    let mut visible_layers = 0usize;
+    for (record, &is_visible) in info.records.iter().zip(visible.iter()) {
+        if record.is_section_divider {
+            continue;
+        }
+        layers += 1;
+        if is_visible && !record.is_empty_bounds() && record.opacity > 0 {
+            visible_layers += 1;
+        }
+    }
+    Ok(PsdLayerProbe {
+        layer_records: info.records.len(),
+        layers,
+        visible_layers,
+        color_mode: info.color_mode,
+        depth: info.depth,
+        width: info.width,
+        height: info.height,
+        is_psb: info.is_psb,
+    })
+}
+
 fn allocate_composite_canvas(len: usize, color_mode: u16) -> Vec<u8> {
     let mut canvas = vec![0u8; len];
     clear_composite_canvas(&mut canvas, color_mode);

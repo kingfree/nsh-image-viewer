@@ -20,17 +20,20 @@ const ISO_MULTI_CHANNEL_FLAG: u8 = 1 << 7;
 const ISO_BACKWARD_DIRECTION_FLAG: u8 = 1 << 2;
 const ISO_COMMON_DENOMINATOR_FLAG: u8 = 1 << 3;
 
+// nsh-image-viewer: public (fields too) so siv-viewer can build
+// `siv_render::GainMapComposeJob` from `IsoGainMapGpuSource::metadata`. The struct already
+// appears in the public `HdrGainMapMetadata::iso_deferred` API.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct GainMapMetadata {
-    pub(crate) gain_map_min: [f32; 3],
-    pub(crate) gain_map_max: [f32; 3],
-    pub(crate) gamma: [f32; 3],
-    pub(crate) offset_sdr: [f32; 3],
-    pub(crate) offset_hdr: [f32; 3],
-    pub(crate) hdr_capacity_min: f32,
-    pub(crate) hdr_capacity_max: f32,
+pub struct GainMapMetadata {
+    pub gain_map_min: [f32; 3],
+    pub gain_map_max: [f32; 3],
+    pub gamma: [f32; 3],
+    pub offset_sdr: [f32; 3],
+    pub offset_hdr: [f32; 3],
+    pub hdr_capacity_min: f32,
+    pub hdr_capacity_max: f32,
     /// ISO `ISO_BACKWARD_DIRECTION_FLAG` or Adobe `hdrgm:BaseRenditionIsHDR=True`: primary stores HDR base.
-    pub(crate) backward_direction: bool,
+    pub backward_direction: bool,
 }
 
 pub(crate) fn iso_gain_map_metadata(payload: &[u8]) -> Option<Result<GainMapMetadata, String>> {

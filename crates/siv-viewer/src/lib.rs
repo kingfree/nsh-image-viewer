@@ -18,6 +18,7 @@ mod core;
 mod gate;
 mod geometry;
 mod hdr;
+mod jobs;
 mod preload;
 mod sink;
 mod slideshow;
@@ -46,6 +47,9 @@ pub use hdr::{
     HdrSummary, ToneMapState, build_hdr_plane, color_space_label, hdr_summary_from_metadata,
     is_sdr_grade_for_display, transfer_label,
 };
+pub use jobs::{
+    DeferredHdrJob, build_gain_map_job, build_raw_demosaic_job, deferred_hdr_job,
+};
 pub use preload::{
     CACHE_SLOTS, PREFETCH_WINDOW_DISTANCE, PrefetchCacheRetention, PrefetchEvictReason,
     PrefetchRetainReason, PreloadBudgetDecision, PreloadBudgets, decide_preload_for_budget,
@@ -58,10 +62,10 @@ pub use slideshow::{
     AutoSwitchStep, SetSlideshow, SlideshowState, auto_switch_step, shuffle_order,
 };
 pub use snapshot::{
-    AnimationInfo, AssetQuality, LoadingInfo, LoadingStage, PixelDepth, SlideshowInfo,
-    ViewerSnapshot,
+    AnimationInfo, AssetQuality, ImageMode, LoadingInfo, LoadingStage, PixelDepth, PsdBlendPath,
+    PsdInfo, RawDemosaicPath, RawInfo, RawRenderKind, SlideshowInfo, ViewerSnapshot,
 };
-pub use tiles::{TileState, visible_tiles};
+pub use tiles::{TilePixelSource, TileState, visible_tiles};
 pub use transition::{
     TRANSITION_GRACE, TRANSITION_MS_MAX, TRANSITION_MS_MIN, TransitionInfo, TransitionPhase,
     TransitionState, clamp_transition_ms, core_transition_style, navigation_is_forward,
@@ -70,9 +74,13 @@ pub use transition::{
 
 /// Re-export of the renderer's plain-data types the app needs alongside the controller.
 pub use siv_render::{
-    CanvasBridge, HdrColorSpace, HdrImageUpload, HdrReference, HdrTransfer, ImageId, ImageUpload,
-    RenderCmd, ScaleMode, Scene, TileUpload, ToneMapSettings, TransitionStart, TransitionStyle,
+    CanvasBridge, GainMapComposeJob, GpuJob, GpuJobKind, HdrColorSpace, HdrImageUpload,
+    HdrReference, HdrTransfer, ImageId, ImageUpload, PsdBlendLayer, PsdLayerBlendJob,
+    RawDemosaicJob, RenderCmd, ScaleMode, Scene, TileUpload, ToneMapSettings, TransitionStart,
+    TransitionStyle,
 };
+/// Pixel-inspector types re-exported from `siv-extras`.
+pub use siv_extras::pixel::{Pixel, PixelSource, RgbaImageSource, SharedPixelSource};
 /// Re-export of the core settings enums accepted by [`ViewerCommand`].
 pub use siv_core::settings::{
     HdrGainMapSdrDisplayMode, PsdHiddenLayerStrategy, RawDemosaicMode, Settings,

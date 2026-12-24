@@ -213,6 +213,44 @@ impl ViewState {
         true
     }
 
+    /// Zoom about a screen point (physical pixels from the canvas top-left), keeping the
+    /// image point under the pointer fixed: multiplies the zoom factor by `factor` (clamped
+    /// like [`Self::zoom_by`]) and adjusts the pan with upstream's
+    /// `zoom_pan_offset_for_screen_point`: `pan' = d·(1 − ratio) + pan·ratio` where `d` is the
+    /// pointer relative to the canvas centre in logical points and `ratio = new/old zoom`.
+    /// Non-finite / non-positive factors or pointers are ignored. Returns whether zoom changed.
+    pub fn zoom_at(
+        &mut self,
+        factor: f32,
+        pointer_px: [f32; 2],
+        res: Option<[u32; 2]>,
+        canvas: CanvasMetrics,
+    ) -> bool {
+        if !factor.is_finite()
+            || factor <= 0.0
+            || !pointer_px[0].is_finite()
+            || !pointer_px[1].is_finite()
+        {
+            return false;
+        }
+        let old_zoom = self.zoom_factor;
+        let upper = self.max_zoom_factor(res, canvas).max(ZOOM_FACTOR_MIN);
+        let new_zoom = (old_zoom * factor).clamp(ZOOM_FACTOR_MIN, upper);
+        if (new_zoom - old_zoom).abs() <= f32::EPSILON {
+            return false;
+        }
+        let ratio = new_zoom / old_zoom;
+        let scale = canvas.scale();
+        let dx = pointer_px[0] / scale - canvas.logical_width() * 0.5;
+        let dy = pointer_px[1] / scale - canvas.logical_height() * 0.5;
+        self.pan = [
+            dx * (1.0 - ratio) + self.pan[0] * ratio,
+            dy * (1.0 - ratio) + self.pan[1] * ratio,
+        ];
+        self.zoom_factor = new_zoom;
+        true
+    }
+
     /// Rotate 90° and keep the canvas point under the image centre fixed (upstream
     /// `apply_rotation_with_tracking`): pan rotates with the image and is rescaled when the
     /// fit scale changes (aspect swap or canvas resize).
@@ -361,6 +399,104 @@ mod tests {
         assert_eq!(view.rotation, 0);
         assert!((view.pan[0] - 30.0).abs() < 1e-4);
         assert!((view.pan[1] - (-10.0)).abs() < 1e-4);
+    }
+
+    /// Fraction of the (unrotated) image under physical canvas point `p` for a layout.
+    fn image_fraction_under(layout: &siv_render::PlaneLayout, p: Vec2) -> (f32, f32) {
+        let d = p - layout.pivot;
+        // Inverse of the clockwise quarter-turn rotation applied by the renderer; the
+        // unrotated plane is in canvas-absolute coordinates, so add the pivot back.
+        let inv = match layout.rotation_steps.rem_euclid(4) {
+            0 => d,
+            1 => Vec2::new(d.y, -d.x),
+            2 => Vec2::new(-d.x, -d.y),
+            _ => Vec2::new(-d.y, d.x),
+        };
+        let point = layout.pivot + inv;
+        let rect = layout.unrotated_dest;
+        (
+            (point.x - rect.min.x) / rect.width(),
+            (point.y - rect.min.y) / (rect.max.y - rect.min.y),
+        )
+    }
+
+    fn fraction_at(view: &ViewState, res: [u32; 2], canvas: CanvasMetrics, p: [f32; 2]) -> (f32, f32) {
+        let layout = siv_render::compute_plane_layout(
+            Vec2::new(res[0] as f32, res[1] as f32),
+            view.rotation,
+            view.scale_mode,
+            view.zoom_factor,
+            view.pan,
+            canvas.canvas_px(),
+            canvas.scale(),
+        )
+        .expect("layout");
+        image_fraction_under(&layout, Vec2::new(p[0], p[1]))
+    }
+
+    #[test]
+    fn zoom_at_keeps_the_image_point_under_the_pointer() {
+        let res = [1600, 900];
+        let canvas = CanvasMetrics::new(800, 600, 1.0);
+        let pointer = [560.0, 140.0]; // away from the centre
+        let before = fraction_at(&ViewState::default(), res, canvas, pointer);
+        // FitToWindow, centre-ish pointer: zoom in 2x.
+        let mut view = ViewState::default();
+        view.pan = [20.0, -12.0];
+        let before_pan = fraction_at(&view, res, canvas, pointer);
+        assert!(view.zoom_at(2.0, pointer, Some(res), canvas));
+        assert!((view.zoom_factor - 2.0).abs() < 1e-5);
+        let after = fraction_at(&view, res, canvas, pointer);
+        assert!((before_pan.0 - after.0).abs() < 1e-3, "u: {before_pan:?} vs {after:?}");
+        assert!((before_pan.1 - after.1).abs() < 1e-3, "v: {before_pan:?} vs {after:?}");
+        // Zooming out about the same pointer stays invariant too.
+        let before_out = fraction_at(&view, res, canvas, pointer);
+        assert!(view.zoom_at(0.5, pointer, Some(res), canvas));
+        let after_out = fraction_at(&view, res, canvas, pointer);
+        assert!((before_out.0 - after_out.0).abs() < 1e-3);
+        assert!((before_out.1 - after_out.1).abs() < 1e-3);
+
+        // OriginalSize + rotation: invariant under the same rule.
+        let mut orig = ViewState {
+            scale_mode: ScaleMode::OriginalSize,
+            zoom_factor: 1.0,
+            pan: [0.0, 0.0],
+            rotation: 1,
+        };
+        let p2 = [610.0, 330.0];
+        let f0 = fraction_at(&orig, res, canvas, p2);
+        assert!(orig.zoom_at(1.7, p2, Some(res), canvas));
+        let f1 = fraction_at(&orig, res, canvas, p2);
+        assert!((f0.0 - f1.0).abs() < 1e-3, "{f0:?} vs {f1:?}");
+        assert!((f0.1 - f1.1).abs() < 1e-3, "{f0:?} vs {f1:?}");
+
+        // HiDPI: pointer is in physical pixels; invariant still holds.
+        let hidpi = CanvasMetrics::new(1600, 1200, 2.0);
+        let php = [900.0, 500.0];
+        let mut hv = ViewState::default();
+        let h0 = fraction_at(&hv, res, hidpi, php);
+        assert!(hv.zoom_at(1.5, php, Some(res), hidpi));
+        let h1 = fraction_at(&hv, res, hidpi, php);
+        assert!((h0.0 - h1.0).abs() < 1e-3);
+        assert!((h0.1 - h1.1).abs() < 1e-3);
+
+        // Clamped zoom still keeps the pointer invariant (uses the actual ratio).
+        let mut clamped = ViewState::default();
+        let res_small = [1600, 1200]; // fit 0.5 → max zoom factor 40
+        let c0 = fraction_at(&clamped, res_small, canvas, pointer);
+        assert!(clamped.zoom_at(1000.0, pointer, Some(res_small), canvas));
+        assert!((clamped.zoom_factor - 40.0).abs() < 1e-3);
+        let c1 = fraction_at(&clamped, res_small, canvas, pointer);
+        assert!((c0.0 - c1.0).abs() < 1e-2, "{c0:?} vs {c1:?}");
+        assert!((c0.1 - c1.1).abs() < 1e-2, "{c0:?} vs {c1:?}");
+
+        // Invalid input is ignored.
+        let mut bad = ViewState::default();
+        assert!(!bad.zoom_at(f32::NAN, pointer, Some(res), canvas));
+        assert!(!bad.zoom_at(2.0, [f32::INFINITY, 0.0], Some(res), canvas));
+        assert!(!bad.zoom_at(0.0, pointer, Some(res), canvas));
+        assert_eq!(bad, ViewState::default());
+        let _ = before;
     }
 
     #[test]

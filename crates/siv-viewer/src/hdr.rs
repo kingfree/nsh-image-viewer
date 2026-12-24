@@ -107,6 +107,9 @@ pub struct HdrSummary {
     /// The decode produced HDR data the viewer cannot show yet (deferred gain map / RAW GPU
     /// compose, HDR tiles) so the SDR fallback is displayed instead.
     pub deferred: bool,
+    /// A GPU compose job (`GpuJob::RawDemosaic` / `GainMapCompose`) is queued/uploading; the
+    /// SDR fallback is shown until `job_done` registers the HDR plane.
+    pub compose_pending: bool,
     /// Content peak luminance in nits (max-CLL, else mastering peak), when known.
     pub peak_nits: Option<f32>,
     pub transfer: Option<&'static str>,
@@ -118,6 +121,7 @@ impl HdrSummary {
         Self {
             plane_active: false,
             deferred: false,
+            compose_pending: false,
             peak_nits: None,
             transfer: None,
             color_space: None,
@@ -238,6 +242,7 @@ pub fn hdr_summary_from_metadata(metadata: &HdrImageMetadata, deferred: bool) ->
     HdrSummary {
         plane_active: false,
         deferred,
+        compose_pending: false,
         peak_nits: peak_nits(metadata),
         transfer: Some(transfer_label(metadata.transfer_function)),
         color_space: Some(color_space_label(space)),
@@ -262,6 +267,7 @@ pub fn build_hdr_plane(hdr: &HdrImageBuffer) -> Option<HdrPlane> {
     let summary = HdrSummary {
         plane_active: true,
         deferred: false,
+        compose_pending: false,
         peak_nits: peak_nits(&hdr.metadata),
         transfer: Some(transfer_label(transfer)),
         color_space: Some(color_space_label(space)),
@@ -288,6 +294,11 @@ pub struct HdrInfo {
     /// The current image carries HDR data that is not shown (deferred compose / HDR tiles);
     /// its SDR fallback is displayed.
     pub deferred: bool,
+    /// A GPU compose job for the current image is queued/uploading (RAW demosaic or ISO
+    /// gain-map compose); `active` turns true when `job_done` arrives.
+    pub compose_pending: bool,
+    /// `job_failed` reason of the current image's GPU compose job, if it failed.
+    pub compose_error: Option<String>,
     pub exposure_ev: f32,
     pub sdr_white_nits: f32,
     pub max_display_nits: f32,
@@ -303,6 +314,8 @@ impl HdrInfo {
             output_mode: HdrOutputMode::SdrToneMapped,
             active: false,
             deferred: false,
+            compose_pending: false,
+            compose_error: None,
             exposure_ev: tone.exposure_ev,
             sdr_white_nits: tone.sdr_white_nits,
             max_display_nits: tone.max_display_nits,
@@ -318,9 +331,16 @@ impl HdrInfo {
         };
         self.active = summary.plane_active;
         self.deferred = summary.deferred;
+        self.compose_pending = summary.compose_pending;
         self.peak_nits = summary.peak_nits;
         self.transfer = summary.transfer;
         self.color_space = summary.color_space;
+        self
+    }
+
+    /// Attach the GPU compose job failure reason (if any).
+    pub fn with_job_error(mut self, error: Option<String>) -> Self {
+        self.compose_error = error;
         self
     }
 }

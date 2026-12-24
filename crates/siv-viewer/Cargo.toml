@@ -12,6 +12,8 @@ publish = false
 # this crate reads `siv_core::...` (the workspace role name).
 siv_core = { package = "siv-core", path = "../siv-core" }
 siv_render = { package = "siv-render", path = "../siv-render" }
+# nsh-image-viewer: pixel-inspector source types + EXIF rows for RAW camera metadata.
+siv_extras = { package = "siv-extras", path = "../siv-extras" }
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
 log = "0.4"

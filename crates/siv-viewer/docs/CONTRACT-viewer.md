@@ -1,6 +1,7 @@
 # Viewer controller contract (`siv-viewer` ↔ app)
 
-Status: round 1 (headless controller). GPL-3.0-only.
+Status: round 2 (headless controller: pixel source, RAW HQ/GPU demosaic, PSD info, ISO gain-map
+compose job, `ZoomAt`, `RemoveFile`/`FilesChanged`, snapshot additions). GPL-3.0-only.
 
 `crates/siv-viewer` is the headless port of upstream's non-UI app logic
 (`src/app/image_management/**`, `src/app/input/actions.rs`, `src/app/preload.rs`, the state parts of
@@ -19,7 +20,8 @@ renderer owns the actual uploads/animation (see `docs/CONTRACT-render.md`).
 | Engine thread (app task) | `ViewerCore::new`, `handle`, `pump`, `snapshot`. Cheap, non-blocking: no decoding, no image file reads, no GPU work. |
 | Scanner pool (`siv_core::scanner`) | Directory walk; sends `ScanMessage::Batch/Done` to the controller and calls `ViewerConfig::wake`. |
 | Loader pools (`siv_core::loader::ImageLoader`) | Decoding, HQ refinement, tile extraction; sends `LoaderOutput` to the controller and calls `wake` (through `ImageLoader::set_output_wake`, a minimal public wrapper added in siv-core). |
-| NSH render thread | Drains `CanvasBridge` → `RenderCmd`s, uploads textures within its per-frame budget, draws, emits events. |
+| Metadata probe threads (`siv-viewer-meta`, short-lived) | EXIF camera rows for RAW files and the PSD header + layer probe for Photoshop documents; results return through an internal channel drained by `pump()`. |
+| NSH render thread | Drains `CanvasBridge` → `RenderCmd`s, uploads textures within its per-frame budget, runs GPU compute jobs (`SubmitJob`), draws, emits events (`job_done` / `job_failed` / `transition_end` / `renderer_ready`). |
 
 `ViewerCore` is `Send` and meant to live behind a mutex in the engine thread's state. The GPU view's
 `on_native_event` forwards renderer events as `ViewerCommand::RendererEvent`.
@@ -75,8 +77,12 @@ upstream `src/app/input/actions.rs`, `src/app/input/wheel.rs` and `src/app/image
 | `Refresh` | Rescans the current folder. During the scan navigation is ignored and the current image/view stay; at `Done` the list is replaced, state is remapped by path, the current file (anchor) and view transform (zoom/pan/rotation/scale mode) are kept; if the anchor vanished it starts at index 0 with a reset view; if the list became empty, caches/GPU images are cleared. |
 | `Next` / `Prev` | Wrap around; ignored during a refresh scan, when empty, or when only one file. |
 | `First` / `Last` / `Goto(usize)` | 0-based index; out of range ignored; same index ignored. |
+| `SelectIndex(usize)` | Alias of `Goto`. |
+| `RemoveFile(PathBuf)` | Delete/cut hook: drops the file from the list and remaps assets/keyed state by path (removed asset → `DropImage`, pinned transition assets follow the orphan rule; any transition is cancelled first). Non-current removal keeps the current file and view; removing the current file advances to the next file (previous when the last file was removed) with a reset view; removing the last remaining file clears caches/GPU images (`ClearImages`) and shows the background. Unknown paths are ignored. |
+| `FilesChanged` | Delete/cut follow-up after external file changes: clears failed-load marks and the current error, then requests the current image / neighbours again (no folder rescan — use `Refresh` for that). |
 | `ZoomIn` / `ZoomOut` | Multiply zoom factor by ×1.1 / ÷1.1, clamped to `[ZOOM_FACTOR_MIN, max_zoom_factor(mode)]`. |
 | `ZoomBy(factor)` | Same clamp; non-finite / ≤ 0 ignored. |
+| `ZoomAt { factor, pointer: [f32; 2] }` | Zoom about a screen point in **physical pixels** from the canvas top-left: multiplies the zoom factor by `factor` (same clamp) and adjusts the pan so the image point under the pointer stays fixed (upstream `zoom_at_mouse`: `pan' = d·(1 − ratio) + pan·ratio`, `d` = pointer − canvas centre in logical points, `ratio = new/old zoom`). Works in both scale modes and with rotation; invalid input ignored. |
 | `ResetZoom` | zoom = 1, pan = 0 (keeps scale mode). |
 | `ToggleScaleMode` / `SetScaleMode(mode)` | Switches FitToWindow ↔ OriginalSize, resets zoom/pan, keeps rotation. Mirrors `settings.scale_mode`. |
 | `PanBy([dx,dy])` / `PanTo([x,y])` | Logical points from the canvas centre (+x right, +y down). |
@@ -131,10 +137,13 @@ Plain data, cheap clone; no timers inside. Fields:
   - `Scanning`: no files yet and a scan is running; `Loading`: current load in flight, no asset yet;
   - `Preview`: a preview asset is shown and/or a refinement is pending (`refining`);
   - `Ready`: full asset installed; `Failed`: current load failed (text in `error`).
-- `hdr: HdrInfo { output_mode, active, deferred, exposure_ev, sdr_white_nits, max_display_nits, peak_nits, transfer, color_space }`.
-  `output_mode` is always `HdrOutputMode::SdrToneMapped` this round (native HDR false). `active` =
-  current image has an HDR float plane uploaded; `deferred` = HDR data present but not displayable
-  (deferred gain map / RAW GPU compose / HDR tiles) and the SDR fallback is shown.
+- `hdr: HdrInfo { output_mode, active, deferred, compose_pending, compose_error, exposure_ev,
+  sdr_white_nits, max_display_nits, peak_nits, transfer, color_space }`.
+  `output_mode` is always `HdrOutputMode::SdrToneMapped` (native HDR false). `active` = current image
+  has a live HDR float plane (uploaded, or produced by a completed GPU job); `deferred` = HDR data
+  present but not shown yet (GPU compose pending/failed, deferred Apple HEIC / unsupported compose,
+  HDR tiles) and the SDR fallback is displayed; `compose_pending` = a RAW demosaic / gain-map compose
+  job is queued or uploading; `compose_error` = `job_failed` reason for the current image.
 - `animation: Option<AnimationInfo { frame, frame_count, delay_ms, playing }>` — only for multi-frame
   animations.
 - `slideshow: SlideshowInfo { enabled, paused, interval_ms, random, loop_enabled, order_ready }`.
@@ -142,6 +151,51 @@ Plain data, cheap clone; no timers inside. Fields:
 - `scanning: bool`, `refresh_scanning: bool`, `preload_enabled: bool`.
 - `cached_assets: usize`, `cached_bytes: usize` (accounted CPU/GPU payload bytes of installed assets).
 - `error: Option<String>` — current load/decode error text.
+- `file_size: Option<u64>`, `file_modified_unix: Option<i64>` — from the scanner (`file_size` is
+  `None` when unknown, e.g. right after `OpenFile` before its parent scan finishes).
+- `image_mode: Option<ImageMode>` — `Static`, `Hdr` (static asset with an HDR summary: uploaded plane
+  or GPU job completed/pending), `Tiled`, `Animated`; `None` without an asset. (`HdrTiled` maps to
+  `Tiled` with `hdr.deferred = true`; `HdrAnimated` maps to `Animated` with HDR info.)
+- `pixel_source_available: bool` — see "Pixel inspector source".
+- `raw_info: Option<RawInfo>` — RAW diagnostics when the current asset came from a RAW load
+  (`LoaderOutput::Image` or `Preview` with `RawOsdInfo`):
+  `{ camera, iso, exposure_time, aperture, focal_length, sensor_size: Option<[u32;2]>,
+  embedded_preview, output_size, render_kind: RawRenderKind::{Embedded, HqBootstrap, FullDevelop},
+  demosaic_path: RawDemosaicPath::{Embedded, Cpu, GpuPending, Gpu, GpuFailedFallbackCpu},
+  cpu_demosaic_ms, gpu_extract_ms, gpu_demosaic_ms, load_ms, gpu_job_pending, gpu_job_error }`.
+  Camera/ISO/exposure/aperture/focal length come from the background EXIF probe and stay `None`
+  when the file has no readable EXIF (or the container is not supported by the EXIF reader).
+- `psd_info: Option<PsdInfo>` — PSD/PSB diagnostics when the current asset has `PsdOsdInfo`:
+  `{ stage ("P1"|"P2"|"P2.5a"|"P2.5b"|"P3"), stage_detail ("flattened"|"strict"|"layer_comp"|
+  "max_bbox"|"max_bbox_force_open"|"show_all_layers"|"ir_thumb"), compat_reveal, comp_name,
+  reveal_root, transfer_uncertain, blend_path: PsdBlendPath::{Cpu, Gpu}, layer_count,
+  visible_layer_count, color_mode ("RGB"|"Grayscale"|"CMYK"|"Lab"|…), depth_bits, channels, is_psb,
+  load_ms, gpu_job_error }`. Layer counts / colour mode / depth / channels / is_psb come from the
+  background PSD probe (header + `probe_psd_layers`, no pixel decode).
+
+## Pixel inspector source
+
+`ViewerCore::pixel_source(&self) -> Option<siv_extras::pixel::SharedPixelSource>` (cheap Arc clone, no
+pixel copy on the engine thread). Pixels are **straight (non-premultiplied) RGBA8**; the upload buffer
+is premultiplied separately and is not used for inspection.
+
+| Current asset | `pixel_source()` | `pixel_source_available` |
+|---|---|---|
+| Static SDR / preview / HDR SDR fallback | `RgbaImageSource` over the decoded buffer (`Arc<Vec<u8>>` shared with the loader result) | `true` |
+| Animated / HDR animated | `RgbaImageSource` over the currently displayed frame (frame 0 before playback starts) | `true` |
+| Tiled | `TilePixelSource` reading `siv_core::tile_cache::PIXEL_CACHE` lazily; `sample` returns `None` for pixels whose tile is not resident (not decoded yet, failed, evicted) or when the cache epoch moved on (list change / refined preview / folder change); `extract_region` zero-fills missing pixels | `true` only when **every** tile of the grid is resident |
+| No asset / HDR-only preview without SDR pixels | `None` | `false` |
+
+Notes:
+- HDR images expose their SDR fallback / baseline / bootstrap preview RGBA8 (the plane that is on
+  screen until a GPU compose job finishes); after a RAW/gain-map job completes the fallback stays the
+  pixel source. `pixel_source().dimensions()` can therefore be **smaller** than the logical
+  `ViewerSnapshot::dimensions` (RAW bootstrap preview, downscaled preview). Map screen→image for
+  sampling with the source's own `dimensions()`, not the layout dimensions, when they differ.
+- The static/preview asset keeps the straight buffer alive for the inspector; the memory budget
+  accounts raw + premultiplied upload bytes.
+- The app may call `sample` on the engine thread; run `extract_region` for large regions/tiles on a
+  worker (see `siv-extras` contract).
 
 ## Render command flows (`RenderCmd` queues)
 
@@ -175,6 +229,19 @@ Plain data, cheap clone; no timers inside. Fields:
 - **Tiles**: `UploadTile { id, tile_size, col, row, width, height, pixels }` on each successful SDR
   tile result (or directly from `PIXEL_CACHE` hits after `renderer_ready`).
 - **Tone map**: `SetToneMap` on creation, exposure change and `renderer_ready`.
+- **Deferred HDR + GPU jobs** (RAW GPU demosaic, ISO gain-map compose): asset install queues
+  `UploadImage(fallback)`, `SubmitJob(GpuJob::RawDemosaic | GainMapCompose { output: asset id, .. })`,
+  then `SetScene(asset id)`. `job_done { image, kind, width, height, hdr }` flips the asset to its
+  live HDR plane (depth `Float32`, `hdr.active = true`, `hdr.compose_pending = false`), re-uploads
+  the SDR fallback with `UploadImage` (the job output replaced both tables for the id; the fallback
+  stays as transition source/fallback under the HDR plane) and pushes `SetScene` for the current
+  image. `job_failed` keeps the fallback, records `hdr.compose_error` / `raw_info.gpu_job_error`
+  and — for RAW demosaic — marks the index for CPU LibRaw and requests a CPU retry.
+- **`renderer_ready`**: besides uploads, every resident non-failed `gpu_job` is re-submitted
+  (`SubmitJob` with the stored job payload; `done` resets until the new `job_done`). Failed jobs
+  are never resubmitted automatically. Jobs pending in the bridge also survive the rebuild on their
+  own, but re-submitting keeps the engine's copy consistent. `DropImage(id)` / `ClearImages` drop
+  queued jobs whose output is `id` (no event is emitted for them).
 
 ## Feature details
 
@@ -310,10 +377,73 @@ enable/navigation; no pause command in round 1).
 | `name` | Reaction |
 |---|---|
 | `transition_end` | Finish a running transition if `data.to` matches the running target (or the field is absent). |
-| `renderer_ready` | Refresh canvas metrics from `width/height/scale` if present; resend background, tone map, all resident uploads, tiles, scene. |
+| `renderer_ready` | Refresh canvas metrics from `width/height/scale` if present; resend background, tone map, all resident uploads, re-submit non-failed GPU jobs, tiles, scene. |
+| `job_done` | `{ image, kind, width, height, hdr }`: find the asset with `id == image` (stale ids ignored). RAW demosaic / gain-map compose → HDR plane live, fallback re-uploaded, RAW `gpu_demosaic_ms` recorded; PSD layer blend → `psd_info.blend_path = Gpu`. `SetScene` is pushed when the asset is current. |
+| `job_failed` | `{ image, kind, reason }`: record the reason on the asset's job; HDR jobs revert to SDR fallback (`deferred = true`, `compose_pending = false`). RAW demosaic → index joins `gpu_demosaic_failed` (its decode profile becomes `RawDemosaicMode::Cpu`) and a CPU LibRaw retry is requested; gain-map/PSD failures just keep the fallback. |
 | `upload_rejected` | Logged as a warning. |
 | `transition_start`, `image_uploaded`, `tile_uploaded`, `frame_stats` | Acknowledged (no state change). |
 | anything else | Ignored (debug log). |
+
+### Deferred HDR → GPU compute jobs (round 2)
+
+When a decoded `ImageData::Hdr` buffer has no ready float plane (`rgba_f32` empty; `build_hdr_plane`
+returns `None`), `install_image_data` asks `jobs::deferred_hdr_job(id, &hdr, target_hdr_capacity)`:
+
+1. `metadata.raw_gpu_source: Some(RawGpuSource)` (RAW HQ + `RawDemosaicMode::Gpu`, loader extracted the
+   LibRaw CFA frame) → `RawDemosaicJob`: `output = asset id`, `width/height = source.width/height`,
+   `raw_pixels: Arc<[u16]>` (one copy from LibRaw's `Arc<Vec<u16>>` because the bridge job takes
+   `Arc<[u16]>`), `black_level`, `cfa_scale`, `bayer_pattern`, `rgb_cam`, `scene_color_scale`
+   (the loader's values are already post `raw2image_ex` + `scale_colors`, linear baseline).
+2. `metadata.gain_map.iso_deferred: Some(IsoGainMapGpuSource)` with real gain planes
+   (`gain_width/height > 0`, non-empty `gain_rgba`) → `GainMapComposeJob`: `output = asset id`,
+   `width/height = hdr.width/height`, `sdr_pixels` from `iso.sdr_rgba`, `gain_width/height`,
+   `gain_pixels` from `iso.gain_rgba`, `gain_map_min/max`, `gamma`, `offset_sdr/hdr`,
+   `hdr_capacity_min/max` from `iso.metadata` (`GainMapMetadata`), `target_hdr_capacity =
+   max(max_display_nits, sdr_white_nits) / sdr_white_nits` from the current tone-map state.
+3. Anything else (Apple HEIC deferred, embedded-SDR-master marker `gain_width == 0`, invalid planes)
+   → no job; SDR fallback shown with `hdr.deferred = true`.
+
+Job output ids are the **asset's own image id**, so the pending `SetScene` already references it
+and the completed plane appears under the same id. `GpuJobState { kind, job, submitted_at, done,
+failed_reason }` is kept on the asset: `job` allows re-submission on `renderer_ready`,
+`submitted_at` measures the GPU round-trip (`raw_info.gpu_demosaic_ms`), `failed_reason` feeds
+`hdr.compose_error` / `raw_info.gpu_job_error` and blocks re-submission.
+
+**RAW round 2**: the heavy LibRaw work stays in `siv-core` on the loader/refinement workers (the
+existing `ImageLoader::request_load` path honours `raw_high_quality` / `raw_demosaic_mode`):
+- HQ off: embedded previews (`RawOsdInfo` backend `None` → `raw_info.demosaic_path = Embedded`).
+- HQ on + `RawDemosaicMode::Cpu`: CPU `develop_scene_linear_hdr` on the loader worker → full HDR
+  buffer (`demosaic_path = Cpu`, `cpu_demosaic_ms` from the loader).
+- HQ on + `RawDemosaicMode::Gpu`: loader extracts the CFA frame and returns a deferred HDR buffer
+  with a bootstrap preview fallback → the viewer submits `RawDemosaicJob` (`GpuPending`), flips to
+  `Gpu` on `job_done` (`gpu_demosaic_ms` = job round-trip). On `job_failed` the index is added to
+  `gpu_demosaic_failed`, `raw_demosaic_mode_for_index` returns `Cpu` (used by
+  `display_requirements` and every `request_load`), the loader registration is cleared and a CPU
+  retry is requested; the fallback preview stays visible until the CPU result installs
+  (`GpuFailedFallbackCpu` → `Cpu`). `gpu_demosaic_failed` is remapped on list edits and cleared
+  when the image cache is cleared (folder change / profile setting change).
+- `RawOsdInfo` from the loader (and `PreviewResult.raw_bootstrap_osd` for bootstrap/refine updates)
+  drives sensor size, embedded preview size, output size/rank, backend and timings. Camera / ISO /
+  exposure / aperture / focal length come from a background EXIF probe (`siv_extras::metadata::
+  read_exif_rows` on a short-lived thread); they stay `None` when EXIF is missing.
+
+**PSD/PSB round 2 (CPU baseline)**: the loader already runs the upstream state machine
+(`psb_sdr_main` / `psb_hdr_main`, P1 flattened → P2 strict layer composite → P2.5a Layer Comp →
+P2.5b hidden-layer strategy → IR thumbnail) on loader workers; `LoadResult.psd_osd` maps to
+`PsdInfo` (stage, detail, compat reveal, comp name, reveal root, transfer-uncertainty flag,
+`load_ms`). A separate background probe parses the header + layer records
+(`siv_core::psb_layer_composite::probe_psd_layers`: layer count / visible drawable count / colour
+mode / depth / channels / PSD-vs-PSB) without decoding pixels. `blend_path` is `Cpu` on this path.
+The `PsdLayerBlend` job lifecycle is wired generically in `job_done` / `job_failed` /
+`renderer_ready` (done → `blend_path = Gpu`, no SDR re-upload; failed → `Cpu` + `gpu_job_error`)
+and unit-tested with a synthetic job, but the current loader exposes no decoded layer planes, so no
+PSD GPU job is submitted in production (see Decisions).
+
+**ISO gain-map compose round 2**: a deferred ISO 21496-1 / Ultra HDR JPEG gain map (`iso_deferred`)
+becomes a `GainMapComposeJob`; its output is a scene-linear HDR plane under the asset id, tone-mapped
+by the renderer with the current `SetToneMap` (EV works live). On failure the SDR baseline texture
+stays on screen (`hdr.deferred = true`, `hdr.compose_error`). Apple HEIC gain maps, AVIF/JXL
+deferred gain maps and oriented/tiled gain-map compose are not submitted (renderer contract).
 
 ## Decisions / deviations for the lead
 
@@ -337,8 +467,9 @@ enable/navigation; no pause command in round 1).
    to the renderer, which treats them as absent for the transition pass.
 6. **Quality/RAW/PSD/display-mode setters** invalidate the whole asset cache and reload current +
    neighbours (upstream only invalidates affected indices); correctness first, cost on a toggle.
-   `SetHdrGainMapSdrDisplay` only stores the setting and reloads — gain-map GPU compose itself is not
-   implemented.
+   `SetHdrGainMapSdrDisplay` stores the setting and reloads; ISO gain-map compose now runs through
+   the renderer's `GainMapCompose` job (the embedded-SDR-master / `HdrToneMapped` presentation
+   switch itself is still the upstream decode's choice).
 7. **HDR tiled** shows the SDR fallback tiles and reports `hdr.deferred`; **HDR animations** upload
    each frame's fallback + HDR plane under the same id.
 8. **`ImageLoader` wake hook**: added `ImageLoader::set_output_wake(Arc<dyn Fn() + Send + Sync>)`
@@ -355,39 +486,89 @@ enable/navigation; no pause command in round 1).
     setting change.
 11. **`SetSlideshow` takes a `SetSlideshow` struct** (not struct-variant fields) so callers can build
     partial updates with `SetSlideshow::enabled(true)`.
-
+12. **PSD/PSB GPU blend is not submitted in production** (CPU baseline, as allowed): the decoded
+    layer planes (straight RGBA8, masks/opacity folded, blend keys, clipping flags) live inside
+    `siv-core`'s private layer decoder; exposing them would be a large core API change, not a
+    minimal addition. `psd_info.blend_path` is `Cpu`; the `PsdLayerBlend` job handling
+    (`job_done`/`job_failed`/`renderer_ready`) is implemented and unit-tested with a synthetic job
+    so wiring a future `PsdLayerBlendJob` producer only needs to attach `GpuJobState` to the asset.
+13. **RAW GPU fallback = per-index CPU retry**: after `job_failed { kind: raw_demosaic }` the index
+    joins `gpu_demosaic_failed`; `raw_demosaic_mode_for_index(idx)` returns
+    `RawDemosaicMode::Cpu` for `display_requirements` and every `request_load`, the loader
+    registration is cleared and the current/neighbour load is re-requested with CPU LibRaw. The
+    index stays on CPU (also for neighbour preloads) until the image cache is cleared by a profile
+    setting change or folder change. Matches upstream `gpu_demosaic_failed_indices`.
+14. **GPU job output id = asset image id**: the pending scene already references the id, so the
+    completed plane/image appears under it without a new `ImageId`. Because a completed job clears
+    the other table for that id, the controller re-uploads the SDR fallback (`UploadImage`) on
+    `job_done` so transitions still have an SDR texture; the HDR plane takes precedence for drawing.
+15. **GPU job payload copies**: the bridge jobs carry `Arc<[u16]>` / `Arc<[u8]>` while siv-core
+    hands over `Arc<Vec<..>>`; `build_raw_demosaic_job` / `build_gain_map_job` copy the buffers once
+    at install time on the engine thread (a 20 MP RAW CFA frame is ~40 MB). Moving the conversion
+    to a worker or changing the job payloads to `Arc<Vec<..>>` (renderer contract) would remove it.
+16. **Pixel source convention**: straight (non-premultiplied) RGBA8 everywhere (static/preview/HDR
+    fallback/animated frames/tile cache). HDR images expose the SDR fallback/preview plane; tile
+    cache pixels are read lazily and become stale (return `None`) after a cache epoch bump. Small
+    static/preview assets keep both the straight buffer (inspector) and the premultiplied upload
+    buffer in the cache; the memory budget counts both.
+17. **`RemoveFile` semantics**: removing the current file advances to the next one (the previous
+    one when the last file was removed) with a reset view; removing the last remaining file clears
+    caches and shows the background. Any list change cancels a running/pending transition (renderer
+    cancel command) and clears the CPU tile cache (`TilePixelSource` goes stale). `FilesChanged`
+    only clears failed marks/error and re-requests work (no folder rescan).
+18. **Camera/ISO metadata**: `RawInfo.camera/iso/exposure_time/aperture/focal_length` come from
+    `siv_extras::metadata::read_exif_rows` on a background probe thread because `RawOsdInfo` does
+    not carry camera data. RAW containers the EXIF reader cannot open leave them `None`.
+19. **PSD probe**: `RawInfo`-style layer counts / colour mode / depth / channels / PSD-vs-PSB come
+    from `siv_core::psb_layer_composite::probe_psd_layers` + `PsdSectionIndex::parse` on a
+    background thread reading the file again (no pixel decode); `load_ms` is the request→install
+    wall time (includes loader queueing), since the loader does not expose separate PSD composite
+    timings.
+20. **`image_mode`**: `Static` | `Hdr` (static asset with HDR summary: uploaded plane or GPU job) |
+    `Tiled` | `Animated`. `HdrTiled` is `Tiled` with `hdr.deferred = true`; `HdrAnimated` is
+    `Animated` with HDR info.
 ## Out of scope this round (TODO, with upstream pointers)
 
-- PSD/PSB GPU layer blend / async composite (`src/psb_*`, `src/app/image_management/loader_results/install.rs` PSD paths, `siv_core::psb_layer_blend_gpu` stub). Only the loader's CPU composite is shown.
-- RAW GPU demosaic / LibRaw HQ refinement orchestration (`src/app/hdr_pending_work.rs`, `src/app/hdr_pending_dispatch.rs`, `src/app/image_management/loader_results/display.rs::apply_raw_gpu_demosaic_success`, `src/app/image_management/hdr_state.rs::apply_hdr_gain_map_sdr_display_from_cache`); CPU HQ refinement notifications are consumed through the generic Preview path.
-- ISO gain-map / Apple HEIC / JPEG-R gain-map compose on GPU (`src/hdr/*_gain_map_gpu.rs`, `src/app/rendering/standard/hdr_draw.rs` embedded-SDR-master routing). Deferred HDR planes fall back to SDR and set `hdr.deferred`.
+- PSD/PSB GPU layer blend submission (decoder-internal layer planes; `src/psb_layer_blend_gpu.rs`, `siv_core::psb_layer_blend_gpu` stub) — CPU composite via `psb_sdr_main`/`psb_hdr_main` is the baseline. PSD/PSB async composite timing granularity (loader exposes no per-stage timings).
+- Apple HEIC gain-map compose, AVIF/JXL deferred gain-map compose, Ultra HDR deferred multi-stage compose, oriented/tiled ISO gain-map compose (`src/hdr/*_gain_map_gpu.rs`, renderer contract "Remaining work"); these HDR planes stay deferred with their SDR fallback.
+- RAW GPU bootstrap preview (the loader's `RAW_HQ_BOOTSTRAP_PREVIEW` is emitted as a generic `Preview`/SDR fallback and mapped to raw OSD), RAW HQ tiled refinement orchestration (`src/app/hdr_pending_work.rs`, `src/app/hdr_pending_dispatch.rs`, `src/app/image_management/loader_results/display.rs`); CPU HQ refinement notifications are consumed through the generic Preview path.
 - HDR tiles (`ImageData::HdrTiled` hdr source) and native HDR swap-chain output.
-- Directory tree store, thumbnails, list previews, file ops, EXIF/XMP, pixel inspector, music sync, printing, wallpaper, copy/cut/delete, tray, multi-window, IPC (`src/app/image_management/directory.rs` tree paths, `src/app/directory_tree_strip_cache.rs`, `src/app/rendering/file_ops.rs`, `src/app/pixel_inspector_ui.rs`, `src/app/media.rs`, `src/app/print.rs`, `src/app/metadata_extract.rs`).
-- OSD text/info lines, hotkey issue overlay, persistence/YAML saving (`src/app/view_status.rs`, `src/app/hdr_status.rs`, `src/app/background_yaml_saver.rs`).
+- Directory tree store, thumbnails, list previews, file operations (the viewer exposes `RemoveFile`/`FilesChanged` hooks only), EXIF/XMP dialogs, pixel inspector UI, music sync, printing, wallpaper, tray, multi-window, IPC (`src/app/image_management/directory.rs` tree paths, `src/app/directory_tree_strip_cache.rs`, `src/app/rendering/file_ops.rs`, `src/app/pixel_inspector_ui.rs`, `src/app/media.rs`, `src/app/print.rs`, `src/app/metadata_extract.rs`).
+- OSD text/info lines (the snapshot carries their data), hotkey issue overlay, persistence/YAML saving (`src/app/view_status.rs`, `src/app/hdr_status.rs`, `src/app/background_yaml_saver.rs`).
 - Tile look-ahead padding / hardware-tier request caps (`src/app/rendering/tiled/helpers.rs::tiled_lookahead_padding`, `TileRequestSchedule`); exact visible tiles are requested.
 - Animated-image cache for preloaded neighbours (preloaded animations stay as assets with frame 0 uploaded; playback starts on navigation).
 - Slideshow pause toggle command (state field exists; force via `SetSlideshow { enabled: false }`).
-- PSD/RAW OSD metadata stores (`RawOsdInfo`, `PsdOsdInfo`) are ignored beyond load success.
-
+- RAW/PSD OSD line formatting helpers (`RawOsdInfo`/`PsdOsdInfo` are mapped into `RawInfo`/`PsdInfo`; localized label strings stay in the app).
 ## Tests
 
-`cargo check -p siv-viewer` and `cargo test -p siv-viewer` must pass.
+`cargo check -p siv-viewer` and `cargo test -p siv-viewer` must pass (round 2: **76 unit + 2 integration**).
 
-- Unit tests colocated in modules: `geometry` (zoom %, clamp, rotation/pan tracking, visible tiles),
-  `gate` (gating rules), `preload` (retention, circular distance, budgets, memory guard),
-  `hdr` (upload mapping, sdr-grade clamp, EV steps), `animation` (deadlines/advance/clamp),
-  `transition` (clamp, direction, begin/pending/pins/orphans), `slideshow` (auto-switch steps,
-  configure, shuffle), `tiles` (grid + bookkeeping), `core_tests.rs` (navigation/scene, transitions
-  incl. pending/hold/orphan drops, slideshow, animation uploads, HDR upload + EV, preview→full
-  refinement, failure reporting, memory-budget eviction, `renderer_ready` resync, profile
-  invalidation, tiled requests → `UploadTile`, `CancelPending`).
-- Integration test `tests/end_to_end.rs`: generates a temp folder with a 64×32 PNG (semi-transparent
-  pixel), a 32×64 JPEG and a 16×16 PNG, runs the real scanner + `ImageLoader`, and asserts the
-  recorded `RenderCmd`s (`UploadImage` premultiplied bytes + `SetScene` Fit; zoom/mode/rotation
-  scenes; Next → b.jpg; Fade transition `StartTransition` + `transition_end`; First from cache;
-  Refresh keeps view state and ignores navigation while scanning; OpenFile single-item → parent scan
-  keeping the file) and the `ViewerSnapshot`.
-
+- Unit tests colocated in modules: `geometry` (zoom %, clamp, rotation/pan tracking, visible tiles,
+  `zoom_at` pointer invariant for Fit/OriginalSize/rotation/HiDPI/clamped), `gate` (gating rules),
+  `preload` (retention, circular distance, budgets, memory guard), `hdr` (upload mapping, sdr-grade
+  clamp, EV steps), `animation` (deadlines/advance/clamp), `transition` (clamp, direction,
+  begin/pending/pins/orphans), `slideshow` (auto-switch steps, configure, shuffle), `tiles` (grid,
+  bookkeeping, `TilePixelSource` sampling/clipping/epoch staleness), `jobs` (`RawDemosaicJob` /
+  `GainMapComposeJob` payload mapping, deferred selector priority, invalid planes), `core_tests.rs`
+  (navigation/scene, transitions incl. pending/hold/orphan drops, slideshow, animation uploads, HDR
+  upload + EV, preview→full refinement, failure reporting, memory-budget eviction,
+  `renderer_ready` resync, profile invalidation, tiled requests → `UploadTile` + tile pixel source,
+  `CancelPending`, pixel source for static/animation/HDR fallback, RAW GPU job
+  submit/done/re-submit/drop/stale events, RAW GPU failure → CPU retry → full develop, gain-map job
+  done + failure fallback without retry, `psd_info` mapping + synthetic `PsdLayerBlend` job
+  done/failed, `ZoomAt` command, `RemoveFile` navigation/drops/empty list, `FilesChanged`).
+- Integration tests (`tests/end_to_end.rs`):
+  - Generated temp folder with a 64×32 PNG (semi-transparent pixel), a 32×64 JPEG and a 16×16 PNG;
+    real scanner + `ImageLoader`; asserts recorded `RenderCmd`s (`UploadImage` premultiplied bytes +
+    `SetScene` Fit; zoom/mode/rotation scenes; Next → b.jpg; Fade transition `StartTransition` +
+    `transition_end`; First from cache; Refresh keeps view state and ignores navigation while
+    scanning; OpenFile single-item → parent scan keeping the file), `ViewerSnapshot` (incl.
+    `file_size`, `image_mode`, `pixel_source_available`) and pixel-source sampling of the PNG
+    (straight RGBA8) and JPEG.
+  - Minimal flattened 8×4 RGB PSD (same layout as `scripts/gen_psd_compress_fixtures.py`) decoded
+    through the real loader: asserts `psd_info` (P1 / flattened / CPU blend path / 0 layers / RGB /
+    8-bit / 3 channels / `load_ms`) from the background probe, straight RGBA8 pixel sampling, and
+    the `UploadImage` + `SetScene` commands.
 ## Known gaps / notes for siv-render & siv-core (report, not edited here)
 
 - `siv-render` has no command to cancel a running transition or to drop only the GPU tiles of an id
@@ -399,5 +580,18 @@ enable/navigation; no pause command in round 1).
 - `siv-core` `HdrImageMetadata::is_sdr_grade_for_display` is `pub(crate)`; mirrored in `hdr.rs`.
   `ImageLoader::in_flight_snapshot` / `active_load_count` remain `pub(crate)`; the preload
   concurrency check approximates the in-flight count from candidate indices + current index.
-- `ImageLoader::with_wgpu` is not called: the viewer does not run GPU-side decode/pre-upload jobs this
-  round (`DisplayRequirements::device_id = None`).
+- `ImageLoader::with_wgpu` is not called: the viewer does not run GPU-side decode/pre-upload jobs
+  (`DisplayRequirements::device_id = None`); GPU demosaic is submitted by the viewer through
+  `RenderCmd::SubmitJob` instead.
+- `siv-render` `GpuJob` payloads use `Arc<[T]>` while siv-core hands out `Arc<Vec<T>>` (one copy at
+  install, see Decisions 15); `DropImage` silently cancels queued jobs (no event), which the viewer
+  relies on for evicted pending assets.
+- `siv-core` additions for round 2 (all additive): `hdr::GainMapMetadata` + fields made public
+  (re-exported as `siv_core::hdr::GainMapMetadata`) so the viewer can build `GainMapComposeJob`;
+  `psb_layer_composite::probe_psd_layers` + `PsdLayerProbe` for `PsdInfo`; earlier round:
+  `ImageLoader::set_output_wake`, public `HdrTiledSource`/`HdrTiledSourceKind`/`HdrTileBuffer`.
+- `RawOsdInfo` has no camera/ISO fields and the loader exposes no decoded PSD layer planes or PSD
+  composite timing; the viewer compensates with background EXIF/PSD probes and `load_ms`
+  (request→install wall time).
+- `siv-core` `PsdSectionIndex::parse` is public; `parse_layer_records` remains private (wrapped by
+  `probe_psd_layers`).

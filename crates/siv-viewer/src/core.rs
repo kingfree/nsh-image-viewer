@@ -22,6 +22,7 @@ use crate::geometry::{
 use crate::hdr::{
     HdrInfo, HdrPlane, HdrSummary, ToneMapState, build_hdr_plane, core_output_mode, hdr_summary_from_metadata,
 };
+use crate::jobs::{DeferredHdrJob, deferred_hdr_job};
 use crate::preload::{
     MAX_CONCURRENT_DECODER_LOADS, PreloadBudgetDecision, PreloadBudgets,
     decide_preload_for_budget, effective_prefetch_window_distance, estimate_preload_decode_bytes,
@@ -33,9 +34,10 @@ use crate::slideshow::{
     AutoSwitchStep, SetSlideshow, SlideshowState, auto_switch_step, shuffle_order,
 };
 use crate::snapshot::{
-    AnimationInfo, AssetQuality, LoadingInfo, LoadingStage, PixelDepth, ViewerSnapshot,
+    AnimationInfo, AssetQuality, ImageMode, LoadingInfo, LoadingStage, PixelDepth, PsdBlendPath,
+    PsdInfo, RawDemosaicPath, RawInfo, RawRenderKind, ViewerSnapshot,
 };
-use crate::tiles::TileState;
+use crate::tiles::{TilePixelSource, TileState, bump_tile_cache_epoch};
 use crate::transition::{
     TransitionPhase, TransitionState, navigation_is_forward, render_transition_style,
     core_transition_style,
@@ -46,18 +48,23 @@ use siv_core::hdr::types::HdrImageBuffer;
 use siv_core::loader::{
     AnimationFrame, DecodeProfile, DecodedImage, DisplayRequirements, HdrAnimationFrame, ImageData,
     ImageLoader, LoadIntent, LoadResult, LoaderOutput, PreviewBundle, PreviewResult, PreviewStage,
+    PsdDecodeStage, PsdOsdInfo, PsdStageDetail, RawDemosaicBackend, RawOsdInfo, RawRenderPixels,
     RenderShape, TileDecodeSource, TilePixelKind, TileResult, TiledImageSource,
     HDR_CAPACITY_MATCH_EPSILON, source_key_for_path,
 };
+use siv_core::psb_layer_composite::probe_psd_layers;
+use siv_core::psb_section_index::PsdSectionIndex;
 use siv_core::scanner::{ScanMessage, scan_directory};
-use siv_core::settings::Settings;
+use siv_core::settings::{RawDemosaicMode, Settings};
 use siv_core::tile_cache::{self, PIXEL_CACHE, TileCoord};
 
+use siv_extras::metadata::read_exif_rows;
+use siv_extras::pixel::{RgbaImageSource, SharedPixelSource};
 use siv_render::{
-    CanvasBridge, DEFAULT_BACKGROUND, HdrImageUpload, ImageId, ImageUpload, RenderCmd, ScaleMode,
-    TileUpload, ToneMapSettings, TransitionStyle,
+    CanvasBridge, DEFAULT_BACKGROUND, GpuJob, GpuJobKind, HdrImageUpload, ImageId, ImageUpload,
+    RenderCmd, ScaleMode, TileUpload, ToneMapSettings, TransitionStyle,
 };
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -155,6 +162,192 @@ struct FileEntry {
     path: PathBuf,
     /// On-disk size from the scanner (0 = unknown; skips the preload byte estimate gate).
     size_bytes: u64,
+    /// Modification time (unix seconds) from the scanner.
+    modified_unix: Option<i64>,
+}
+
+/// Straight (non-premultiplied) RGBA8 pixels kept for the pixel inspector (Arc clone, no copy
+/// on the engine thread). `width`/`height` are the buffer's own dimensions, which may be
+/// smaller than the logical image size for bootstrap/preview fallbacks of HDR images.
+#[derive(Debug, Clone)]
+struct RawPixels {
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<u8>>,
+}
+
+impl RawPixels {
+    fn from_decoded(decoded: &DecodedImage) -> Option<Self> {
+        let len = (decoded.width as usize)
+            .checked_mul(decoded.height as usize)?
+            .checked_mul(4)?;
+        if decoded.width == 0 || decoded.height == 0 || decoded.rgba().len() != len {
+            return None;
+        }
+        Some(Self {
+            width: decoded.width,
+            height: decoded.height,
+            pixels: decoded.arc_pixels(),
+        })
+    }
+}
+
+/// Lifecycle of a submitted GPU compose job for an asset (RAW demosaic / gain-map compose;
+/// PSD layer blend if a future path submits one).
+struct GpuJobState {
+    kind: GpuJobKind,
+    /// Kept so `renderer_ready` can re-submit the job after a device rebuild.
+    job: GpuJob,
+    submitted_at: Instant,
+    /// `job_done` was received (output registered on the renderer for the current device).
+    done: bool,
+    /// `job_failed` reason; failed jobs are not resubmitted on `renderer_ready`.
+    failed_reason: Option<String>,
+}
+
+/// EXIF camera fields read on a background worker (RAW/PSD probe).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RawCameraMeta {
+    camera: Option<String>,
+    iso: Option<String>,
+    exposure_time: Option<String>,
+    aperture: Option<String>,
+    focal_length: Option<String>,
+}
+
+/// PSD/PSB header + layer probe computed on a background worker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PsdFileProbe {
+    layer_count: usize,
+    visible_layer_count: usize,
+    color_mode: Option<&'static str>,
+    depth_bits: u16,
+    channels: Option<u32>,
+    is_psb: bool,
+}
+
+/// Result of a background metadata probe (EXIF camera rows and/or PSD header/layer probe).
+struct MetaResult {
+    path: PathBuf,
+    camera: Option<RawCameraMeta>,
+    psd: Option<PsdFileProbe>,
+}
+
+fn psd_stage_label(stage: PsdDecodeStage) -> &'static str {
+    match stage {
+        PsdDecodeStage::P1 => "P1",
+        PsdDecodeStage::P2 => "P2",
+        PsdDecodeStage::P25a => "P2.5a",
+        PsdDecodeStage::P25b => "P2.5b",
+        PsdDecodeStage::P3 => "P3",
+    }
+}
+
+fn psd_detail_label(detail: PsdStageDetail) -> &'static str {
+    match detail {
+        PsdStageDetail::Flattened => "flattened",
+        PsdStageDetail::Strict => "strict",
+        PsdStageDetail::LayerComp => "layer_comp",
+        PsdStageDetail::MaxBbox => "max_bbox",
+        PsdStageDetail::MaxBboxForceOpen => "max_bbox_force_open",
+        PsdStageDetail::ShowAllLayers => "show_all_layers",
+        PsdStageDetail::IrThumb => "ir_thumb",
+    }
+}
+
+/// PSD colour mode code → label (Adobe PSD spec: 0 Bitmap, 1 Grayscale, 2 Indexed, 3 RGB,
+/// 4 CMYK, 7 Multichannel, 8 Duotone, 9 Lab).
+fn psd_color_mode_label(mode: u16) -> Option<&'static str> {
+    match mode {
+        0 => Some("Bitmap"),
+        1 => Some("Grayscale"),
+        2 => Some("Indexed"),
+        3 => Some("RGB"),
+        4 => Some("CMYK"),
+        7 => Some("Multichannel"),
+        8 => Some("Duotone"),
+        9 => Some("Lab"),
+        _ => None,
+    }
+}
+
+fn raw_camera_from_rows(rows: &[siv_extras::metadata::TagRow]) -> RawCameraMeta {
+    let value = |label: &str| {
+        rows.iter()
+            .find(|row| row.label == label)
+            .map(|row| row.value.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let make = value("Camera make");
+    let model = value("Camera model");
+    let camera = match (make, model) {
+        (Some(make), Some(model)) if !model.to_ascii_lowercase().starts_with(&make.to_ascii_lowercase()) => {
+            Some(format!("{make} {model}"))
+        }
+        (_, Some(model)) => Some(model),
+        (Some(make), None) => Some(make),
+        (None, None) => None,
+    };
+    RawCameraMeta {
+        camera,
+        iso: value("ISO speed"),
+        exposure_time: value("Exposure time"),
+        aperture: value("Aperture (f-number)"),
+        focal_length: value("Focal length"),
+    }
+}
+
+/// RAW/PSD metadata probe run on a short-lived background thread: EXIF camera rows for RAW
+/// files and the PSD header + layer probe for Photoshop documents. Never blocks the engine.
+fn spawn_metadata_probe(
+    path: PathBuf,
+    need_camera: bool,
+    need_psd: bool,
+    tx: Sender<MetaResult>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("siv-viewer-meta".to_string())
+        .spawn(move || {
+            let camera = if need_camera {
+                match read_exif_rows(&path) {
+                    Ok(rows) => Some(raw_camera_from_rows(&rows)),
+                    Err(_) => Some(RawCameraMeta::default()),
+                }
+            } else {
+                None
+            };
+            let psd = if need_psd {
+                std::fs::read(&path).ok().and_then(|bytes| {
+                    let index = PsdSectionIndex::parse(&bytes).ok();
+                    let layers = probe_psd_layers(&bytes).ok();
+                    let probe = layers?;
+                    Some(PsdFileProbe {
+                        layer_count: probe.layers,
+                        visible_layer_count: probe.visible_layers,
+                        color_mode: index
+                            .as_ref()
+                            .map(|i| i.color_mode)
+                            .or(Some(probe.color_mode))
+                            .and_then(psd_color_mode_label),
+                        depth_bits: probe.depth,
+                        channels: index.as_ref().map(|i| i.channels),
+                        is_psb: probe.is_psb,
+                    })
+                })
+            } else {
+                None
+            };
+            if camera.is_none() && psd.is_none() {
+                return;
+            }
+            if tx.send(MetaResult { path, camera, psd }).is_ok() {
+                wake();
+            }
+        });
+    if let Err(err) = spawned {
+        log::debug!("[siv-viewer] metadata probe thread not spawned: {err}");
+    }
 }
 
 /// Premultiplied sRGB RGBA8 upload payload (`siv_render::ImageUpload` format).
@@ -232,11 +425,26 @@ struct InstalledAsset {
     profile: DecodeProfile,
     kind: AssetKind,
     hdr: Option<HdrSummary>,
+    /// Straight RGBA8 pixels for the pixel inspector (static / HDR-fallback / preview).
+    sdr_raw: Option<RawPixels>,
+    /// Pending / completed / failed GPU compose job (RAW demosaic, gain-map compose).
+    gpu_job: Option<GpuJobState>,
+    /// RAW loader diagnostics (OSD info) when this asset came from a RAW decode.
+    raw_osd: Option<RawOsdInfo>,
+    /// PSD/PSB decode stage info when this asset came from a Photoshop document.
+    psd_osd: Option<PsdOsdInfo>,
+    /// Wall time from `request_load` to install (includes queueing).
+    load_ms: Option<u64>,
     bytes: usize,
     last_used: u64,
 }
 
 impl InstalledAsset {
+    fn recompute_bytes(&mut self) {
+        self.bytes = Self::kind_bytes(&self.kind)
+            + self.sdr_raw.as_ref().map_or(0, |r| r.pixels.len());
+    }
+
     /// Renderable as a transition source/target: has a full SDR texture, an HDR plane, or a
     /// tiled preview. (Tiled images without a preview still render through tiles when they are
     /// the current scene; they just do not participate in transitions yet.)
@@ -249,10 +457,12 @@ impl InstalledAsset {
     }
 
     fn depth(&self) -> PixelDepth {
-        match &self.kind {
-            AssetKind::Static { hdr: Some(_), .. } => PixelDepth::Float32,
-            AssetKind::Animated { hdr_frames: Some(_), .. } => PixelDepth::Float32,
-            _ => PixelDepth::EightBit,
+        // An HDR float plane is live when the uploaded plane or a completed GPU compose job
+        // produced it (`HdrSummary::plane_active`); otherwise the SDR texture / tiles are shown.
+        if self.hdr.as_ref().is_some_and(|h| h.plane_active) {
+            PixelDepth::Float32
+        } else {
+            PixelDepth::EightBit
         }
     }
 
@@ -378,6 +588,17 @@ pub struct ViewerCore {
     animation: Option<AnimationState>,
     use_counter: u64,
 
+    /// Indices whose RAW GPU demosaic job failed; they load with CPU LibRaw demosaic instead
+    /// (upstream `gpu_demosaic_failed_indices` / `raw_demosaic_mode_for_index`).
+    gpu_demosaic_failed: HashSet<usize>,
+    /// When the current loader request for an index was issued (wall time for `load_ms`).
+    load_requested_at: HashMap<usize, Instant>,
+    /// Background EXIF / PSD probe channel + path-keyed results.
+    meta_tx: Sender<MetaResult>,
+    meta_rx: Receiver<MetaResult>,
+    camera_meta: HashMap<PathBuf, RawCameraMeta>,
+    psd_probes: HashMap<PathBuf, PsdFileProbe>,
+
     tones: ToneMapState,
     transition: TransitionState,
     slideshow: SlideshowState,
@@ -432,6 +653,7 @@ impl ViewerCore {
 
         sink.push(RenderCmd::SetBackground(DEFAULT_BACKGROUND));
         sink.push(RenderCmd::SetToneMap(tones.to_render()));
+        let (meta_tx, meta_rx) = crossbeam_channel::unbounded();
 
         Self {
             sink,
@@ -454,6 +676,12 @@ impl ViewerCore {
             tiles: None,
             animation: None,
             use_counter: 0,
+            gpu_demosaic_failed: HashSet::new(),
+            load_requested_at: HashMap::new(),
+            meta_tx,
+            meta_rx,
+            camera_meta: HashMap::new(),
+            psd_probes: HashMap::new(),
             tones,
             transition,
             slideshow,
@@ -513,6 +741,76 @@ impl ViewerCore {
         self.transition.tick_deadline()
     }
 
+    /// Pixel-inspector source for the current image (`Arc clone` / no pixel copy on the engine
+    /// thread). Pixels are **straight (non-premultiplied) RGBA8**.
+    ///
+    /// - Static SDR / preview / HDR SDR-fallback images: a [`RgbaImageSource`] over the decoded
+    ///   buffer (for deferred RAW/gain-map HDR images this is the fallback/preview plane that
+    ///   is on screen until the GPU job finishes).
+    /// - Animated images: the currently displayed frame (frame 0 before playback starts).
+    /// - Tiled images: a [`TilePixelSource`] reading `tile_cache::PIXEL_CACHE` lazily;
+    ///   `sample` returns `None` for pixels whose tile is not resident, and the source goes
+    ///   stale (returns `None`) if the tile cache is cleared/reordered.
+    ///
+    /// `None` when the current image has no CPU-side RGBA8 pixels (no asset yet, tiled without
+    /// any source, HDR-only preview without an SDR buffer).
+    pub fn pixel_source(&self) -> Option<SharedPixelSource> {
+        let idx = self.current_index.min(self.files.len().saturating_sub(1));
+        let asset = self.assets.get(&idx)?;
+        match &asset.kind {
+            AssetKind::Static { .. } => {
+                let raw = asset.sdr_raw.as_ref()?;
+                RgbaImageSource::new(raw.width, raw.height, Arc::clone(&raw.pixels))
+                    .ok()
+                    .map(RgbaImageSource::into_shared)
+            }
+            AssetKind::Tiled { tile_size, .. } => Some(Arc::new(TilePixelSource::new(
+                idx,
+                asset.dimensions[0],
+                asset.dimensions[1],
+                *tile_size,
+            ))),
+            AssetKind::Animated { frames, .. } => {
+                let frame_idx = self
+                    .animation
+                    .as_ref()
+                    .filter(|a| a.index == idx)
+                    .map(|a| a.frame)
+                    .unwrap_or(0);
+                let frame = frames.get(frame_idx)?;
+                RgbaImageSource::new(frame.width, frame.height, frame.arc_pixels())
+                    .ok()
+                    .map(RgbaImageSource::into_shared)
+            }
+        }
+    }
+
+    /// True when the pixel inspector can read every pixel of the current image: static /
+    /// HDR-fallback / animated pixels are always complete; a tiled image is available only
+    /// when every tile of its grid is resident in the CPU tile cache.
+    pub fn pixel_source_available(&self) -> bool {
+        let idx = self.current_index.min(self.files.len().saturating_sub(1));
+        let Some(asset) = self.assets.get(&idx) else {
+            return false;
+        };
+        match &asset.kind {
+            AssetKind::Static { .. } => asset.sdr_raw.is_some(),
+            AssetKind::Animated { frames, .. } => !frames.is_empty(),
+            AssetKind::Tiled { tile_size, .. } => {
+                let tile_size = (*tile_size).max(1);
+                let cols = asset.dimensions[0].div_ceil(tile_size);
+                let rows = asset.dimensions[1].div_ceil(tile_size);
+                if cols == 0 || rows == 0 {
+                    return false;
+                }
+                let cache = PIXEL_CACHE.read();
+                (0..rows).all(|row| {
+                    (0..cols).all(|col| cache.contains_tile(idx, TileCoord { col, row }))
+                })
+            }
+        }
+    }
+
     fn mark_changed(&mut self) {
         self.changed = true;
     }
@@ -542,11 +840,21 @@ impl ViewerCore {
         ResultGateContext::new(self.current_index, self.files.len(), self.preload_window)
     }
 
+    /// RAW demosaic mode for an index: CPU retry after a GPU demosaic job failure, else the
+    /// user setting (upstream `raw_demosaic_mode_for_index`).
+    fn raw_demosaic_mode_for_index(&self, idx: usize) -> RawDemosaicMode {
+        if self.gpu_demosaic_failed.contains(&idx) {
+            RawDemosaicMode::Cpu
+        } else {
+            self.settings.raw_demosaic_mode
+        }
+    }
+
     fn display_requirements(&self, idx: usize) -> DisplayRequirements {
         DisplayRequirements {
             raw_high_quality: self.settings.raw_high_quality,
             psd_hidden_layer_strategy: self.settings.psd_hidden_layer_strategy,
-            raw_demosaic_mode: self.settings.raw_demosaic_mode,
+            raw_demosaic_mode: self.raw_demosaic_mode_for_index(idx),
             output_mode: core_output_mode(),
             ultra_hdr_decode_capacity: 1.0,
             render_shape: RenderShape::Unknown,
@@ -581,9 +889,18 @@ impl ViewerCore {
             ViewerCommand::First => self.cmd_navigate_first(),
             ViewerCommand::Last => self.cmd_navigate_last(),
             ViewerCommand::Goto(index) => self.cmd_goto(index),
+            ViewerCommand::SelectIndex(index) => self.cmd_goto(index),
+            ViewerCommand::RemoveFile(path) => self.cmd_remove_file(&path),
+            ViewerCommand::FilesChanged => self.cmd_files_changed(),
             ViewerCommand::ZoomIn => {
                 let res = self.current_resolution();
                 if self.view.zoom_by(ZOOM_STEP, res, self.canvas) {
+                    self.on_view_changed();
+                }
+            }
+            ViewerCommand::ZoomAt { factor, pointer } => {
+                let res = self.current_resolution();
+                if self.view.zoom_at(factor, pointer, res, self.canvas) {
                     self.on_view_changed();
                 }
             }
@@ -758,6 +1075,7 @@ impl ViewerCore {
         self.files = vec![FileEntry {
             path: path.clone(),
             size_bytes: 0,
+            modified_unix: None,
         }];
         self.current_index = 0;
         self.push_scene();
@@ -836,6 +1154,64 @@ impl ViewerCore {
         self.navigate_to(index);
     }
 
+    /// Drop one file from the list (delete/cut hook). Indices and cached assets are remapped
+    /// by path; removing the current file advances to the next one (previous when the last
+    /// file was removed) and resets the view; removing another file keeps the current image
+    /// and view untouched.
+    fn cmd_remove_file(&mut self, path: &std::path::Path) {
+        let Some(pos) = self.files.iter().position(|f| f.path == path) else {
+            return;
+        };
+        let old_current = self.current_index;
+        let old_len = self.files.len();
+        let anchor = self.files.get(old_current).map(|f| f.path.clone());
+        let mut new_rows: Vec<FileEntry> = Vec::with_capacity(old_len.saturating_sub(1));
+        for (i, f) in self.files.iter().enumerate() {
+            if i != pos {
+                new_rows.push(f.clone());
+            }
+        }
+        if new_rows.is_empty() {
+            // Last file removed: drop caches/GPU images and show the background.
+            self.clear_image_state();
+            self.files.clear();
+            self.current_index = 0;
+            self.view.reset_for_navigation();
+            self.sink.push(RenderCmd::ClearImages);
+            self.push_scene();
+            self.mark_changed();
+            return;
+        }
+        let removing_current = pos == old_current;
+        let prefer = if removing_current {
+            // The next file shifts into `pos`; removing the last file selects the new last.
+            pos.min(new_rows.len() - 1)
+        } else if pos < old_current {
+            old_current - 1
+        } else {
+            old_current
+        };
+        if removing_current {
+            self.view.reset_for_navigation();
+            self.slideshow.mark_switched(Instant::now());
+        }
+        let new_len = new_rows.len();
+        self.apply_list(new_rows, anchor, Some(prefer.min(new_len - 1)));
+        self.mark_changed();
+    }
+
+    /// Files on disk may have changed (delete/cut finished elsewhere): forget failed-load
+    /// marks so failed files are retried, clear the current error and make sure the current
+    /// image and its neighbours are loaded. Use `Refresh` to rescan the folder list.
+    fn cmd_files_changed(&mut self) {
+        self.failed.clear();
+        self.error_message = None;
+        if !self.files.is_empty() {
+            self.schedule_preloads(true);
+        }
+        self.mark_changed();
+    }
+
     fn adjust_exposure(&mut self, delta_ev: f32) {
         if self.tones.adjust_exposure(delta_ev) {
             self.settings.hdr_exposure_ev_sdr = self.tones.exposure_ev;
@@ -875,12 +1251,15 @@ impl ViewerCore {
         self.loader.cancel_all();
         self.loader.flush_tile_queue();
         PIXEL_CACHE.write().clear();
+        bump_tile_cache_epoch();
         self.assets.clear();
         self.failed.clear();
         self.preview_stage.clear();
         self.refining.clear();
         self.tiles = None;
         self.animation = None;
+        self.gpu_demosaic_failed.clear();
+        self.load_requested_at.clear();
         let _ = self.transition.reset();
         self.error_message = None;
     }
@@ -962,7 +1341,11 @@ impl ViewerCore {
                     batches.push(
                         files
                             .into_iter()
-                            .map(|(path, size_bytes, _modified)| FileEntry { path, size_bytes })
+                            .map(|(path, size_bytes, modified_unix)| FileEntry {
+                                path,
+                                size_bytes,
+                                modified_unix,
+                            })
                             .collect(),
                     );
                 }
@@ -1054,11 +1437,21 @@ impl ViewerCore {
         true
     }
 
-    /// Replace `files` with an already-ordered list, remapping every index-keyed piece of
-    /// state by path. `anchor` (old/current path) becomes the new current index, unless
-    /// `prefer_index` is given (slideshow shuffle). Cancels in-flight loads and drops tiles
-    /// when the order changed. Returns whether a remap happened.
+    /// Replace `files` with an already-ordered list (scan finished / refresh).
     fn apply_sorted_list(
+        &mut self,
+        new_rows: Vec<FileEntry>,
+        anchor: Option<PathBuf>,
+        prefer_index: Option<usize>,
+    ) -> bool {
+        self.apply_list(new_rows, anchor, prefer_index)
+    }
+
+    /// Replace `files` with `new_rows`, remapping every index-keyed piece of state by path.
+    /// `anchor` (old/current path) becomes the new current index, unless `prefer_index` is
+    /// given (slideshow shuffle, file removal). Cancels in-flight loads, any transition and
+    /// drops tiles when the list changed. Returns whether a remap happened.
+    fn apply_list(
         &mut self,
         new_rows: Vec<FileEntry>,
         anchor: Option<PathBuf>,
@@ -1075,15 +1468,20 @@ impl ViewerCore {
             self.ensure_current_loaded_and_scene();
             return false;
         }
-        // Indices are about to change: cancel in-flight work (old indices) and drop tiles.
+        // Indices are about to change: cancel in-flight work (old indices), any transition
+        // (the renderer must not keep animating a stale target) and drop tiles.
         self.loader.cancel_all();
         self.loader.flush_tile_queue();
         PIXEL_CACHE.write().clear();
+        bump_tile_cache_epoch();
         self.tiles = None;
         self.animation = None;
-        if self.transition.is_pending() {
-            self.transition.phase = TransitionPhase::Idle;
+        self.load_requested_at.clear();
+        let had_running = self.transition.is_running();
+        if had_running {
+            self.transition.push_cancel_to_renderer(self.sink.as_ref());
         }
+        self.transition.phase = TransitionPhase::Idle;
 
         let new_index_by_path: HashMap<PathBuf, usize> = new_rows
             .iter()
@@ -1114,6 +1512,15 @@ impl ViewerCore {
             &new_index_by_path,
         );
         self.refining = std::mem::take(&mut self.refining)
+            .into_iter()
+            .filter_map(|old_idx| {
+                old_files
+                    .get(old_idx)
+                    .and_then(|f| new_index_by_path.get(&f.path).copied())
+            })
+            .collect();
+        let old_failed_gpu = std::mem::take(&mut self.gpu_demosaic_failed);
+        self.gpu_demosaic_failed = old_failed_gpu
             .into_iter()
             .filter_map(|old_idx| {
                 old_files
@@ -1263,13 +1670,17 @@ impl ViewerCore {
     fn request_load(&mut self, index: usize, path: PathBuf) -> bool {
         self.loader
             .sync_preload_plan(self.current_index, self.files.len(), self.preload_window);
-        self.loader.request_load(
+        let spawned = self.loader.request_load(
             index,
             path,
             self.settings.raw_high_quality,
-            self.settings.raw_demosaic_mode,
+            self.raw_demosaic_mode_for_index(index),
             self.settings.psd_hidden_layer_strategy,
-        )
+        );
+        if spawned {
+            self.load_requested_at.insert(index, Instant::now());
+        }
+        spawned
     }
 
     fn request_current_load(&mut self) {
@@ -1713,11 +2124,139 @@ impl ViewerCore {
             "upload_rejected" => {
                 log::warn!("[siv-viewer] renderer rejected an upload: {data}");
             }
+            "job_done" => self.handle_job_done(data),
+            "job_failed" => self.handle_job_failed(data),
             "transition_start" | "image_uploaded" | "tile_uploaded" | "frame_stats" => {}
             other => {
                 log::debug!("[siv-viewer] ignoring renderer event {other}");
             }
         }
+    }
+
+    fn job_kind_from_event(data: &serde_json::Value) -> Option<GpuJobKind> {
+        match data.get("kind").and_then(|v| v.as_str())? {
+            "raw_demosaic" => Some(GpuJobKind::RawDemosaic),
+            "psd_layer_blend" => Some(GpuJobKind::PsdLayerBlend),
+            "gain_map_compose" => Some(GpuJobKind::GainMapCompose),
+            _ => None,
+        }
+    }
+
+    /// `job_done { image, kind, width, height, hdr }`: the GPU compose job's output is
+    /// registered under `image` (== the asset id). RAW demosaic / gain-map compose flip the
+    /// asset to its live HDR plane; PSD layer blend flips `psd_info.blend_path` to GPU.
+    fn handle_job_done(&mut self, data: &serde_json::Value) {
+        let Some(image) = data.get("image").and_then(|v| v.as_u64()) else {
+            return;
+        };
+        let Some(kind) = Self::job_kind_from_event(data) else {
+            return;
+        };
+        let Some(idx) = self
+            .assets
+            .iter()
+            .find(|(_, asset)| asset.id == image)
+            .map(|(&idx, _)| idx)
+        else {
+            return; // stale event for an evicted asset
+        };
+        let mut fallback_cmd: Option<RenderCmd> = None;
+        if let Some(asset) = self.assets.get_mut(&idx) {
+            let now = Instant::now();
+            let elapsed_ms = match asset.gpu_job.as_mut().filter(|job| job.kind == kind) {
+                Some(job) => {
+                    job.done = true;
+                    job.failed_reason = None;
+                    let ms = now
+                        .saturating_duration_since(job.submitted_at)
+                        .as_millis()
+                        .min(u128::from(u32::MAX)) as u32;
+                    job.submitted_at = now;
+                    Some(ms)
+                }
+                None => None,
+            };
+            match kind {
+                GpuJobKind::RawDemosaic | GpuJobKind::GainMapCompose => {
+                    if let Some(summary) = asset.hdr.as_mut() {
+                        summary.plane_active = true;
+                        summary.deferred = false;
+                        summary.compose_pending = false;
+                    }
+                    if kind == GpuJobKind::RawDemosaic
+                        && let Some(osd) = asset.raw_osd.as_mut()
+                    {
+                        osd.gpu_demosaic_ms = Some(elapsed_ms.unwrap_or(0));
+                    }
+                    // The job output replaced both tables for this id; re-upload the SDR
+                    // fallback so transitions from this image still have an SDR texture.
+                    if let AssetKind::Static { sdr: Some(sdr), .. } = &asset.kind {
+                        fallback_cmd = Some(sdr_upload_cmd(asset.id, sdr));
+                    }
+                }
+                GpuJobKind::PsdLayerBlend => {}
+            }
+        }
+        if let Some(cmd) = fallback_cmd {
+            self.sink.push(cmd);
+        }
+        if idx == self.current_index {
+            self.push_scene();
+        }
+        self.mark_changed();
+    }
+
+    /// `job_failed { image, kind, reason }`: keep the SDR fallback. RAW demosaic failures
+    /// mark the index for CPU LibRaw demosaic and request a CPU retry (the gate accepts the
+    /// CPU profile through `raw_demosaic_mode_for_index`).
+    fn handle_job_failed(&mut self, data: &serde_json::Value) {
+        let Some(image) = data.get("image").and_then(|v| v.as_u64()) else {
+            return;
+        };
+        let Some(kind) = Self::job_kind_from_event(data) else {
+            return;
+        };
+        let reason = data
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed")
+            .to_string();
+        let Some(idx) = self
+            .assets
+            .iter()
+            .find(|(_, asset)| asset.id == image)
+            .map(|(&idx, _)| idx)
+        else {
+            return;
+        };
+        if let Some(asset) = self.assets.get_mut(&idx) {
+            if let Some(job) = asset.gpu_job.as_mut().filter(|job| job.kind == kind) {
+                job.failed_reason = Some(reason);
+                job.done = false;
+            }
+            match kind {
+                GpuJobKind::RawDemosaic | GpuJobKind::GainMapCompose => {
+                    if let Some(summary) = asset.hdr.as_mut() {
+                        summary.plane_active = false;
+                        summary.deferred = true;
+                        summary.compose_pending = false;
+                    }
+                }
+                GpuJobKind::PsdLayerBlend => {}
+            }
+        }
+        if kind == GpuJobKind::RawDemosaic {
+            self.gpu_demosaic_failed.insert(idx);
+            if let Some(path) = self.files.get(idx).map(|f| f.path.clone()) {
+                // Clear any stale registration so the CPU retry is accepted.
+                self.loader.finish_image_request(idx);
+                let _ = self.request_load(idx, path);
+            }
+        }
+        if idx == self.current_index {
+            self.push_scene();
+        }
+        self.mark_changed();
     }
 
     /// The renderer (re)started on a device without our textures: resend everything resident.
@@ -1738,6 +2277,23 @@ impl ViewerCore {
                 .unwrap_or(0);
             for cmd in upload_cmds_for_asset(asset, frame) {
                 self.sink.push(cmd);
+            }
+        }
+        // GPU compose jobs: pending jobs survive in the bridge, but completed ones must be
+        // re-submitted because their output texture lived on the old device (failed jobs are
+        // not retried automatically).
+        let mut job_indices: Vec<usize> = self.assets.keys().copied().collect();
+        job_indices.sort_unstable();
+        for idx in job_indices {
+            let Some(asset) = self.assets.get_mut(&idx) else {
+                continue;
+            };
+            if let Some(job) = asset.gpu_job.as_mut()
+                && job.failed_reason.is_none()
+            {
+                job.done = false;
+                job.submitted_at = Instant::now();
+                self.sink.push(RenderCmd::SubmitJob(job.job.clone()));
             }
         }
         // GPU tiles are gone with the old device; re-upload cached visible tiles or re-request.
@@ -1762,6 +2318,7 @@ impl ViewerCore {
         let mut changed = false;
         changed |= self.drain_scan();
         changed |= self.drain_loader();
+        changed |= self.drain_meta();
         if self.transition.is_pending()
             && self.transition.pending_target() == Some(self.current_index)
             && self.assets.contains_key(&self.current_index)
@@ -1792,6 +2349,22 @@ impl ViewerCore {
             return false;
         }
         self.schedule_preloads(true)
+    }
+
+    /// Collect background EXIF camera / PSD layer probe results.
+    fn drain_meta(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.meta_rx.try_recv() {
+            if let Some(camera) = result.camera {
+                self.camera_meta.insert(result.path.clone(), camera);
+                changed = true;
+            }
+            if let Some(psd) = result.psd {
+                self.psd_probes.insert(result.path.clone(), psd);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn drain_loader(&mut self) -> bool {
@@ -1850,17 +2423,56 @@ impl ViewerCore {
             }
             GateDecision::Accept => {}
         }
+        let load_ms = self
+            .load_requested_at
+            .remove(&idx)
+            .map(|t| t.elapsed().as_millis() as u64);
         let profile = result.decode_profile.clone();
         let preview_bundle = result.preview_bundle;
         let stage = preview_bundle.stage();
+        let raw_osd = result.raw_osd;
+        let psd_osd = result.psd_osd;
         match result.result {
             Ok(data) => {
-                if let Err(err) =
-                    self.install_image_data(idx, data, AssetQuality::Full, &profile, Some(&preview_bundle), Some(stage))
-                {
-                    self.handle_load_failure(idx, &err);
-                } else {
-                    self.loader.clear_capacity_requeue(idx);
+                match self.install_image_data(
+                    idx,
+                    data,
+                    AssetQuality::Full,
+                    &profile,
+                    Some(&preview_bundle),
+                    Some(stage),
+                ) {
+                    Ok(()) => {
+                        self.loader.clear_capacity_requeue(idx);
+                        let path = self.files.get(idx).map(|f| f.path.clone());
+                        if let Some(asset) = self.assets.get_mut(&idx) {
+                            asset.raw_osd = raw_osd;
+                            asset.psd_osd = psd_osd;
+                            asset.load_ms = load_ms;
+                        }
+                        if let Some(path) = path {
+                            let probe_camera = self
+                                .assets
+                                .get(&idx)
+                                .is_some_and(|a| a.raw_osd.is_some())
+                                && !self.camera_meta.contains_key(&path);
+                            let probe_psd = self
+                                .assets
+                                .get(&idx)
+                                .is_some_and(|a| a.psd_osd.is_some())
+                                && !self.psd_probes.contains_key(&path);
+                            if probe_camera || probe_psd {
+                                spawn_metadata_probe(
+                                    path,
+                                    probe_camera,
+                                    probe_psd,
+                                    self.meta_tx.clone(),
+                                    Arc::clone(&self.wake),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => self.handle_load_failure(idx, &err),
                 }
             }
             Err(err) => {
@@ -1874,6 +2486,7 @@ impl ViewerCore {
 
     fn handle_load_failure(&mut self, idx: usize, message: &str) {
         self.refining.remove(&idx);
+        self.load_requested_at.remove(&idx);
         self.failed.insert(idx, message.to_string());
         if idx == self.current_index {
             self.error_message = Some(message.to_string());
@@ -1921,6 +2534,23 @@ impl ViewerCore {
         if let Some(hdr) = update.preview_bundle.hdr() {
             self.apply_preview_hdr(idx, hdr, stage);
         }
+        if let Some(osd) = &update.raw_bootstrap_osd
+            && let Some(asset) = self.assets.get_mut(&idx)
+        {
+            // RAW HQ bootstrap / refine notification: update the RAW OSD row (timings, rank).
+            asset.raw_osd = Some(osd.clone());
+            if let Some(path) = self.files.get(idx).map(|f| f.path.clone())
+                && !self.camera_meta.contains_key(&path)
+            {
+                spawn_metadata_probe(
+                    path,
+                    true,
+                    false,
+                    self.meta_tx.clone(),
+                    Arc::clone(&self.wake),
+                );
+            }
+        }
         if idx == self.current_index && self.assets.contains_key(&idx) {
             if !had_asset {
                 self.activate_current_asset();
@@ -1944,7 +2574,7 @@ impl ViewerCore {
         if !has_asset {
             let id = self.alloc_image_id_for(idx);
             let cmds = vec![sdr_upload_cmd(id, &texture)];
-            let asset = InstalledAsset {
+            let mut asset = InstalledAsset {
                 id,
                 dimensions: [texture.width, texture.height],
                 quality: AssetQuality::Preview,
@@ -1954,13 +2584,15 @@ impl ViewerCore {
                     hdr: None,
                 },
                 hdr: None,
+                sdr_raw: RawPixels::from_decoded(preview),
+                gpu_job: None,
+                raw_osd: None,
+                psd_osd: None,
+                load_ms: None,
                 bytes: 0,
                 last_used: self.now_use(),
             };
-            // bytes
-            let bytes = InstalledAsset::kind_bytes(&asset.kind);
-            let mut asset = asset;
-            asset.bytes = bytes;
+            asset.recompute_bytes();
             self.assets.insert(idx, asset);
             for cmd in cmds {
                 self.sink.push(cmd);
@@ -1985,6 +2617,7 @@ impl ViewerCore {
                     if replace {
                         cmds.push(sdr_upload_cmd(id, &texture));
                         *sdr = Some(texture);
+                        asset.sdr_raw = RawPixels::from_decoded(preview);
                         if asset.quality == AssetQuality::Preview {
                             asset.dimensions = [preview.width, preview.height];
                             push_scene_if_current = true;
@@ -2007,12 +2640,12 @@ impl ViewerCore {
                 }
                 AssetKind::Animated { .. } => {}
             }
-            let bytes = InstalledAsset::kind_bytes(&asset.kind);
-            asset.bytes = bytes;
+            asset.recompute_bytes();
             asset.last_used = use_ticket;
         }
         if reset_tiles {
             PIXEL_CACHE.write().remove_image(idx);
+            bump_tile_cache_epoch();
             self.loader.flush_tile_queue();
             if self.tiles.as_ref().is_some_and(|t| t.index == idx) {
                 if let Some(tiles) = self.tiles.as_mut() {
@@ -2056,10 +2689,15 @@ impl ViewerCore {
                     hdr: Some(plane),
                 },
                 hdr: Some(hdr_summary),
+                sdr_raw: None,
+                gpu_job: None,
+                raw_osd: None,
+                psd_osd: None,
+                load_ms: None,
                 bytes: 0,
                 last_used: self.now_use(),
             };
-            asset.bytes = InstalledAsset::kind_bytes(&asset.kind);
+            asset.recompute_bytes();
             self.assets.insert(idx, asset);
             self.sink.push(cmd);
             return;
@@ -2068,6 +2706,11 @@ impl ViewerCore {
         let mut update_dims: Option<[u32; 2]> = None;
         let use_ticket = self.now_use();
         if let Some(asset) = self.assets.get_mut(&idx) {
+            // A deferred GPU compose job owns the HDR plane for this asset; a stray preview
+            // plane must not compete with its output under the same id.
+            if asset.gpu_job.is_some() {
+                return;
+            }
             match &mut asset.kind {
                 AssetKind::Static { hdr: slot, .. } => {
                     match plane {
@@ -2092,8 +2735,7 @@ impl ViewerCore {
                 }
                 AssetKind::Animated { .. } => {}
             }
-            let bytes = InstalledAsset::kind_bytes(&asset.kind);
-            asset.bytes = bytes;
+            asset.recompute_bytes();
             asset.last_used = use_ticket;
         }
         for cmd in cmds {
@@ -2144,6 +2786,8 @@ impl ViewerCore {
     ) -> Result<(), String> {
         let id = self.alloc_image_id_for(idx);
         let mut hdr: Option<HdrSummary> = None;
+        let mut sdr_raw: Option<RawPixels> = None;
+        let mut pending_job: Option<GpuJob> = None;
         let dimensions: [u32; 2];
         let kind: AssetKind;
         match data {
@@ -2151,6 +2795,7 @@ impl ViewerCore {
                 let texture = SdrTexture::from_decoded(&decoded)
                     .ok_or_else(|| "decoded image has invalid dimensions".to_string())?;
                 dimensions = [texture.width, texture.height];
+                sdr_raw = RawPixels::from_decoded(&decoded);
                 kind = AssetKind::Static {
                     sdr: Some(texture),
                     hdr: None,
@@ -2162,11 +2807,36 @@ impl ViewerCore {
             } => {
                 dimensions = [hdr_buf.width, hdr_buf.height];
                 let fallback_tex = SdrTexture::from_decoded(&fallback);
+                sdr_raw = RawPixels::from_decoded(&fallback);
                 let plane = build_hdr_plane(&hdr_buf);
-                hdr = Some(match &plane {
-                    Some(p) => p.summary,
-                    None => hdr_summary_from_metadata(&hdr_buf.metadata, true),
-                });
+                if plane.is_none() {
+                    // Deferred HDR: RAW GPU demosaic or ISO gain-map compose job. The SDR
+                    // fallback (bootstrap preview / gain-map baseline) stays on screen until
+                    // `job_done` registers the float plane under the same id.
+                    match deferred_hdr_job(
+                        id,
+                        &hdr_buf,
+                        self.tones.to_core().target_hdr_capacity(),
+                    ) {
+                        DeferredHdrJob::RawDemosaic(job) => {
+                            let mut summary = hdr_summary_from_metadata(&hdr_buf.metadata, true);
+                            summary.compose_pending = true;
+                            hdr = Some(summary);
+                            pending_job = Some(GpuJob::RawDemosaic(job));
+                        }
+                        DeferredHdrJob::GainMapCompose(job) => {
+                            let mut summary = hdr_summary_from_metadata(&hdr_buf.metadata, true);
+                            summary.compose_pending = true;
+                            hdr = Some(summary);
+                            pending_job = Some(GpuJob::GainMapCompose(job));
+                        }
+                        DeferredHdrJob::Unsupported => {
+                            hdr = Some(hdr_summary_from_metadata(&hdr_buf.metadata, true));
+                        }
+                    }
+                } else {
+                    hdr = plane.as_ref().map(|p| p.summary);
+                }
                 if plane.is_none() && fallback_tex.is_none() {
                     return Err("HDR image could not be prepared for display".to_string());
                 }
@@ -2267,19 +2937,32 @@ impl ViewerCore {
             }
         }
 
-        let bytes = InstalledAsset::kind_bytes(&kind);
+        let gpu_job = pending_job.map(|job| GpuJobState {
+            kind: job.kind(),
+            job,
+            submitted_at: Instant::now(),
+            done: false,
+            failed_reason: None,
+        });
         let last_used = self.now_use();
-        let asset = InstalledAsset {
+        let mut asset = InstalledAsset {
             id,
             dimensions,
             quality,
             profile: profile.clone(),
             kind,
             hdr,
-            bytes,
+            sdr_raw,
+            gpu_job,
+            raw_osd: None,
+            psd_osd: None,
+            load_ms: None,
+            bytes: 0,
             last_used,
         };
+        asset.recompute_bytes();
         let cmds = upload_cmds_for_asset(&asset, 0);
+        let submit = asset.gpu_job.as_ref().map(|job| job.job.clone());
         self.assets.insert(idx, asset);
         self.failed.remove(&idx);
         self.refining.remove(&idx);
@@ -2293,6 +2976,10 @@ impl ViewerCore {
         }
         for cmd in cmds {
             self.sink.push(cmd);
+        }
+        if let Some(job) = submit {
+            // Queued before SetScene (pushed by activate_current_asset below).
+            self.sink.push(RenderCmd::SubmitJob(job));
         }
         if idx == self.current_index {
             self.error_message = None;
@@ -2648,7 +3335,12 @@ impl ViewerCore {
             self.error_message.clone()
         };
         let hdr = HdrInfo::for_tone_map(self.tones)
-            .with_summary(asset.and_then(|a| a.hdr));
+            .with_summary(asset.and_then(|a| a.hdr))
+            .with_job_error(
+                asset
+                    .and_then(|a| a.gpu_job.as_ref())
+                    .and_then(|job| job.failed_reason.clone()),
+            );
         let animation = self
             .animation
             .as_ref()
@@ -2660,6 +3352,12 @@ impl ViewerCore {
                 playing: a.is_playing(),
             });
         let cached_bytes = self.assets.values().map(|a| a.bytes).sum();
+        let file_size = self.files.get(idx).map(|f| f.size_bytes).filter(|s| *s > 0);
+        let file_modified_unix = self.files.get(idx).and_then(|f| f.modified_unix);
+        let image_mode = asset.map(Self::asset_image_mode);
+        let raw_info = asset.and_then(|a| self.build_raw_info(idx, a));
+        let psd_info = asset.and_then(|a| self.build_psd_info(idx, a));
+        let pixel_source_available = self.pixel_source_available();
         ViewerSnapshot {
             file_name,
             file_path,
@@ -2690,7 +3388,117 @@ impl ViewerCore {
             cached_assets: self.assets.len(),
             cached_bytes,
             error,
+            file_size,
+            file_modified_unix,
+            image_mode,
+            raw_info,
+            psd_info,
+            pixel_source_available,
         }
+    }
+
+    fn asset_image_mode(asset: &InstalledAsset) -> ImageMode {
+        match &asset.kind {
+            AssetKind::Static { .. } => {
+                if asset.hdr.is_some() {
+                    ImageMode::Hdr
+                } else {
+                    ImageMode::Static
+                }
+            }
+            AssetKind::Tiled { .. } => ImageMode::Tiled,
+            AssetKind::Animated { .. } => ImageMode::Animated,
+        }
+    }
+
+    fn build_raw_info(&self, idx: usize, asset: &InstalledAsset) -> Option<RawInfo> {
+        let osd = asset.raw_osd.as_ref()?;
+        let camera = self
+            .files
+            .get(idx)
+            .and_then(|f| self.camera_meta.get(&f.path))
+            .cloned()
+            .unwrap_or_default();
+        let (render_kind, output_size) = match osd.render_pixels {
+            RawRenderPixels::Embedded { width, height } => {
+                (RawRenderKind::Embedded, Some([width, height]))
+            }
+            RawRenderPixels::HqBootstrap { width, height } => {
+                (RawRenderKind::HqBootstrap, Some([width, height]))
+            }
+            RawRenderPixels::FullDevelop { width, height } => {
+                (RawRenderKind::FullDevelop, Some([width, height]))
+            }
+        };
+        let gpu_job = asset
+            .gpu_job
+            .as_ref()
+            .filter(|job| job.kind == GpuJobKind::RawDemosaic);
+        let demosaic_path = match osd.demosaic_backend {
+            None => RawDemosaicPath::Embedded,
+            Some(RawDemosaicBackend::Host) => RawDemosaicPath::Cpu,
+            Some(RawDemosaicBackend::Video) => match gpu_job {
+                Some(job) if job.failed_reason.is_some() => RawDemosaicPath::GpuFailedFallbackCpu,
+                Some(job) if job.done => RawDemosaicPath::Gpu,
+                Some(_) => RawDemosaicPath::GpuPending,
+                None if self.gpu_demosaic_failed.contains(&idx) => {
+                    RawDemosaicPath::GpuFailedFallbackCpu
+                }
+                None => RawDemosaicPath::GpuPending,
+            },
+        };
+        let sensor_size = (osd.sensor_size != (0, 0)).then_some([osd.sensor_size.0, osd.sensor_size.1]);
+        Some(RawInfo {
+            camera: camera.camera,
+            iso: camera.iso,
+            exposure_time: camera.exposure_time,
+            aperture: camera.aperture,
+            focal_length: camera.focal_length,
+            sensor_size,
+            embedded_preview: osd.embedded_preview.map(|(w, h)| [w, h]),
+            output_size,
+            render_kind,
+            demosaic_path,
+            cpu_demosaic_ms: osd.cpu_demosaic_ms,
+            gpu_extract_ms: osd.gpu_extract_ms,
+            gpu_demosaic_ms: osd.gpu_demosaic_ms,
+            load_ms: asset.load_ms,
+            gpu_job_pending: demosaic_path == RawDemosaicPath::GpuPending,
+            gpu_job_error: gpu_job.and_then(|job| job.failed_reason.clone()),
+        })
+    }
+
+    fn build_psd_info(&self, idx: usize, asset: &InstalledAsset) -> Option<PsdInfo> {
+        let osd = asset.psd_osd.as_ref()?;
+        let probe = self
+            .files
+            .get(idx)
+            .and_then(|f| self.psd_probes.get(&f.path));
+        let psd_job = asset
+            .gpu_job
+            .as_ref()
+            .filter(|job| job.kind == GpuJobKind::PsdLayerBlend);
+        let blend_path = match psd_job {
+            Some(job) if job.done && job.failed_reason.is_none() => PsdBlendPath::Gpu,
+            _ => PsdBlendPath::Cpu,
+        };
+        Some(PsdInfo {
+            stage: psd_stage_label(osd.stage),
+            stage_detail: psd_detail_label(osd.stage_detail),
+            compat_reveal: osd.compat_reveal,
+            comp_name: osd.comp_name.clone(),
+            reveal_root: osd.reveal_root.clone(),
+            transfer_uncertain: osd.transfer_uncertain,
+            blend_path,
+            layer_count: probe.map(|p| p.layer_count),
+            visible_layer_count: probe.map(|p| p.visible_layer_count),
+            color_mode: probe.and_then(|p| p.color_mode),
+            depth_bits: probe.map(|p| p.depth_bits),
+            channels: probe.and_then(|p| p.channels),
+            is_psb: probe.is_some_and(|p| p.is_psb),
+            load_ms: asset.load_ms,
+            gpu_job_error: psd_job.and_then(|job| job.failed_reason.clone()),
+        })
     }
 }
 

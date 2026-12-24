@@ -5,7 +5,16 @@ use super::*;
 use crate::hdr::{EXPOSURE_MAX_EV, EXPOSURE_MIN_EV, HdrOutputMode};
 use crate::sink::RecordingSink;
 use crate::snapshot::AssetQuality;
-use siv_core::hdr::types::{HdrImageMetadata, HdrPixelFormat};
+use crate::jobs::tests::{deferred_buffer, hdr_metadata_with, iso_source, raw_source};
+use crate::snapshot::{
+    ImageMode, PsdBlendPath, PsdInfo, RawDemosaicPath, RawInfo, RawRenderKind,
+};
+use siv_core::hdr::types::{HdrImageBuffer, HdrImageMetadata, HdrPixelFormat};
+use siv_core::loader::{
+    PsdOsdInfo, RawDemosaicBackend, RawOsdInfo, RawRenderPixels,
+};
+use siv_extras::pixel::{Pixel, PixelSource};
+use siv_render::PsdLayerBlendJob;
 use siv_core::settings::{
     HdrGainMapSdrDisplayMode, PsdHiddenLayerStrategy, RawDemosaicMode,
     TransitionStyle as CoreTransitionStyle,
@@ -33,6 +42,7 @@ fn set_files(core: &mut ViewerCore, names: &[&str]) {
         .map(|(i, n)| FileEntry {
             path: PathBuf::from(format!("C:/test/{n}")),
             size_bytes: 1000 + i as u64,
+            modified_unix: Some(1_700_000_000 + i as i64),
         })
         .collect();
     core.current_index = 0;
@@ -391,6 +401,7 @@ fn transition_outgoing_image_dropped_when_replaced_outside_window() {
 
 #[test]
 fn slideshow_ticks_advance_stop_and_shuffle() {
+    let _tile_guard = crate::tiles::TILE_CACHE_TEST_LOCK.lock();
     let (mut core, _sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 2);
     set_files(&mut core, &["a.png", "b.png", "c.png", "d.png"]);
     for (i, rgba) in [[0, 0, 0, 255], [1, 0, 0, 255], [2, 0, 0, 255], [3, 0, 0, 255]]
@@ -773,15 +784,18 @@ fn memory_budget_evicts_farthest_neighbours_but_keeps_current() {
     set_files(&mut core, &["0.png", "1.png", "2.png", "3.png", "4.png", "5.png"]);
     core.preload_window = 5; // keep all indices inside the window so only the byte budget evicts
     core.budgets.cache_bytes = 1_000_000;
-    // 40x40 RGBA = 6400 bytes each; six assets = 38 400 bytes.
+    // 40x40 RGBA = 6400 bytes raw (pixel source) + 6400 bytes premultiplied upload = 12 800
+    // accounted bytes per asset; six assets = 76 800 bytes.
+    const ASSET_BYTES: usize = 12_800;
     let id0 = install_solid(&mut core, 0, 40, 40, [0, 0, 0, 255]);
     for i in 1..=5usize {
         install_solid(&mut core, i, 40, 40, [i as u8, 0, 0, 255]);
     }
     assert_eq!(core.assets.len(), 6);
+    assert_eq!(core.snapshot().cached_bytes, ASSET_BYTES * 6);
     sink.take();
     // Budget for two assets: farthest neighbours are evicted first (distance, then LRU).
-    core.budgets.cache_bytes = 6400 * 2 + 100;
+    core.budgets.cache_bytes = (ASSET_BYTES * 2 + 100) as u64;
     core.evict_for_memory_budget();
     let dropped: Vec<u64> = sink
         .take()
@@ -794,7 +808,7 @@ fn memory_budget_evicts_farthest_neighbours_but_keeps_current() {
     assert_eq!(dropped, vec![4, 3, 5, 2], "farthest/LRU first, ids 4,3,5,2");
     let snap = core.snapshot();
     assert_eq!(snap.cached_assets, 2);
-    assert_eq!(snap.cached_bytes, 6400 * 2);
+    assert_eq!(snap.cached_bytes, ASSET_BYTES * 2);
     assert!(core.assets.contains_key(&0) && core.assets.contains_key(&5));
     assert_eq!(core.assets.get(&0).unwrap().id, id0);
     // The current image is always retained even if it alone exceeds the budget.
@@ -836,6 +850,7 @@ fn renderer_ready_resends_background_tone_map_uploads_and_scene() {
 
 #[test]
 fn quality_setting_changes_bump_profile_and_clear_images() {
+    let _tile_guard = crate::tiles::TILE_CACHE_TEST_LOCK.lock();
     let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 1);
     set_files(&mut core, &["a.raw"]);
     install_solid(&mut core, 0, 8, 8, [1, 2, 3, 255]);
@@ -906,6 +921,7 @@ impl TiledImageSource for FakeTiledSource {
 
 #[test]
 fn tiled_image_requests_visible_tiles_and_uploads_tile_results() {
+    let _tile_guard = crate::tiles::TILE_CACHE_TEST_LOCK.lock();
     let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
     set_files(&mut core, &["big.png"]);
     sink.take();
@@ -930,6 +946,14 @@ fn tiled_image_requests_visible_tiles_and_uploads_tile_results() {
     assert_eq!((tiles.cols, tiles.rows, tiles.tile_size), (4, 2, 512));
     assert_eq!(tiles.visible.len(), 8);
     assert_eq!(tiles.pending.len(), 8, "all visible tiles requested");
+    // Pixel inspector on a tiled image: the source is cheap and per-pixel sampling reads the
+    // CPU tile cache; nothing is resident yet, so samples are None and availability is false.
+    assert_eq!(snap.image_mode, Some(ImageMode::Tiled));
+    assert!(!snap.pixel_source_available);
+    let tile_pixels = core.pixel_source().expect("tile pixel source");
+    assert_eq!(tile_pixels.dimensions(), (2048, 1024));
+    assert_eq!(tile_pixels.sample(0, 0), None);
+    assert_eq!(tile_pixels.sample(2047, 1023), None);
     let cmds = sink.take();
     assert!(
         matches!(
@@ -957,6 +981,15 @@ fn tiled_image_requests_visible_tiles_and_uploads_tile_results() {
     }
     let tiles = core.tiles.as_ref().unwrap();
     assert!(tiles.pending.is_empty() && tiles.failed.is_empty());
+    // Every tile is resident in the CPU cache: pixel inspection is now fully available.
+    assert!(core.snapshot().pixel_source_available);
+    let tile_pixels = core.pixel_source().unwrap();
+    assert_eq!(tile_pixels.sample(0, 0), Some(Pixel::new(0x42, 0, 0, 255)));
+    assert_eq!(tile_pixels.sample(2047, 1023), Some(Pixel::new(0x42, 0, 0, 255)));
+    assert_eq!(tile_pixels.sample(2048, 0), None);
+    let region = tile_pixels.extract_region(510, 0, 514, 2);
+    assert_eq!((region.width, region.height), (4, 2));
+    assert!(region.pixels.iter().all(|p| *p == [0x42, 0, 0, 255]));
     let cmds = sink.take();
     let uploads: Vec<_> = cmds
         .iter()
@@ -1014,6 +1047,10 @@ fn tiled_image_requests_visible_tiles_and_uploads_tile_results() {
         "{cmds:?}"
     );
     assert!(core.tiles.as_ref().is_some_and(|t| t.uploaded.is_empty() && !t.pending.is_empty()));
+    // The refined preview cleared the CPU tile cache: the earlier pixel source is stale
+    // (returns None) and availability drops until the tiles are decoded again.
+    assert_eq!(tile_pixels.sample(0, 0), None);
+    assert!(!core.snapshot().pixel_source_available);
 }
 
 #[test]
@@ -1038,4 +1075,722 @@ fn cancel_pending_cancels_only_a_pending_transition() {
     // Cancelling again is a no-op.
     core.handle(ViewerCommand::CancelPending);
     assert!(sink.is_empty());
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Round 2: pixel source, RAW/PSD info, GPU job lifecycle, ZoomAt, RemoveFile/FilesChanged
+// ---------------------------------------------------------------------------------------------
+
+fn raw_osd_video(output_w: u32, output_h: u32) -> RawOsdInfo {
+    RawOsdInfo {
+        sensor_size: (16, 12),
+        embedded_preview: Some((8, 6)),
+        render_pixels: RawRenderPixels::HqBootstrap {
+            width: output_w,
+            height: output_h,
+        },
+        demosaic_backend: Some(RawDemosaicBackend::Video),
+        cpu_demosaic_ms: None,
+        gpu_extract_ms: Some(7),
+        gpu_demosaic_ms: None,
+    }
+}
+
+fn load_result_for(
+    core: &ViewerCore,
+    idx: usize,
+    result: Result<ImageData, siv_core::loader::DecodeError>,
+    raw_osd: Option<RawOsdInfo>,
+    psd_osd: Option<PsdOsdInfo>,
+) -> LoadResult {
+    LoadResult {
+        index: idx,
+        decode_profile: core.display_profile_for(idx),
+        source_key: source_key_for_path(&core.files[idx].path),
+        result,
+        preview_bundle: PreviewBundle::refined(),
+        ultra_hdr_capacity_sensitive: false,
+        sdr_fallback_is_placeholder: false,
+        target_hdr_capacity: 1.0,
+        raw_osd,
+        psd_osd,
+        uploaded_planes: None,
+        device_id: None,
+        staged_gpu_plane_upload: false,
+    }
+}
+
+#[test]
+fn pixel_source_samples_static_assets_and_follows_animation_frames() {
+    let (mut core, _sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    assert!(core.pixel_source().is_none());
+    assert!(!core.pixel_source_available());
+    set_files(&mut core, &["a.png"]);
+    let _ = install_solid(&mut core, 0, 2, 2, [10, 20, 30, 128]);
+    let snap = core.snapshot();
+    assert!(snap.pixel_source_available);
+    assert_eq!(snap.image_mode, Some(ImageMode::Static));
+    assert_eq!(snap.file_size, Some(1000));
+    let src = core.pixel_source().expect("pixel source");
+    assert_eq!(src.dimensions(), (2, 2));
+    // Straight RGBA8: NOT premultiplied by the upload path (upload bytes are [5, 10, 15, 128]).
+    assert_eq!(src.sample(0, 0), Some(Pixel::new(10, 20, 30, 128)));
+    assert_eq!(src.sample(1, 1), Some(Pixel::new(10, 20, 30, 128)));
+    assert_eq!(src.sample(2, 0), None);
+    assert_eq!(src.sample(0, 2), None);
+    let grid = src.extract_region(0, 0, 2, 1);
+    assert_eq!((grid.x0, grid.y0, grid.width, grid.height), (0, 0, 2, 1));
+    assert_eq!(grid.pixels, vec![[10, 20, 30, 128], [10, 20, 30, 128]]);
+    // Out-of-bounds pixels are zero-filled by extract_region.
+    let clipped = src.extract_region(1, 1, 3, 3);
+    assert_eq!((clipped.width, clipped.height), (2, 2));
+    assert_eq!(clipped.pixels[0], [10, 20, 30, 128]);
+    assert_eq!(clipped.pixels[1], [0, 0, 0, 0]);
+
+    // Animation: the pixel source follows the displayed frame.
+    let frame_px = |tag: u8| {
+        let mut px = vec![0u8; 4 * 4 * 4];
+        for p in px.chunks_exact_mut(4) {
+            p.copy_from_slice(&[tag, 0, 0, 255]);
+        }
+        px
+    };
+    let frames = vec![
+        AnimationFrame::new(4, 4, frame_px(10), Duration::from_millis(100)),
+        AnimationFrame::new(4, 4, frame_px(20), Duration::from_millis(100)),
+    ];
+    let profile = core.display_profile_for(0);
+    core.install_image_data(0, ImageData::Animated(frames), AssetQuality::Full, &profile, None, None)
+        .unwrap();
+    assert_eq!(core.snapshot().image_mode, Some(ImageMode::Animated));
+    assert!(core.pixel_source_available());
+    assert_eq!(
+        core.pixel_source().unwrap().sample(1, 1),
+        Some(Pixel::new(10, 0, 0, 255))
+    );
+    core.animation.as_mut().unwrap().frame_started -= Duration::from_millis(120);
+    core.handle(ViewerCommand::AnimationTick);
+    assert_eq!(core.snapshot().animation.unwrap().frame, 1);
+    assert_eq!(
+        core.pixel_source().unwrap().sample(1, 1),
+        Some(Pixel::new(20, 0, 0, 255))
+    );
+}
+
+#[test]
+fn hdr_asset_uses_sdr_fallback_pixels_and_reports_hdr_mode() {
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core, &["pic.hdr"]);
+    sink.take();
+    let profile = core.display_profile_for(0);
+    let data = ImageData::Hdr {
+        hdr: Box::new(hdr_buffer(6, 4, false)),
+        fallback: solid(6, 4, [10, 20, 30, 200]),
+    };
+    core.install_image_data(0, data, AssetQuality::Full, &profile, None, None)
+        .unwrap();
+    let snap = core.snapshot();
+    assert_eq!(snap.image_mode, Some(ImageMode::Hdr));
+    assert_eq!(snap.depth, Some(PixelDepth::Float32));
+    assert!(snap.pixel_source_available);
+    let src = core.pixel_source().expect("HDR SDR fallback pixels");
+    assert_eq!(src.dimensions(), (6, 4));
+    assert_eq!(src.sample(0, 0), Some(Pixel::new(10, 20, 30, 200)));
+}
+
+#[test]
+fn raw_gpu_job_lifecycle_submits_completes_resubmits_and_drops() {
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core, &["pic.raw", "other.png"]);
+    sink.take();
+    let hdr = deferred_buffer(16, 12, hdr_metadata_with(Some(raw_source(16, 12)), None));
+    let fallback = solid(8, 6, [9, 8, 7, 255]);
+    let result = load_result_for(
+        &core,
+        0,
+        Ok(ImageData::Hdr {
+            hdr: Box::new(hdr),
+            fallback,
+        }),
+        Some(raw_osd_video(8, 6)),
+        None,
+    );
+    core.handle_load_result(result);
+
+    // [UploadImage(fallback), SubmitJob(RawDemosaic), SetScene]
+    let cmds = sink.take();
+    assert_eq!(cmds.len(), 3, "{cmds:?}");
+    assert!(
+        matches!(&cmds[0], RenderCmd::UploadImage(u) if u.id == 1 && u.width == 8 && u.height == 6),
+        "{cmds:?}"
+    );
+    match &cmds[1] {
+        RenderCmd::SubmitJob(GpuJob::RawDemosaic(job)) => {
+            assert_eq!(job.output, 1);
+            assert_eq!((job.width, job.height), (16, 12));
+            assert_eq!(job.raw_pixels.len(), 16 * 12);
+            assert_eq!(job.bayer_pattern, [0, 1, 1, 2]);
+            assert_eq!(job.black_level, [0.0; 4]);
+        }
+        other => panic!("RawDemosaic job expected, got {other:?}"),
+    }
+    assert!(
+        matches!(&cmds[2], RenderCmd::SetScene(s) if s.image == Some(1) && s.source_size == Some([16, 12])),
+        "{cmds:?}"
+    );
+
+    let snap = core.snapshot();
+    assert_eq!(snap.image_mode, Some(ImageMode::Hdr));
+    assert!(!snap.hdr.active && snap.hdr.deferred && snap.hdr.compose_pending);
+    assert_eq!(snap.hdr.compose_error, None);
+    assert_eq!(snap.depth, Some(PixelDepth::EightBit));
+    assert!(snap.pixel_source_available);
+    // Bootstrap preview pixels back the inspector until the job finishes; their dimensions
+    // (8x6) can be smaller than the logical 16x12 layout size.
+    assert_eq!(snap.dimensions, Some([16, 12]));
+    let src = core.pixel_source().unwrap();
+    assert_eq!(src.dimensions(), (8, 6));
+    assert_eq!(src.sample(0, 0), Some(Pixel::new(9, 8, 7, 255)));
+    let raw = snap.raw_info.clone().expect("raw info");
+    assert_eq!(
+        raw,
+        RawInfo {
+            camera: None,
+            iso: None,
+            exposure_time: None,
+            aperture: None,
+            focal_length: None,
+            sensor_size: Some([16, 12]),
+            embedded_preview: Some([8, 6]),
+            output_size: Some([8, 6]),
+            render_kind: RawRenderKind::HqBootstrap,
+            demosaic_path: RawDemosaicPath::GpuPending,
+            cpu_demosaic_ms: None,
+            gpu_extract_ms: Some(7),
+            gpu_demosaic_ms: None,
+            load_ms: None,
+            gpu_job_pending: true,
+            gpu_job_error: None,
+        }
+    );
+    assert_eq!(snap.psd_info, None);
+
+    // job_done → HDR plane live; SDR fallback re-uploaded so transitions keep a texture.
+    sink.take();
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_done".into(),
+        data: serde_json::json!({"image": 1, "kind": "raw_demosaic", "width": 16, "height": 12, "hdr": true}),
+    });
+    let cmds = sink.take();
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert!(matches!(&cmds[0], RenderCmd::UploadImage(u) if u.id == 1 && u.width == 8));
+    assert!(matches!(&cmds[1], RenderCmd::SetScene(s) if s.image == Some(1)));
+    let snap = core.snapshot();
+    assert!(snap.hdr.active && !snap.hdr.deferred && !snap.hdr.compose_pending);
+    assert_eq!(snap.depth, Some(PixelDepth::Float32));
+    let raw = snap.raw_info.unwrap();
+    assert_eq!(raw.demosaic_path, RawDemosaicPath::Gpu);
+    assert!(!raw.gpu_job_pending);
+    assert!(raw.gpu_demosaic_ms.is_some(), "GPU job round-trip time recorded");
+    assert_eq!(raw.render_kind, RawRenderKind::HqBootstrap);
+    assert!(core.assets.get(&0).unwrap().gpu_job.as_ref().unwrap().done);
+
+    // renderer_ready re-uploads and re-submits the job (its output lived on the old device).
+    sink.take();
+    core.handle(ViewerCommand::RendererEvent {
+        name: "renderer_ready".into(),
+        data: serde_json::json!({"renderer": "test", "width": 800, "height": 600, "scale": 1.0}),
+    });
+    let cmds = sink.take();
+    let submitted = cmds
+        .iter()
+        .filter(|c| matches!(c, RenderCmd::SubmitJob(GpuJob::RawDemosaic(job)) if job.output == 1))
+        .count();
+    assert_eq!(submitted, 1, "job re-submitted after renderer_ready: {cmds:?}");
+    assert!(cmds.iter().any(|c| matches!(c, RenderCmd::UploadImage(u) if u.id == 1)));
+    assert!(matches!(cmds.last(), Some(RenderCmd::SetScene(s)) if s.image == Some(1)));
+
+    // Removing the file drops its GPU image (and with it any queued/re-registered job).
+    sink.take();
+    core.handle(ViewerCommand::RemoveFile(PathBuf::from("C:/test/pic.raw")));
+    let cmds = sink.take();
+    assert!(
+        cmds.iter().any(|c| matches!(c, RenderCmd::DropImage(1))),
+        "removed asset must be dropped: {cmds:?}"
+    );
+    let snap = core.snapshot();
+    assert_eq!(snap.file_name.as_deref(), Some("other.png"));
+    assert_eq!(snap.raw_info, None);
+    assert!(core.pixel_source().is_none());
+    assert!(!snap.pixel_source_available);
+
+    // A stale job_done for the dropped id is ignored.
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_done".into(),
+        data: serde_json::json!({"image": 1, "kind": "raw_demosaic", "width": 16, "height": 12, "hdr": true}),
+    });
+    assert!(core.pixel_source().is_none());
+
+    // Stale job events for an unknown image id are ignored too.
+    sink.take();
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_failed".into(),
+        data: serde_json::json!({"image": 999, "kind": "raw_demosaic", "reason": "too_large"}),
+    });
+    assert!(sink.is_empty());
+}
+
+#[test]
+fn raw_gpu_job_failure_falls_back_to_cpu_libraw_and_installs_full_develop() {
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core, &["bad.raw", "b.png"]);
+    sink.take();
+    let hdr = deferred_buffer(16, 12, hdr_metadata_with(Some(raw_source(16, 12)), None));
+    let result = load_result_for(
+        &core,
+        0,
+        Ok(ImageData::Hdr {
+            hdr: Box::new(hdr),
+            fallback: solid(8, 6, [9, 8, 7, 255]),
+        }),
+        Some(raw_osd_video(8, 6)),
+        None,
+    );
+    core.handle_load_result(result);
+    sink.take();
+
+    // GPU demosaic job rejected → index marked for CPU, CPU retry requested, fallback stays.
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_failed".into(),
+        data: serde_json::json!({"image": 1, "kind": "raw_demosaic", "reason": "too_large"}),
+    });
+    let snap = core.snapshot();
+    assert!(snap.hdr.deferred && !snap.hdr.active && !snap.hdr.compose_pending);
+    assert_eq!(snap.hdr.compose_error.as_deref(), Some("too_large"));
+    assert_eq!(snap.depth, Some(PixelDepth::EightBit));
+    let raw = snap.raw_info.clone().unwrap();
+    assert_eq!(raw.demosaic_path, RawDemosaicPath::GpuFailedFallbackCpu);
+    assert_eq!(raw.gpu_job_error.as_deref(), Some("too_large"));
+    assert!(!raw.gpu_job_pending);
+    assert!(core.gpu_demosaic_failed.contains(&0));
+    assert_eq!(core.display_requirements(0).raw_demosaic_mode, RawDemosaicMode::Cpu);
+    assert!(
+        core.load_requested_at.contains_key(&0),
+        "CPU retry requested from the loader"
+    );
+    // The fallback scene is re-sent.
+    let cmds = sink.take();
+    assert!(matches!(cmds.last(), Some(RenderCmd::SetScene(s)) if s.image == Some(1)));
+    // renderer_ready must not resubmit the failed job.
+    core.handle(ViewerCommand::RendererEvent {
+        name: "renderer_ready".into(),
+        data: serde_json::json!({"renderer": "test", "width": 800, "height": 600, "scale": 1.0}),
+    });
+    assert!(!sink.take().iter().any(|c| matches!(c, RenderCmd::SubmitJob(_))));
+
+    // CPU LibRaw result arrives (profile Cpu matches the per-index override) → full HDR plane.
+    let mut cpu_hdr = HdrImageBuffer {
+        width: 16,
+        height: 12,
+        format: HdrPixelFormat::Rgba32Float,
+        color_space: siv_core::hdr::types::HdrColorSpace::LinearSrgb,
+        metadata: hdr_metadata_with(None, None),
+        rgba_f32: Arc::new(vec![0.25; 16 * 12 * 4]),
+    };
+    cpu_hdr.metadata.reference = siv_core::hdr::types::HdrReference::SceneLinear;
+    let osd = RawOsdInfo {
+        sensor_size: (16, 12),
+        embedded_preview: Some((8, 6)),
+        render_pixels: RawRenderPixels::FullDevelop {
+            width: 16,
+            height: 12,
+        },
+        demosaic_backend: Some(RawDemosaicBackend::Host),
+        cpu_demosaic_ms: Some(42),
+        gpu_extract_ms: None,
+        gpu_demosaic_ms: None,
+    };
+    sink.take();
+    let cpu_result = load_result_for(
+        &core,
+        0,
+        Ok(ImageData::Hdr {
+            hdr: Box::new(cpu_hdr),
+            fallback: solid(16, 12, [1, 2, 3, 255]),
+        }),
+        Some(osd),
+        None,
+    );
+    core.handle_load_result(cpu_result);
+    let snap = core.snapshot();
+    let raw = snap.raw_info.expect("raw info after CPU retry");
+    assert_eq!(raw.demosaic_path, RawDemosaicPath::Cpu);
+    assert_eq!(raw.render_kind, RawRenderKind::FullDevelop);
+    assert_eq!(raw.output_size, Some([16, 12]));
+    assert_eq!(raw.cpu_demosaic_ms, Some(42));
+    assert_eq!(raw.gpu_job_error, None);
+    assert!(snap.hdr.active && !snap.hdr.deferred);
+    assert_eq!(snap.depth, Some(PixelDepth::Float32));
+    let cmds = sink.take();
+    assert!(cmds.iter().any(|c| matches!(c, RenderCmd::UploadHdrImage(h) if h.id == 1 && h.width == 16)));
+}
+
+#[test]
+fn gain_map_compose_job_lifecycle_done_and_failure_fallback() {
+    // --- success: gain map job submitted from iso_deferred, job_done makes the HDR plane live.
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core, &["ultra.jpg"]);
+    sink.take();
+    let hdr = deferred_buffer(4, 2, hdr_metadata_with(None, Some(iso_source(4, 2, 2, 1))));
+    let result = load_result_for(
+        &core,
+        0,
+        Ok(ImageData::Hdr {
+            hdr: Box::new(hdr),
+            fallback: solid(4, 2, [100, 150, 200, 255]),
+        }),
+        None,
+        None,
+    );
+    core.handle_load_result(result);
+    let cmds = sink.take();
+    assert_eq!(cmds.len(), 3, "{cmds:?}");
+    assert!(matches!(&cmds[0], RenderCmd::UploadImage(u) if u.id == 1 && u.width == 4));
+    match &cmds[1] {
+        RenderCmd::SubmitJob(GpuJob::GainMapCompose(job)) => {
+            assert_eq!(job.output, 1);
+            assert_eq!((job.width, job.height), (4, 2));
+            assert_eq!(job.sdr_pixels.len(), 4 * 2 * 4);
+            assert_eq!((job.gain_width, job.gain_height), (2, 1));
+            assert_eq!(job.gain_pixels.len(), 2 * 1 * 4);
+            assert_eq!(job.gain_map_max, [2.5, 1.5, 1.0]);
+            assert_eq!(job.hdr_capacity_min, 1.0);
+            assert_eq!(job.hdr_capacity_max, 4.0);
+            let expected_target = 1000.0 / 203.0;
+            assert!(
+                (job.target_hdr_capacity - expected_target).abs() < 1e-4,
+                "target capacity {}",
+                job.target_hdr_capacity
+            );
+        }
+        other => panic!("GainMapCompose job expected, got {other:?}"),
+    }
+    assert!(matches!(&cmds[2], RenderCmd::SetScene(s) if s.image == Some(1)));
+
+    let snap = core.snapshot();
+    assert_eq!(snap.image_mode, Some(ImageMode::Hdr));
+    assert!(!snap.hdr.active && snap.hdr.deferred && snap.hdr.compose_pending);
+    assert_eq!(snap.depth, Some(PixelDepth::EightBit));
+    assert_eq!(snap.raw_info, None);
+    // Baseline SDR plane backs the pixel inspector (straight RGBA8).
+    assert_eq!(
+        core.pixel_source().unwrap().sample(0, 0),
+        Some(Pixel::new(100, 150, 200, 255))
+    );
+
+    sink.take();
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_done".into(),
+        data: serde_json::json!({"image": 1, "kind": "gain_map_compose", "width": 4, "height": 2, "hdr": true}),
+    });
+    let cmds = sink.take();
+    assert!(matches!(&cmds[..], [RenderCmd::UploadImage(_), RenderCmd::SetScene(s)] if s.image == Some(1)), "{cmds:?}");
+    let snap = core.snapshot();
+    assert!(snap.hdr.active && !snap.hdr.deferred && !snap.hdr.compose_pending);
+    assert_eq!(snap.depth, Some(PixelDepth::Float32));
+
+    // --- failure: keep the SDR baseline, record the error, never resubmit on renderer_ready.
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core, &["ultra.jpg"]);
+    sink.take();
+    let hdr = deferred_buffer(4, 2, hdr_metadata_with(None, Some(iso_source(4, 2, 2, 1))));
+    let result = load_result_for(
+        &core,
+        0,
+        Ok(ImageData::Hdr {
+            hdr: Box::new(hdr),
+            fallback: solid(4, 2, [100, 150, 200, 255]),
+        }),
+        None,
+        None,
+    );
+    core.handle_load_result(result);
+    sink.take();
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_failed".into(),
+        data: serde_json::json!({"image": 1, "kind": "gain_map_compose", "reason": "size_mismatch"}),
+    });
+    let snap = core.snapshot();
+    assert!(!snap.hdr.active && snap.hdr.deferred && !snap.hdr.compose_pending);
+    assert_eq!(snap.hdr.compose_error.as_deref(), Some("size_mismatch"));
+    assert_eq!(snap.depth, Some(PixelDepth::EightBit));
+    assert!(!core.loader.is_loading(0), "gain-map failures do not trigger a loader retry");
+    let cmds = sink.take();
+    assert!(matches!(cmds.last(), Some(RenderCmd::SetScene(s)) if s.image == Some(1)));
+    core.handle(ViewerCommand::RendererEvent {
+        name: "renderer_ready".into(),
+        data: serde_json::json!({"renderer": "test", "width": 800, "height": 600, "scale": 1.0}),
+    });
+    let cmds = sink.take();
+    assert!(!cmds.iter().any(|c| matches!(c, RenderCmd::SubmitJob(_))), "{cmds:?}");
+    assert!(cmds.iter().any(|c| matches!(c, RenderCmd::UploadImage(u) if u.id == 1)));
+}
+
+#[test]
+fn psd_info_maps_osd_probe_and_layer_blend_job_paths() {
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core, &["doc.psd"]);
+    core.psd_probes.insert(
+        PathBuf::from("C:/test/doc.psd"),
+        PsdFileProbe {
+            layer_count: 3,
+            visible_layer_count: 2,
+            color_mode: Some("RGB"),
+            depth_bits: 8,
+            channels: Some(3),
+            is_psb: false,
+        },
+    );
+    let result = load_result_for(
+        &core,
+        0,
+        Ok(ImageData::Static(solid(8, 4, [10, 20, 30, 255]))),
+        None,
+        Some(PsdOsdInfo::p25a_layer_comp(Some("Comp 1".to_string()))),
+    );
+    core.handle_load_result(result);
+    let snap = core.snapshot();
+    assert_eq!(snap.image_mode, Some(ImageMode::Static));
+    assert_eq!(snap.file_size, Some(1000));
+    assert_eq!(snap.file_modified_unix, Some(1_700_000_000));
+    assert_eq!(snap.raw_info, None);
+    assert_eq!(
+        snap.psd_info,
+        Some(PsdInfo {
+            stage: "P2.5a",
+            stage_detail: "layer_comp",
+            compat_reveal: true,
+            comp_name: Some("Comp 1".to_string()),
+            reveal_root: None,
+            transfer_uncertain: false,
+            blend_path: PsdBlendPath::Cpu,
+            layer_count: Some(3),
+            visible_layer_count: Some(2),
+            color_mode: Some("RGB"),
+            depth_bits: Some(8),
+            channels: Some(3),
+            is_psb: false,
+            load_ms: None,
+            gpu_job_error: None,
+        })
+    );
+
+    // Synthetic PSD layer-blend job: job_done flips blend_path to GPU and re-shows the scene
+    // (no SDR re-upload — the job output is an SDR image registered under the asset id).
+    let now = Instant::now();
+    core.assets.get_mut(&0).unwrap().gpu_job = Some(GpuJobState {
+        kind: GpuJobKind::PsdLayerBlend,
+        job: GpuJob::PsdLayerBlend(PsdLayerBlendJob::new(1, 8, 4)),
+        submitted_at: now,
+        done: false,
+        failed_reason: None,
+    });
+    sink.take();
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_done".into(),
+        data: serde_json::json!({"image": 1, "kind": "psd_layer_blend", "width": 8, "height": 4, "hdr": false}),
+    });
+    let snap = core.snapshot();
+    let psd = snap.psd_info.clone().unwrap();
+    assert_eq!(psd.blend_path, PsdBlendPath::Gpu);
+    assert_eq!(psd.gpu_job_error, None);
+    assert_eq!(snap.depth, Some(PixelDepth::EightBit));
+    let cmds = sink.take();
+    assert!(matches!(&cmds[..], [RenderCmd::SetScene(s)] if s.image == Some(1)), "{cmds:?}");
+
+    // Failure: blend_path falls back to CPU with the job error recorded.
+    core.handle(ViewerCommand::RendererEvent {
+        name: "job_failed".into(),
+        data: serde_json::json!({"image": 1, "kind": "psd_layer_blend", "reason": "clip_group_missing"}),
+    });
+    let snap = core.snapshot();
+    let psd = snap.psd_info.unwrap();
+    assert_eq!(psd.blend_path, PsdBlendPath::Cpu);
+    assert_eq!(psd.gpu_job_error.as_deref(), Some("clip_group_missing"));
+    assert_eq!(psd.stage, "P2.5a");
+
+    // P2 strict stage mapping without probe data.
+    let (mut core2, _sink2) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core2, &["flat.psd"]);
+    let result = load_result_for(
+        &core2,
+        0,
+        Ok(ImageData::Static(solid(8, 4, [1, 2, 3, 255]))),
+        None,
+        Some(PsdOsdInfo::p2_strict()),
+    );
+    core2.handle_load_result(result);
+    let psd = core2.snapshot().psd_info.unwrap();
+    assert_eq!((psd.stage, psd.stage_detail), ("P2", "strict"));
+    assert!(!psd.compat_reveal);
+    assert_eq!(psd.blend_path, PsdBlendPath::Cpu);
+    assert_eq!(psd.layer_count, None);
+    assert_eq!(psd.color_mode, None);
+    assert!(!psd.is_psb);
+}
+
+#[test]
+fn zoom_at_command_adjusts_pan_and_remove_file_navigates() {
+    let _tile_guard = crate::tiles::TILE_CACHE_TEST_LOCK.lock();
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 2);
+    set_files(&mut core, &["a.png", "b.png", "c.png", "d.png"]);
+    let id_a = install_solid(&mut core, 0, 1600, 1200, [0, 0, 0, 255]);
+    let id_b = install_solid(&mut core, 1, 8, 8, [1, 0, 0, 255]);
+    let id_c = install_solid(&mut core, 2, 8, 8, [2, 0, 0, 255]);
+    let id_d = install_solid(&mut core, 3, 8, 8, [3, 0, 0, 255]);
+    assert_eq!((id_a, id_b, id_c, id_d), (1, 2, 3, 4));
+
+    // ZoomAt: 2x about physical pointer (560, 140) from the untouched fit view.
+    sink.take();
+    core.handle(ViewerCommand::ZoomAt {
+        factor: 2.0,
+        pointer: [560.0, 140.0],
+    });
+    let snap = core.snapshot();
+    assert!((snap.zoom_factor - 2.0).abs() < 1e-5);
+    assert!(
+        (snap.pan[0] + 160.0).abs() < 1e-3 && (snap.pan[1] - 160.0).abs() < 1e-3,
+        "pan {:?}",
+        snap.pan
+    );
+    assert_eq!(snap.zoom_percent, 100, "fit 0.5 × zoom 2 = 100%");
+    let cmds = sink.take();
+    assert!(
+        matches!(cmds.last(), Some(RenderCmd::SetScene(s)) if (s.zoom - 2.0).abs() < 1e-5 && (s.pan[0] + 160.0).abs() < 1e-3 && (s.pan[1] - 160.0).abs() < 1e-3),
+        "{cmds:?}"
+    );
+    // ZoomAt clamps to the mode maximum (20x physical pixels → zoom factor 40 here).
+    core.handle(ViewerCommand::ZoomAt {
+        factor: 1e6,
+        pointer: [560.0, 140.0],
+    });
+    assert!((core.snapshot().zoom_factor - 40.0).abs() < 1e-3);
+    assert_eq!(core.snapshot().zoom_percent, 2000);
+    // Invalid input does nothing.
+    sink.take();
+    core.handle(ViewerCommand::ZoomAt {
+        factor: f32::NAN,
+        pointer: [1.0, 2.0],
+    });
+    assert!(sink.is_empty());
+    core.handle(ViewerCommand::ResetZoom);
+    assert_eq!(core.snapshot().zoom_factor, 1.0);
+
+    // --- RemoveFile: non-current removal keeps the current file and view, drops its image.
+    core.handle(ViewerCommand::Goto(1)); // current = b.png
+    assert_eq!(core.snapshot().file_name.as_deref(), Some("b.png"));
+    core.handle(ViewerCommand::RotateCw);
+    core.handle(ViewerCommand::PanBy([5.0, -4.0]));
+    let before = core.snapshot();
+    sink.take();
+    core.handle(ViewerCommand::RemoveFile(PathBuf::from("C:/test/c.png")));
+    let snap = core.snapshot();
+    assert_eq!(snap.count, 3);
+    assert_eq!(snap.index, 1);
+    assert_eq!(snap.file_name.as_deref(), Some("b.png"));
+    assert_eq!(snap.rotation, before.rotation);
+    assert_eq!(snap.pan, before.pan);
+    assert_eq!(snap.zoom_factor, before.zoom_factor);
+    let mut keys: Vec<usize> = core.assets.keys().copied().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec![0, 1, 2]);
+    assert_eq!(core.assets.get(&0).unwrap().id, id_a);
+    assert_eq!(core.assets.get(&1).unwrap().id, id_b);
+    assert_eq!(core.assets.get(&2).unwrap().id, id_d, "d.png remapped from 3 to 2");
+    let cmds = sink.take();
+    assert!(cmds.iter().any(|c| matches!(c, RenderCmd::DropImage(id) if *id == id_c)), "removed c.png dropped: {cmds:?}");
+    assert!(!cmds.iter().any(|c| matches!(c, RenderCmd::DropImage(id) if *id == id_d)));
+    assert!(
+        cmds.iter().any(|c| matches!(c, RenderCmd::SetScene(s) if s.image == Some(id_b) && s.rotation == before.rotation && s.pan == before.pan)),
+        "{cmds:?}"
+    );
+    assert_eq!(core.snapshot().file_size, Some(1001));
+
+    // --- Removing the current file advances to the next file (d.png) and resets the view.
+    sink.take();
+    core.handle(ViewerCommand::RemoveFile(PathBuf::from("C:/test/b.png")));
+    let snap = core.snapshot();
+    assert_eq!(snap.count, 2);
+    assert_eq!(snap.index, 1);
+    assert_eq!(snap.position, 2);
+    assert_eq!(snap.file_name.as_deref(), Some("d.png"));
+    assert_eq!(snap.rotation, 0);
+    assert_eq!(snap.pan, [0.0, 0.0]);
+    assert_eq!(snap.zoom_factor, 1.0);
+    let cmds = sink.take();
+    assert!(cmds.iter().any(|c| matches!(c, RenderCmd::DropImage(id) if *id == id_b)));
+    let last_scene = cmds.iter().rev().find_map(|c| match c {
+        RenderCmd::SetScene(s) => Some(s.image),
+        _ => None,
+    });
+    assert_eq!(last_scene, Some(Some(id_d)), "{cmds:?}");
+
+    // --- Removing the last file falls back to the previous one (a.png).
+    core.handle(ViewerCommand::RemoveFile(PathBuf::from("C:/test/d.png")));
+    let snap = core.snapshot();
+    assert_eq!(snap.count, 1);
+    assert_eq!(snap.index, 0);
+    assert_eq!(snap.file_name.as_deref(), Some("a.png"));
+
+    // --- Removing the final file clears caches/GPU images and shows the background.
+    sink.take();
+    core.handle(ViewerCommand::RemoveFile(PathBuf::from("C:/test/a.png")));
+    let snap = core.snapshot();
+    assert_eq!(snap.count, 0);
+    assert_eq!(snap.file_name, None);
+    assert_eq!(snap.index, 0);
+    assert_eq!(snap.position, 0);
+    assert_eq!(snap.cached_assets, 0);
+    assert_eq!(snap.image_mode, None);
+    assert!(!snap.pixel_source_available);
+    let cmds = sink.take();
+    assert!(cmds.iter().any(|c| matches!(c, RenderCmd::ClearImages)), "{cmds:?}");
+    assert!(matches!(cmds.last(), Some(RenderCmd::SetScene(s)) if s.image.is_none()));
+
+    // Unknown path is a no-op.
+    core.handle(ViewerCommand::RemoveFile(PathBuf::from("C:/test/nope.png")));
+    assert!(sink.is_empty());
+
+    // SelectIndex is an alias of Goto.
+    set_files(&mut core, &["a.png", "x.png", "c.png"]);
+    install_solid(&mut core, 2, 8, 8, [5, 5, 5, 255]);
+    core.handle(ViewerCommand::SelectIndex(2));
+    assert_eq!(core.current_index(), 2);
+}
+
+#[test]
+fn files_changed_clears_failures_and_retries_current() {
+    let (mut core, _sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 1);
+    set_files(&mut core, &["x.png", "y.png"]);
+    core.failed.insert(0, "boom".to_string());
+    core.failed.insert(1, "broken".to_string());
+    core.error_message = Some("boom".to_string());
+    assert!(core.loader.in_flight_profile(0).is_none());
+    core.handle(ViewerCommand::FilesChanged);
+    let snap = core.snapshot();
+    assert_eq!(snap.error, None);
+    assert!(!snap.loading.failed);
+    assert!(core.failed.is_empty());
+    assert_eq!(core.error_message, None);
+    // The current image is requested again now that its failed mark is gone. (The fake
+    // path is rejected immediately by the loader, so observe the request timestamp rather
+    // than the in-flight registration.)
+    assert!(core.load_requested_at.contains_key(&0));
+    // A failed file is not re-requested while its failed mark exists (regression guard).
+    let (mut core2, _sink2) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 0);
+    set_files(&mut core2, &["x.png"]);
+    core2.failed.insert(0, "boom".to_string());
+    assert!(!core2.schedule_preloads(true));
+    assert!(!core2.loader.is_loading(0));
 }

@@ -129,6 +129,27 @@ fn open_folder_load_navigate_transition_and_refresh_with_real_loader() {
     assert_eq!(snap.zoom_factor, 1.0);
     assert_eq!(snap.zoom_percent, 1250, "64x32 fit in 800x600 = 12.5x = 1250%");
     assert_eq!(snap.error, None);
+    // Round 2 snapshot fields: file metadata, pipeline mode, pixel inspector.
+    assert_eq!(
+        snap.file_size,
+        Some(std::fs::metadata(dir.path().join("a.png")).unwrap().len())
+    );
+    assert!(snap.file_modified_unix.is_some());
+    assert_eq!(snap.image_mode, Some(ImageMode::Static));
+    assert_eq!(snap.raw_info, None);
+    assert_eq!(snap.psd_info, None);
+    assert!(snap.pixel_source_available);
+    let pixels = core.pixel_source().expect("pixel source for a.png");
+    assert_eq!(pixels.dimensions(), (64, 32));
+    // Straight (non-premultiplied) RGBA8: pixel (0,0) keeps its raw values even though the
+    // upload payload was premultiplied to [100, 50, 25, 128].
+    assert_eq!(pixels.sample(0, 0), Some(Pixel::new(200, 100, 50, 128)));
+    assert_eq!(pixels.sample(1, 0), Some(Pixel::new(200, 100, 50, 255)));
+    assert_eq!(pixels.sample(64, 0), None);
+    assert_eq!(
+        pixels.extract_region(0, 0, 2, 1).pixels,
+        vec![[200, 100, 50, 128], [200, 100, 50, 255]]
+    );
     // Preload fetched b.jpg (window 1) into the asset cache.
     assert!(snap.cached_assets >= 2, "neighbour preload: {snap:?}");
 
@@ -219,6 +240,12 @@ fn open_folder_load_navigate_transition_and_refresh_with_real_loader() {
     assert_eq!(b_scene.rotation, 0);
     let b_id = b_scene.image.expect("b image id");
     assert_ne!(b_id, 1);
+    assert_eq!(snap.file_size, Some(std::fs::metadata(dir.path().join("b.jpg")).unwrap().len()));
+    // The pixel source follows the current image (JPEG decoded to RGBA8, opaque).
+    let pixels = core.pixel_source().expect("pixel source for b.jpg");
+    assert_eq!(pixels.dimensions(), (32, 64));
+    let px = pixels.sample(10, 10).expect("b.jpg pixel");
+    assert!(px.a == 255 && (px.r as i32 - 128).abs() <= 3 && (px.g as i32 - 128).abs() <= 3, "{px:?}");
 
     // --- Transition on Next: c.png with Fade/300 ms → StartTransition ---
     core.handle(ViewerCommand::SetTransition {
@@ -350,5 +377,115 @@ fn open_folder_load_navigate_transition_and_refresh_with_real_loader() {
         pump_until(&mut core, Duration::from_secs(20), |c| c.snapshot().file_name.as_deref() == Some("a.png") && c.snapshot().loading.stage == LoadingStage::Ready),
         "snapshot: {:?}",
         core.snapshot()
+    );
+}
+
+/// Minimal flattened PSD/PSB bytes: 8x4 RGB, 8-bit, compression 0 (planar R,G,B), no layers.
+/// Mirrors `scripts/gen_psd_compress_fixtures.py` (upstream fixture generator).
+fn minimal_flat_psd_rgb8() -> Vec<u8> {
+    const W: u32 = 8;
+    const H: u32 = 4;
+    const C: u32 = 3;
+    let mut planar = vec![0u8; (C * W * H) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let i = (y * W + x) as usize;
+            planar[i] = (x * 17 + y * 3) as u8;
+            planar[(W * H) as usize + i] = (x * 9 + y * 11) as u8;
+            planar[2 * (W * H) as usize + i] = (255 - x * 13 - y * 5) as u8;
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"8BPS");
+    out.extend_from_slice(&1u16.to_be_bytes()); // version 1 (PSD)
+    out.extend_from_slice(&[0u8; 6]);
+    out.extend_from_slice(&(C as u16).to_be_bytes());
+    out.extend_from_slice(&H.to_be_bytes());
+    out.extend_from_slice(&W.to_be_bytes());
+    out.extend_from_slice(&8u16.to_be_bytes()); // depth
+    out.extend_from_slice(&3u16.to_be_bytes()); // RGB colour mode
+    out.extend_from_slice(&0u32.to_be_bytes()); // colour mode data
+    out.extend_from_slice(&0u32.to_be_bytes()); // image resources
+    out.extend_from_slice(&0u32.to_be_bytes()); // layer and mask info
+    out.extend_from_slice(&0u16.to_be_bytes()); // raw image data compression
+    out.extend_from_slice(&planar);
+    out
+}
+
+#[test]
+fn psd_flat_document_decodes_with_psd_info_and_pixel_source() {
+    let dir = TempDir::new("psd");
+    std::fs::write(dir.path().join("doc.psd"), minimal_flat_psd_rgb8()).unwrap();
+    let sink = RecordingSink::new_arc();
+    let mut core = ViewerCore::new(ViewerConfig::new(
+        sink.clone(),
+        noop_wake(),
+        CanvasMetrics::new(800, 600, 1.0),
+        Settings {
+            auto_switch: false,
+            ..Settings::default()
+        },
+    ));
+    core.handle(ViewerCommand::OpenFolder {
+        path: dir.path().to_path_buf(),
+        recursive: false,
+    });
+    assert!(
+        pump_until(&mut core, Duration::from_secs(20), |c| {
+            let s = c.snapshot();
+            s.count == 1
+                && !s.scanning
+                && s.loading.stage == LoadingStage::Ready
+                && s.psd_info.as_ref().is_some_and(|p| p.color_mode.is_some())
+        }),
+        "snapshot: {:?}",
+        core.snapshot()
+    );
+    let snap = core.snapshot();
+    assert_eq!(snap.file_name.as_deref(), Some("doc.psd"));
+    assert_eq!(snap.dimensions, Some([8, 4]));
+    assert_eq!(snap.image_mode, Some(ImageMode::Static));
+    assert_eq!(snap.depth, Some(PixelDepth::EightBit));
+    assert_eq!(snap.quality, Some(AssetQuality::Full));
+    assert!(snap.pixel_source_available);
+    assert_eq!(
+        snap.file_size,
+        Some(std::fs::metadata(dir.path().join("doc.psd")).unwrap().len())
+    );
+    let psd = snap.psd_info.clone().expect("psd info");
+    assert_eq!(psd.stage, "P1");
+    assert_eq!(psd.stage_detail, "flattened");
+    assert!(!psd.compat_reveal);
+    assert_eq!(psd.comp_name, None);
+    assert_eq!(psd.blend_path, PsdBlendPath::Cpu);
+    assert_eq!(psd.layer_count, Some(0));
+    assert_eq!(psd.visible_layer_count, Some(0));
+    assert_eq!(psd.color_mode, Some("RGB"));
+    assert_eq!(psd.depth_bits, Some(8));
+    assert_eq!(psd.channels, Some(3));
+    assert!(!psd.is_psb);
+    assert!(psd.load_ms.is_some(), "request→install time recorded");
+    assert_eq!(psd.gpu_job_error, None);
+    assert_eq!(snap.raw_info, None);
+    assert_eq!(snap.error, None);
+
+    // Pixel inspector reads the decoded straight RGBA8 buffer (R,G,B from the planar data).
+    let src = core.pixel_source().expect("pixel source");
+    assert_eq!(src.dimensions(), (8, 4));
+    assert_eq!(src.sample(0, 0), Some(Pixel::new(0, 0, 255, 255)));
+    assert_eq!(src.sample(1, 0), Some(Pixel::new(17, 9, 242, 255)));
+    assert_eq!(src.sample(0, 1), Some(Pixel::new(3, 11, 250, 255)));
+    assert_eq!(src.sample(7, 3), Some(Pixel::new(128, 96, 149, 255)));
+    assert_eq!(src.sample(8, 0), None);
+
+    // The recorded command stream contains the decoded PSD upload + scene.
+    let cmds = sink.snapshot();
+    assert!(
+        cmds.iter().any(|c| matches!(c, RenderCmd::UploadImage(u) if u.width == 8 && u.height == 4)),
+        "{cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(c, RenderCmd::SetScene(s) if s.source_size == Some([8, 4]))),
+        "{cmds:?}"
     );
 }

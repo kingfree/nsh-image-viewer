@@ -28,6 +28,8 @@ pub(crate) mod cicp;
 pub mod decode;
 pub mod exr_tiled;
 pub(crate) mod gain_map;
+// nsh-image-viewer: viewer needs the ISO gain-map descriptor fields for the GPU compose job.
+pub use gain_map::GainMapMetadata;
 pub mod heif;
 #[cfg(feature = "heif-native")]
 pub(crate) mod heif_apple_gain_map;

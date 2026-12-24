@@ -30,8 +30,23 @@ pub enum ViewerCommand {
     Last,
     /// 0-based index; out-of-range is ignored.
     Goto(usize),
+    /// Alias of [`Self::Goto`] (0-based index).
+    SelectIndex(usize),
+    /// Drop a file from the list after a delete/cut. Removing the current file advances to
+    /// the next one (or the previous one when the last file was removed) and resets the view;
+    /// removing another file just shifts indices (the current file stays current). Cached
+    /// assets are remapped by path; the removed file's GPU image is dropped.
+    RemoveFile(PathBuf),
+    /// Notification that files may have changed on disk after a delete/cut: clears failed
+    /// load marks (so failed files are retried), clears the current error and reloads the
+    /// current image when it has no asset. Use [`Self::Refresh`] to rescan the folder.
+    FilesChanged,
     /// Zoom by ×1.1 (clamped to [`ZOOM_FACTOR_MIN`, max zoom for the current mode]).
     ZoomIn,
+    /// Zoom about a screen point given in **physical pixels** (top-left of the canvas):
+    /// multiplies the zoom factor by `factor` and adjusts the pan so the image point under
+    /// `pointer` stays under the pointer (upstream `zoom_at_mouse`). Clamped like ZoomIn.
+    ZoomAt { factor: f32, pointer: [f32; 2] },
     /// Zoom by ÷1.1.
     ZoomOut,
     /// Multiply the zoom factor by `factor` (> 0, finite); clamped like [`Self::ZoomIn`].
