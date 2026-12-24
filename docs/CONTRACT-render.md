@@ -33,7 +33,10 @@ Commands are processed in order at the start of the next `render()`.
 | `UploadImage(ImageUpload)` | `id: ImageId` (`u64`), `width: u32`, `height: u32`, `pixels: Arc<[u8]>` | Upload or replace an SDR image. `pixels` is RGBA8, row-major, tightly packed, `width * height * 4` bytes, **sRGB-encoded with premultiplied alpha** (the bytes egui's `ColorImage::from_rgba_unmultiplied` produces: `c' = round(c * a / 255)` per RGB channel; opaque images are unchanged). `width`/`height` are also the image's source size for layout. |
 | `UploadTile(TileUpload)` | `id`, `tile_size`, `col`, `row`, `width`, `height`, `pixels: Arc<[u8]>` | Upload or replace one tile of a tiled image (same RGBA8 premultiplied sRGB bytes as `UploadImage`). `col`/`row` index a grid of `tile_size`-pixel tiles from the image's top-left; `width`/`height` are the tile's pixel size (≤ `tile_size`; edge tiles are clipped). The first tile of a new `tile_size` for an id drops older-grid tiles of that id. |
 | `UploadHdrImage(HdrImageUpload)` | `id`, `width`, `height`, `pixels: Arc<[f32]>`, `color_space`, `transfer`, `reference`, `sdr_grade_clamp` | Upload or replace a linear HDR float plane: RGBA32F, `width * height * 4` floats, row-major. Drawn tone-mapped to SDR (see "HDR"), taking precedence over an SDR texture uploaded for the same id (which stays as fallback). |
-| `SetToneMap(ToneMapSettings)` | `{ exposure_ev, sdr_white_nits, max_display_nits }` | Replace the tone-map settings used for every HDR plane; re-renders without re-uploading. |
+| `SetToneMap(ToneMapSettings)` | `{ exposure_ev, sdr_white_nits, max_display_nits }` | Replace the tone-map settings used for every HDR plane/tile; re-renders without re-uploading (active HDR transition snapshots rebuild too). |
+| `UploadHdrTile(HdrTileUpload)` | `id`, `tile_size`, `col`, `row`, `width`, `height`, `pixels: Arc<[f32]>`, `color_space`, `transfer`, `reference`, `sdr_grade_clamp` | Upload or replace one tile of a tiled HDR image (RGBA32F, `width * height * 4` floats; same metadata as `UploadHdrImage`). Same grid geometry and LRU budget as `UploadTile`; each visible tile is tone-mapped to SDR by the HDR pass. A full SDR preview texture (`UploadImage` + `Scene::source_size`) under the same id is drawn underneath; the first tile of a new `tile_size` for an id drops older-grid tiles (SDR and HDR) of that id. |
+| `SetUploadBudget { bytes }` | per-frame upload byte budget | Row-band limit for all uploads in one frame (clamped to ≥ 1). Default 16 MiB; choose a tier with `recommend_upload_budget(w_pt, h_pt, scale)` or pass 16/32/64 MiB directly. Remembered on the bridge: a renderer made later from the same bridge (view remount / reopened device) starts with it. |
+| `SetCachePath(Option<PathBuf>)` | path or `None` | On-disk wgpu pipeline-cache file. Used only on devices with `Features::PIPELINE_CACHE` (Vulkan; DX12 typically reports no cache and this is a no-op). Reads happen on a loader thread, writes on a helper thread after the first rendered frame and on drop; all I/O errors are ignored. `None` disables it; never-set falls back to the `SIV_RENDER_PIPELINE_CACHE` env var at renderer creation. Remembered on the bridge like `SetUploadBudget`. |
 | `StartTransition(TransitionStart)` | `style`, `from: Option<ImageId>`, `to: Option<ImageId>`, `forward: bool`, `duration_ms: u32` | Play a transition from the outgoing image to the incoming one (see "Transitions"). |
 | `DropImage(ImageId)` | id | Drop the GPU image (full texture, HDR plane **and** tiles) and cancel any queued uploads for that id. |
 | `ClearImages` | — | Drop every GPU image/tile and cancel every queued upload. |
@@ -42,8 +45,13 @@ Commands are processed in order at the start of the next `render()`.
 | `Redraw` | — | Render one frame although nothing changed. |
 
 Convenience wrappers on `CanvasBridge`: `set_background`, `upload_image`,
-`drop_image`, `clear_images`, `set_scene`, `redraw`, `submit_job`, plus
+`upload_tile`, `upload_hdr_image`, `upload_hdr_tile`, `set_tone_map`,
+`set_scene`, `drop_image`, `clear_images`, `start_transition`,
+`set_upload_budget`, `set_cache_path`, `submit_job`, `redraw`, plus
 `push(cmd)` and `wake()`. All are thread-safe (`CanvasBridge: Send + Sync + Clone`).
+`SetUploadBudget` and `SetCachePath` are also remembered in the bridge's shared
+state, so a `CanvasRenderer` made later from the same bridge (remounted view or
+reopened device) starts with them instead of the defaults.
 
 ### `Scene`
 
@@ -75,19 +83,32 @@ in physical pixels (`frame.scale()` is `pixels_per_point`).
 
 ## Uploads and budgets
 
-`UploadImage` never blocks the render thread for more than one frame's
-budget. The renderer queues jobs and drains them in row bands with
-`queue.write_texture` inside `render()`, spending at most **16 MiB per
-frame** by default (`DEFAULT_UPLOAD_BUDGET`; tiers
-`SDR_UPLOAD_BUDGET_TIERS = [16, 32, 64] MiB` like upstream). When a job
-spans frames the renderer calls its own waker for the next frame; the image
-is drawn once its last band is written. `CanvasRenderer::with_upload_budget`
-overrides the budget (tests). A replacement upload of an id that is already
-on the GPU keeps the old texture visible until the new one completes.
+`UploadImage` / `UploadTile` / `UploadHdrImage` / `UploadHdrTile` never block
+the render thread for more than one frame's budget. The renderer queues jobs
+and drains them in row bands with `queue.write_texture` inside `render()`,
+spending at most the current per-frame budget: **16 MiB by default**
+(`DEFAULT_UPLOAD_BUDGET`; tiers `SDR_UPLOAD_BUDGET_TIERS = [16, 32, 64]` MiB
+like upstream). One band is always written per frame even when the budget is
+smaller than a row, so progress is guaranteed and a frame may exceed the
+budget by less than one row. When a job spans frames the renderer calls its
+own waker for the next frame; the image is drawn once its last band is
+written. `CanvasRenderer::with_upload_budget` overrides the budget for tests.
 
-Invalid uploads (empty, `pixels.len()` mismatch, or larger than
-`device.limits().max_texture_dimension_2d`) are dropped and reported with
-an `upload_rejected` event; they never panic the renderer.
+Choosing a tier: `siv_render::recommend_upload_budget(width_pt, height_pt,
+scale)` maps the canvas size (logical points × `GpuFrame::scale()`) to a tier
+— ≤ 4 MP physical → 16 MiB, ≤ 16 MP → 32 MiB, more → 64 MiB (documented
+heuristic; the default stays 16 MiB). Push it with
+`bridge.set_upload_budget(recommend_upload_budget(w, h, scale))` at startup
+and on resize (`RenderCmd::SetUploadBudget { bytes }`). The bridge remembers
+the last value, so a renderer created later (view remount, reopened device)
+starts with it and reports it in `renderer_ready.upload_budget`.
+
+A replacement upload of an id that is already on the GPU keeps the old
+texture visible until the new one completes. Invalid uploads (empty,
+`pixels.len()` mismatch, tile larger than its grid pitch, or larger than
+`device.limits().max_texture_dimension_2d`) are dropped and reported with an
+`upload_rejected` event; they never panic the renderer.
+
 
 ## Events (renderer → engine)
 
@@ -95,15 +116,16 @@ Parsed from `on_native_event` (`event.name`, `event.data` as JSON):
 
 | Name | When | Data |
 |---|---|---|
-| `renderer_ready` | Once per renderer/device, on its first rendered frame (also after the device was rebuilt and `prepare` ran again). | `{ renderer, width, height, scale, format, upload_budget }` |
+| `renderer_ready` | Once per renderer/device, on its first rendered frame (also after the device was rebuilt and `prepare` ran again). | `{ renderer, width, height, scale, format, upload_budget, pipeline_cache }` (`pipeline_cache`: whether this device has a wgpu pipeline cache) |
 | `image_uploaded` | A full image's or HDR plane's last row band was written and it is drawable. | `{ image, width, height, hdr }` |
-| `tile_uploaded` | A tile's last row band was written and the tile is drawable. | `{ image, tile_size, col, row, width, height }` |
-| `upload_rejected` | An `UploadImage` or `UploadTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
+| `tile_uploaded` | An SDR tile's last row band was written and the tile is drawable. | `{ image, tile_size, col, row, width, height }` |
+| `hdr_tile_uploaded` | An HDR tile's last row band was written and the tile is drawable. | `{ image, tile_size, col, row, width, height }` |
+| `upload_rejected` | An `UploadImage`, `UploadTile`, `UploadHdrImage` or `UploadHdrTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
 | `job_done` | A `SubmitJob` job finished its last step and its output image is registered and drawable. | `{ image, kind, width, height, hdr }`; `kind` ∈ `"raw_demosaic"`, `"psd_layer_blend"`, `"gain_map_compose"`; `hdr` is `true` for RAW demosaic / gain-map compose (linear HDR plane) and `false` for PSD layer blend (premultiplied sRGB SDR image). |
 | `job_failed` | A `SubmitJob` job was rejected at submission (or failed to encode). | `{ image, kind, reason }`; `kind` as above; `reason` ∈ `"empty"`, `"size_mismatch"`, `"too_large"` (plus internal `"uniform_ring_exhausted"` / `"clip_group_missing"`). |
 | `transition_start` | A `StartTransition` was accepted (style already resolved if it was `Random`). | `{ style, from, to, forward, duration_ms }` |
 | `transition_end` | The transition's final frame was drawn (the static scene path draws it); emitted on the next rendered frame for `style: None` / `duration_ms: 0`. | `{ style, from, to, forward, duration_ms }` |
-| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, transition_progress, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, jobs_done, jobs_failed, pending_jobs, job_chunks, job_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
+| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, transition_progress, snapshots, uploads, tiles_uploaded, hdr_tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, jobs_done, jobs_failed, pending_jobs, job_chunks, job_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr_tiles_drawn, hdr_tiles_resident, hdr_tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
 
 `renderer_ready` is the resync point: GPU textures belong to the device they
 were made on, and NSH closes a surface's device after it has had no GPU views
@@ -289,6 +311,21 @@ clipped edge tiles. Tiles larger than the device's
 `max_texture_dimension_2d` are rejected; 256/512/1024 px tiles are safe
 everywhere.
 
+**HDR tiles.** Tiled HDR images use `UploadHdrTile(HdrTileUpload { id,
+tile_size, col, row, width, height, pixels: Arc<[f32]>, color_space,
+transfer, reference, sdr_grade_clamp })` instead of `UploadTile` (same grid,
+same culling, same shared LRU byte budget as SDR tiles; `hdr_tiles_drawn`,
+`hdr_tiles_resident`, `hdr_tile_bytes` in `frame_stats`; event
+`hdr_tile_uploaded`). Each tile is an `Rgba32Float` texture drawn by the HDR
+tone-map pass with its own tone-map uniform (`SetToneMap` updates every
+tile). An optional full SDR preview texture (`UploadImage` +
+`Scene::source_size`) with the same id is drawn underneath the HDR tiles, as
+for SDR tiles. A full `UploadHdrImage` plane with the same id takes
+precedence over tiles; when the scene declares `source_size` larger than the
+plane's dimensions, the plane is a preview and the HDR tiles are drawn on
+top. Tiles default to scene-linear sRGB (`LinearSrgb`, `Linear`,
+`SceneLinear`, `sdr_grade_clamp = false`); use the `with_*` builders for
+other content.
 ## HDR
 
 `UploadHdrImage` takes an RGBA32F plane in linear light plus its colour
@@ -308,12 +345,19 @@ ACES2065-1 / XYZ → linear sRGB), then:
 - both apply `exposure_ev` (`* 2^EV`) first.
 
 Defaults (upstream): `exposure_ev = 0`, `sdr_white_nits = 203`,
-`max_display_nits = 1000`. `SetToneMap` rewrites each plane's uniform
-buffer and redraws the frame; no pixel re-upload. HDR output is always SDR
-tone-mapped (NSH's target is 8-bit UNORM); native HDR output is not
-implemented. HDR **tiles** and gain-map compose (ISO 21496 / Apple HEIC /
-RAW demosaic) are not implemented yet — the app should upload the decoded
-float plane via `HdrImageUpload` (and may keep an SDR fallback texture).
+`max_display_nits = 1000`. `SetToneMap` rewrites each plane's (and each
+tile's) uniform buffer and redraws the frame; no pixel re-upload. HDR output
+is always SDR tone-mapped (NSH's target is 8-bit UNORM); native HDR output is
+not implemented.
+
+**HDR tiles** (>64 MP HDR sources, or any tiled float source): upload
+`UploadHdrTile` per visible tile with `Scene::with_source_size(full_w,
+full_h)` (see "Tiling"). Missing tiles leave the background or an SDR
+preview texture (same id) visible. The `hdr` flag in `frame_stats` is `true`
+when the scene image has an HDR plane or drew HDR tiles. Gain-map compose
+(ISO 21496 / Apple HEIC / JPEG_R) is still a compute job (`GainMapCompose`)
+whose output is a linear HDR plane; deferred HEIC/AVIF/JXL gain-map pipelines
+are listed under "Remaining work".
 
 ## Transitions
 
@@ -344,14 +388,47 @@ normal static scene as the final frame and emits `transition_end`.
 `forward` selects the direction of Slide/Push/PageFlip (next vs previous).
 Both images use the current `Scene` transform (scale mode, zoom, pan,
 rotation) applied to their own dimensions; `to` defaults to `scene.image`;
-`from: None` comes from the plain background. The pass samples the **SDR
-full textures** of the two ids: an id that is only available as tiles needs a
-full preview texture as `from`, and an id that only has an HDR float plane
-is treated as absent (upload an SDR fallback texture for the same id to
-animate HDR images). Blending is done in linear premultiplied light through
-the same sRGB-encoded UNORM output as the SDR pass; shadow/ring alpha and
-sizes scale with `frame.scale()`. A new `StartTransition` replaces a running
-one silently. Keep `from` resident until `transition_end`.
+`from: None` comes from the plain background. Blending is done in linear
+premultiplied light through the same sRGB-encoded UNORM output as the SDR
+pass; shadow/ring alpha and sizes scale with `frame.scale()`. A new
+`StartTransition` replaces a running one silently. Keep `from` resident until
+`transition_end`.
+
+### Layers: full SDR texture first, then internal snapshots
+
+Each side (`from`, `to`) is sampled from an SDR texture:
+
+1. **Full SDR texture** (`UploadImage` / job output with that id) when
+   resident — preferred, exactly as before. For the incoming side the layout
+   uses `Scene::source_size` when set (so a downscaled preview stretches over
+   the full image extent).
+2. **Internal snapshot** when the id has no full SDR texture but resident
+   pixels of another kind: an HDR plane (`UploadHdrImage`, tone-mapped to SDR
+   with the current `SetToneMap` settings), SDR tiles (`UploadTile`), or HDR
+   tiles (`UploadHdrTile`, tone-mapped per tile). The renderer composes those
+   into a private `Rgba8Unorm` texture covering the full logical image extent
+   (sampled as sRGB), at most `TRANSITION_SNAPSHOT_MAX_SIDE` = 4096 px on the
+   longer side (larger extents are downscaled, aspect preserved; layout
+   still uses the full logical size). Missing tiles stay transparent, so the
+   canvas background shows through them. The logical extent comes from
+   `Scene::source_size` remembered per image id when it was last the scene's
+   image, else from the extent covered by the resident tiles / plane.
+3. Snapshots are built at the start of the frame after `StartTransition`
+   (using pixels uploaded by that frame) and rebuilt whenever resident pixels
+   or tone-map settings change while the transition runs; they are dropped
+   when the transition ends, is replaced, or when the id is dropped/cleared.
+   While any snapshot exists `frame_stats.snapshots` is non-zero.
+
+Graceful behaviour: if `from` is `Some(id)` and neither a full SDR texture nor
+a snapshot can be built from it (nothing resident for that id, e.g. tiles
+were never uploaded or were dropped), the transition is skipped — the
+renderer emits `transition_start` then `transition_end` on the same frame and
+draws the static scene. If `to` is not drawable yet the transition still
+runs with the outgoing side only (the incoming layer / its snapshot appears
+as soon as its pixels are resident). The engine therefore only needs to
+keep the outgoing id's textures or tiles resident until `transition_end` —
+no SDR fallback/preview texture is required for tiled-only or HDR-only
+images.
 
 Implementation notes: the transition pipeline is a fullscreen-triangle
 pipeline with **no vertex buffer layout** (wgpu rejects a draw into a pipeline
@@ -370,20 +447,25 @@ small bit patterns are denormals and may be flushed to zero on the GPU).
   compose, Ultra HDR deferred multi-stage compose, RAW GPU bootstrap preview,
   and oriented/tiled gain-map compose (the `cs_compose_jpeg_gain_tile` entry
   is compiled but not wired to a job payload).
-- **On-disk pipeline cache** (`src/wgpu_pipeline_cache.rs`): pipelines are
-  still compiled per device in `prepare` (`cache: None`).
-- **HDR tiles** (`Rgba32Float` `UploadTile` variant) and drawing HDR planes in
-  transitions (currently transitions sample SDR full textures only; upload an
-  SDR fallback texture for the same id to animate HDR images).
-- **Tiled images in transitions**: the outgoing/incoming layers are full SDR
-  textures; upload a full preview texture (`UploadImage` + `Scene::source_size`)
-  to animate a tiled image.
-- **Adaptive upload budget**: the renderer uses 16 MiB/frame
-  (`DEFAULT_UPLOAD_BUDGET`); the 32/64 MiB tiers of `SDR_UPLOAD_BUDGET_TIERS`
-  exist but are not switched to adaptively.
-- **Pipeline cache**: shaders/pipelines are compiled in `prepare` per job
-  device (no wgpu on-disk pipeline cache yet); first frame after a device
-  rebuild pays the compile cost.
+- **Pipeline cache coverage**: the on-disk cache (`SetCachePath` /
+  `SIV_RENDER_PIPELINE_CACHE`) is only created on devices with
+  `wgpu::Features::PIPELINE_CACHE` (Vulkan; on the DX12 devices NSH opens on
+  Windows `renderer_ready.pipeline_cache` is normally `false` and the setting
+  is a no-op). Compute-job pipelines (`jobs/`) are not passed the cache, and
+  cache bytes loaded on the helper thread are only picked up by a `prepare`
+  that runs after the load finishes (a renderer prepared earlier starts with an
+  empty cache and still saves on exit).
+- **Transition snapshots**: a snapshot is a per-transition GPU texture
+  (≤ 4096 px longer side) rebuilt whenever resident pixels / tone map change;
+  very large tiled images rebuild it on each newly arrived tile batch during
+  the transition. Missing tiles are transparent in the snapshot (no attempt
+  to fetch them). `Scene::source_size` should be set while a tiled image is
+  shown so its outgoing snapshot knows the full extent; otherwise the extent
+  covered by the resident tiles is used.
+- **Transition HDR fidelity**: HDR sides are tone-mapped into the 8-bit SDR
+  snapshot at snapshot-build time (the HDR float plane/tiles themselves are
+  not sampled by the transition shader), so an HDR image inside a transition
+  is limited to 8-bit SDR with the current tone map.
 
 New variants will be added to `RenderCmd` without changing the existing
 ones; `Scene` gains fields with `with_*` builders and `Default`.
@@ -392,12 +474,15 @@ ones; `Scene` gains fields with `with_*` builders and `Default`.
 
 An out-of-tree harness lives at
 `C:\Users\mei\AppData\Local\Temp\opencode\harness-render` (NSH Rust app
-depending on this crate by path). It loads `assets/screenshot.jpg` and
-procedural pattern/big/tiled/HDR images, waits for `renderer_ready`, then
-drives the bridge from keys and mouse (zoom, pan, filter, rotation,
-fit/1:1, background, banded big upload, `UploadTile` grid, HDR plane + EV,
-the eight transition styles, redraw, view unmount/remount) and logs every
-emitted event to `harness.log` / stdout.
+depending on this crate by path). It loads `assets/screenshot.jpg`,
+procedural pattern/big/tiled/HDR-plane/HDR-tile images, waits for
+`renderer_ready`, then drives the bridge from keys and mouse (zoom, pan,
+filter, rotation, fit/1:1, background, banded big upload, `UploadTile` grid,
+HDR plane + EV, HDR tiles `j`, the eight transition styles, `x`/`z` Fade /
+style cycle, `c` transition from the displayed image incl. tiled-only/HDR-only
+snapshots, `v` transition to the tiled-only image, `d` drop the tiled id to
+exercise the graceful skip, `k` cycle upload budgets, redraw, view
+unmount/remount) and logs every emitted event to `harness.log` / stdout.
 
 `C:\Users\mei\AppData\Local\Temp\opencode\harness-jobs` is the copy used
 for compute jobs: it submits synthetic `RawDemosaic`, `PsdLayerBlend`

@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use nsh_gpu::GpuWaker;
@@ -372,6 +373,107 @@ impl TileUpload {
 }
 
 
+
+/// An HDR tile upload for a tiled HDR image (>64 MP, or any tiled float
+/// source). Mirrors [`HdrImageUpload`] per tile and shares the SDR tile grid
+/// geometry ([`TileUpload`]): `(col, row)` index a grid of `tile_size`-pixel
+/// tiles from the image's top-left; `width`/`height` are the tile's pixel
+/// size (≤ `tile_size`; edge tiles are clipped). `pixels` is RGBA32F linear
+/// light (`width * height * 4` floats). Missing tiles leave the background
+/// (or an SDR preview texture uploaded for the same id) visible underneath.
+/// Set `Scene::with_source_size` to the full image extent for layout.
+#[derive(Clone)]
+pub struct HdrTileUpload {
+    /// Image key ([`ImageId`]).
+    pub id: ImageId,
+    /// Tile grid pitch in image pixels (e.g. 256, 512 or 1024).
+    pub tile_size: u32,
+    /// Column in the tile grid.
+    pub col: u32,
+    /// Row in the tile grid.
+    pub row: u32,
+    /// Pixel width of this tile (≤ `tile_size`; edge tiles are clipped).
+    pub width: u32,
+    /// Pixel height of this tile (≤ `tile_size`; edge tiles are clipped).
+    pub height: u32,
+    /// RGBA32F linear-light pixels (`width * height * 4` floats).
+    pub pixels: Arc<[f32]>,
+    /// Primaries / colour space of `pixels`.
+    pub color_space: HdrColorSpace,
+    /// Transfer function of `pixels`.
+    pub transfer: HdrTransfer,
+    /// Scene-linear or display-referred content.
+    pub reference: HdrReference,
+    /// SDR-grade content: clamp RGB to [0,1] before the EOTF (upstream
+    /// `sdr_grade_clamp`).
+    pub sdr_grade_clamp: bool,
+}
+
+impl fmt::Debug for HdrTileUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HdrTileUpload")
+            .field("id", &self.id)
+            .field("tile_size", &self.tile_size)
+            .field("col", &self.col)
+            .field("row", &self.row)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("floats", &self.pixels.len())
+            .field("color_space", &self.color_space)
+            .field("transfer", &self.transfer)
+            .field("reference", &self.reference)
+            .field("sdr_grade_clamp", &self.sdr_grade_clamp)
+            .finish()
+    }
+}
+
+impl HdrTileUpload {
+    /// Tile `(col, row)` of a `tile_size` grid from scene-linear sRGB RGBA32F
+    /// pixels (`pixels.len()` must be `width * height * 4`).
+    pub fn new(
+        id: ImageId,
+        tile_size: u32,
+        col: u32,
+        row: u32,
+        width: u32,
+        height: u32,
+        pixels: Arc<[f32]>,
+    ) -> Self {
+        Self {
+            id,
+            tile_size,
+            col,
+            row,
+            width,
+            height,
+            pixels,
+            color_space: HdrColorSpace::LinearSrgb,
+            transfer: HdrTransfer::Linear,
+            reference: HdrReference::SceneLinear,
+            sdr_grade_clamp: false,
+        }
+    }
+
+    pub fn with_color_space(mut self, color_space: HdrColorSpace) -> Self {
+        self.color_space = color_space;
+        self
+    }
+
+    pub fn with_transfer(mut self, transfer: HdrTransfer) -> Self {
+        self.transfer = transfer;
+        self
+    }
+
+    pub fn with_reference(mut self, reference: HdrReference) -> Self {
+        self.reference = reference;
+        self
+    }
+
+    pub fn with_sdr_grade_clamp(mut self, clamp: bool) -> Self {
+        self.sdr_grade_clamp = clamp;
+        self
+    }
+}
 /// Transition styles (upstream `TransitionStyle`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransitionStyle {
@@ -896,6 +998,12 @@ pub enum RenderCmd {
     UploadTile(TileUpload),
     /// Upload or replace an HDR float plane (tone-mapped to SDR when drawn).
     UploadHdrImage(HdrImageUpload),
+    /// Upload or replace one tile of a tiled HDR image (tone-mapped to SDR
+    /// when drawn). Tiles share the SDR tile grid geometry and LRU cache
+    /// budget; a full SDR preview texture (`UploadImage` + `Scene::source_size`)
+    /// with the same id is drawn underneath. The first tile of a new
+    /// `tile_size` for an id drops older-grid tiles (SDR and HDR) of that id.
+    UploadHdrTile(HdrTileUpload),
     /// Replace the tone-map settings (exposure EV, white/peak nits) used for
     /// every HDR plane. Re-renders HDR scenes without re-uploading pixels.
     SetToneMap(ToneMapSettings),
@@ -916,6 +1024,18 @@ pub enum RenderCmd {
     /// drawing, in bounded per-frame steps; the result is stored under the
     /// job's `output` id and reported with `job_done` / `job_failed`.
     SubmitJob(GpuJob),
+    /// Set the per-frame upload byte budget (row-band limit for
+    /// `UploadImage`/`UploadTile`/`UploadHdrImage`/`UploadHdrTile`, bytes per
+    /// frame; clamped to at least 1). Default 16 MiB; see
+    /// `siv_render::recommend_upload_budget` for a canvas-based tier choice
+    /// (16/32/64 MiB).
+    SetUploadBudget { bytes: usize },
+    /// Set (or with `None` clear) the file where the on-disk wgpu pipeline
+    /// cache is stored. Only used on devices with `Features::PIPELINE_CACHE`
+    /// (e.g. Vulkan); reads/writes happen on helper threads and all I/O
+    /// failures are ignored. Defaults to the `SIV_RENDER_PIPELINE_CACHE` env
+    /// var when set at renderer creation.
+    SetCachePath(Option<PathBuf>),
     /// Replace the static scene (image, fit/zoom/pan/rotation/filter).
     SetScene(Scene),
     /// Render one frame even though nothing else changed.
@@ -947,6 +1067,13 @@ struct BridgeState {
     pending: VecDeque<RenderCmd>,
     /// Something changed since the last frame was requested.
     dirty: bool,
+    /// Last `SetUploadBudget` pushed through this bridge. New renderers made
+    /// from the bridge (view remount, device rebuild) start with it instead of
+    /// the 16 MiB default.
+    upload_budget: Option<usize>,
+    /// Last `SetCachePath` pushed through this bridge (same persistence):
+    /// `None` = never set, `Some(None)` = explicitly cleared, `Some(Some(p))`.
+    cache_path: Option<Option<PathBuf>>,
 }
 
 impl CanvasBridge {
@@ -958,6 +1085,16 @@ impl CanvasBridge {
     pub fn push(&self, cmd: RenderCmd) {
         let waker = {
             let mut state = self.inner.state.lock();
+            // Renderer-wide settings survive the renderer itself (a remounted
+            // view or a reopened device makes a new `CanvasRenderer` from
+            // this bridge).
+            match &cmd {
+                RenderCmd::SetUploadBudget { bytes } => {
+                    state.upload_budget = Some((*bytes).max(1));
+                }
+                RenderCmd::SetCachePath(path) => state.cache_path = Some(path.clone()),
+                _ => {}
+            }
             state.pending.push_back(cmd);
             state.dirty = true;
             state.waker.clone()
@@ -997,6 +1134,21 @@ impl CanvasBridge {
     /// Queue [`RenderCmd::UploadHdrImage`].
     pub fn upload_hdr_image(&self, upload: HdrImageUpload) {
         self.push(RenderCmd::UploadHdrImage(upload));
+    }
+
+    /// Queue [`RenderCmd::UploadHdrTile`].
+    pub fn upload_hdr_tile(&self, tile: HdrTileUpload) {
+        self.push(RenderCmd::UploadHdrTile(tile));
+    }
+
+    /// Queue [`RenderCmd::SetUploadBudget`].
+    pub fn set_upload_budget(&self, bytes: usize) {
+        self.push(RenderCmd::SetUploadBudget { bytes });
+    }
+
+    /// Queue [`RenderCmd::SetCachePath`].
+    pub fn set_cache_path(&self, path: Option<PathBuf>) {
+        self.push(RenderCmd::SetCachePath(path));
     }
 
     /// Queue [`RenderCmd::SetToneMap`].
@@ -1044,6 +1196,17 @@ impl CanvasBridge {
         if pending {
             waker.wake();
         }
+    }
+
+    /// Last upload budget pushed through this bridge, if any.
+    pub(crate) fn recorded_upload_budget(&self) -> Option<usize> {
+        self.inner.state.lock().upload_budget
+    }
+
+    /// Last `SetCachePath` pushed through this bridge: `None` never set,
+    /// `Some(None)` explicitly cleared, `Some(Some(path))` set.
+    pub(crate) fn recorded_cache_path(&self) -> Option<Option<PathBuf>> {
+        self.inner.state.lock().cache_path.clone()
     }
 
     pub(crate) fn take_pending(&self) -> Vec<RenderCmd> {
@@ -1159,6 +1322,73 @@ mod tests {
         assert_eq!(scene.source_size, None);
         let tiled = scene.with_source_size(12000, 9000);
         assert_eq!(tiled.source_size, Some([12000, 9000]));
+    }
+
+    #[test]
+    fn round3_commands_queue_with_tile_and_settings_payloads() {
+        let bridge = CanvasBridge::new();
+        let hdr_tile = HdrTileUpload::new(9, 256, 1, 2, 256, 128, Arc::from(vec![0f32; 256 * 128 * 4]))
+            .with_color_space(HdrColorSpace::DisplayP3Linear)
+            .with_transfer(HdrTransfer::Hlg)
+            .with_reference(HdrReference::DisplayReferred)
+            .with_sdr_grade_clamp(true);
+        bridge.upload_hdr_tile(hdr_tile);
+        bridge.set_upload_budget(32 << 20);
+        bridge.set_cache_path(Some(PathBuf::from("C:/tmp/siv-cache.bin")));
+        bridge.set_cache_path(None);
+
+        let drained = bridge.take_pending();
+        assert_eq!(drained.len(), 4);
+        match &drained[0] {
+            RenderCmd::UploadHdrTile(tile) => {
+                assert_eq!((tile.id, tile.tile_size, tile.col, tile.row), (9, 256, 1, 2));
+                assert_eq!((tile.width, tile.height), (256, 128));
+                assert_eq!(tile.pixels.len(), 256 * 128 * 4);
+                assert_eq!(tile.color_space, HdrColorSpace::DisplayP3Linear);
+                assert_eq!(tile.transfer, HdrTransfer::Hlg);
+                assert_eq!(tile.reference, HdrReference::DisplayReferred);
+                assert!(tile.sdr_grade_clamp);
+                assert!(format!("{tile:?}").contains("floats: 131072"));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        assert!(matches!(drained[1], RenderCmd::SetUploadBudget { bytes } if bytes == 32 << 20));
+        assert!(matches!(&drained[2], RenderCmd::SetCachePath(Some(p)) if p == &PathBuf::from("C:/tmp/siv-cache.bin")));
+        assert!(matches!(drained[3], RenderCmd::SetCachePath(None)));
+    }
+
+    #[test]
+    fn hdr_tile_builders_default_to_scene_linear_srgb() {
+        let tile = HdrTileUpload::new(1, 512, 0, 0, 4, 4, Arc::from(vec![0f32; 64]));
+        assert_eq!(tile.color_space, HdrColorSpace::LinearSrgb);
+        assert_eq!(tile.transfer, HdrTransfer::Linear);
+        assert_eq!(tile.reference, HdrReference::SceneLinear);
+        assert!(!tile.sdr_grade_clamp);
+    }
+
+    #[test]
+    fn renderer_settings_are_remembered_on_the_bridge() {
+        let bridge = CanvasBridge::new();
+        assert_eq!(bridge.recorded_upload_budget(), None);
+        assert_eq!(bridge.recorded_cache_path(), None);
+        bridge.set_upload_budget(0);
+        assert_eq!(bridge.recorded_upload_budget(), Some(1));
+        bridge.set_upload_budget(32 << 20);
+        assert_eq!(bridge.recorded_upload_budget(), Some(32 << 20));
+        bridge.set_cache_path(Some(PathBuf::from("C:/tmp/c.bin")));
+        assert_eq!(
+            bridge.recorded_cache_path(),
+            Some(Some(PathBuf::from("C:/tmp/c.bin")))
+        );
+        bridge.set_cache_path(None);
+        assert_eq!(bridge.recorded_cache_path(), Some(None));
+        // Direct pushes are remembered too (same clamps as the command handler).
+        bridge.push(RenderCmd::SetUploadBudget { bytes: 64 << 20 });
+        assert_eq!(bridge.recorded_upload_budget(), Some(64 << 20));
+        // A clone shares the same remembered settings.
+        let other = bridge.clone();
+        other.push(RenderCmd::SetUploadBudget { bytes: 5 });
+        assert_eq!(bridge.recorded_upload_budget(), Some(5));
     }
 
     #[test]
