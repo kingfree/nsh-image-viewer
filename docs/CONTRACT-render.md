@@ -100,7 +100,7 @@ Parsed from `on_native_event` (`event.name`, `event.data` as JSON):
 | `upload_rejected` | An `UploadImage` or `UploadTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
 | `transition_start` | A `StartTransition` was accepted (style already resolved if it was `Random`). | `{ style, from, to, forward, duration_ms }` |
 | `transition_end` | The transition's final frame was drawn (the static scene path draws it); emitted on the next rendered frame for `style: None` / `duration_ms: 0`. | `{ style, from, to, forward, duration_ms }` |
-| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
+| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, transition_progress, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
 
 `renderer_ready` is the resync point: GPU textures belong to the device they
 were made on, and NSH closes a surface's device after it has had no GPU views
@@ -241,6 +241,15 @@ animate HDR images). Blending is done in linear premultiplied light through
 the same sRGB-encoded UNORM output as the SDR pass; shadow/ring alpha and
 sizes scale with `frame.scale()`. A new `StartTransition` replaces a running
 one silently. Keep `from` resident until `transition_end`.
+
+Implementation notes: the transition pipeline is a fullscreen-triangle
+pipeline with **no vertex buffer layout** (wgpu rejects a draw into a pipeline
+that declares vertex buffers that are not bound — an early version shared the
+quad pipeline and every transition draw failed validation silently while the
+view kept its previous frame). Style/has-from/has-to/forward travel in the
+uniform as an integer-valued float (not `f32::from_bits` bit tricks, whose
+small bit patterns are denormals and may be flushed to zero on the GPU).
+`frame_stats.transition_progress` reports the progress used for that frame.
 
 ## Planned extension points (not implemented yet)
 

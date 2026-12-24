@@ -11,7 +11,11 @@
 // re-encodes to sRGB for the 8-bit UNORM target.
 //
 // Uniform is an array of vec4 slots (see `TransitionUniform` in renderer.rs):
-//   [0]  canvas_w, canvas_h, progress, bits (style | has_from<<8 | has_to<<9 | forward<<10)
+//   [0]  canvas_w, canvas_h, progress, flags
+//        flags is a small integer-valued float (no f32 bit tricks: denormals
+//        can be flushed to zero on the GPU): style + has_from*16 + has_to*32
+//        + forward*64; style 0..6 = fade, zoom_fade, slide, push, page_flip,
+//        ripple, curtain.
 //   [1]  alpha_from, alpha_to, clip_x, ease
 //   [2]  union_rect (min_x, min_y, max_x, max_y)
 //   [3]  ripple (center_x, center_y, radius_px, max_radius_px)
@@ -76,11 +80,11 @@ fn inside(uv: vec2<f32>) -> bool {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = in.position.xy;
     let progress = u[0].z;
-    let bits = bitcast<u32>(u[0].w);
-    let style = bits & 0xFFu;
-    let has_from = (bits & 0x100u) != 0u;
-    let has_to = (bits & 0x200u) != 0u;
-    let forward = (bits & 0x400u) != 0u;
+    let bits = u32(clamp(u[0].w, 0.0, 255.0) + 0.5);
+    let style = bits & 0x0Fu;
+    let has_from = (bits & 16u) != 0u;
+    let has_to = (bits & 32u) != 0u;
+    let forward = (bits & 64u) != 0u;
     let alpha_from = u[1].x;
     let alpha_to = u[1].y;
     let clip_x = u[1].z;

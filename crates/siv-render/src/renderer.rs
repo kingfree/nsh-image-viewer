@@ -626,6 +626,10 @@ impl GpuRenderer for CanvasRenderer {
             .image
             .is_some_and(|id| gpu.hdr_images.contains_key(&id));
         let transition_name = self.transition.as_ref().map(|t| t.style.name());
+        let transition_progress = self
+            .transition
+            .as_ref()
+            .map(|t| (t.progress() * 1000.0).round() / 1000.0);
         frame.emit(
             "frame_stats",
             json!({
@@ -639,6 +643,7 @@ impl GpuRenderer for CanvasRenderer {
                 "drawn": drawn_image,
                 "transition_drawn": transition_frame.is_some(),
                 "transition": transition_name,
+                "transition_progress": transition_progress,
                 "uploads": upload_stats.images_completed,
                 "tiles_uploaded": upload_stats.tiles_completed,
                 "upload_chunks": upload_stats.chunks,
@@ -977,6 +982,21 @@ fn resolve_transition_style(style: TransitionStyle, seed: u64) -> TransitionStyl
         }
         other => other,
     }
+}
+
+/// Integer-valued float stored in `u[0].w`: style (0..6) + has_from*16 +
+/// has_to*32 + forward*64. Must match the decoding in `transition.wgsl`.
+fn encode_transition_flags(
+    style: TransitionStyle,
+    has_from: bool,
+    has_to: bool,
+    forward: bool,
+) -> f32 {
+    let bits = style.shader_index()
+        | (u32::from(has_from) << 4)
+        | (u32::from(has_to) << 5)
+        | (u32::from(forward) << 6);
+    bits as f32
 }
 
 /// Must match the `u` uniform array in `transition.wgsl` (11 vec4 slots).
@@ -1336,15 +1356,17 @@ fn plan_transition(
         TransitionStyle::None | TransitionStyle::Random => return None,
     }
 
-    let style_bits = transition.style.shader_index()
-        | (u32::from(from_image.is_some()) << 8)
-        | (u32::from(to_image.is_some()) << 9)
-        | (u32::from(transition.forward) << 10);
+    let flags = encode_transition_flags(
+        transition.style,
+        from_image.is_some(),
+        to_image.is_some(),
+        transition.forward,
+    );
     let (fl1, fl2) = from_left.rows();
     let (fr1, fr2) = from_right.rows();
     let (t1, t2) = to_mat.rows();
     let mut slots = [[0.0f32; 4]; 11];
-    slots[0] = [canvas_px.x, canvas_px.y, t, f32::from_bits(style_bits)];
+    slots[0] = [canvas_px.x, canvas_px.y, t, flags];
     slots[1] = [alpha_from, alpha_to, clip_x, ease_slot];
     slots[2] = union_rect;
     slots[3] = slot3;
@@ -1532,6 +1554,7 @@ impl GpuState {
                     &shader,
                     format,
                     SDR_BLEND,
+                    true,
                 ),
             );
         }
@@ -1586,6 +1609,7 @@ impl GpuState {
                     // Upstream tone-map pipeline blends straight (non-premultiplied)
                     // encoded colour with ALPHA_BLENDING; match it.
                     wgpu::BlendState::ALPHA_BLENDING,
+                    true,
                 ),
             );
         }
@@ -1648,6 +1672,8 @@ impl GpuState {
                     &transition_shader,
                     format,
                     SDR_BLEND,
+                    // Fullscreen triangle from @builtin(vertex_index): no vertex buffers.
+                    false,
                 ),
             );
         }
@@ -1821,6 +1847,7 @@ impl GpuState {
                     &self.shader,
                     format,
                     SDR_BLEND,
+                    true,
                 );
                 self.pipelines.insert(format, pipeline);
                 let hdr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1833,6 +1860,7 @@ impl GpuState {
                     &hdr_shader,
                     format,
                     wgpu::BlendState::ALPHA_BLENDING,
+                    true,
                 );
                 self.hdr_pipelines.insert(format, hdr_pipeline);
                 let transition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1845,6 +1873,7 @@ impl GpuState {
                     &transition_shader,
                     format,
                     SDR_BLEND,
+                    false,
                 );
                 self.transition_pipelines.insert(format, transition_pipeline);
                 true
@@ -1912,27 +1941,34 @@ const SDR_BLEND: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
+/// `vertex_buffers`: `true` for pipelines drawing the shared quad vertex
+/// buffer (position + uv per vertex); `false` for fullscreen-triangle
+/// pipelines that generate vertices from `@builtin(vertex_index)`. A pipeline
+/// that declares a vertex buffer layout fails validation if the buffer is not
+/// bound at draw time, so the transition pass must not declare one.
 fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
+    vertex_buffers: bool,
 ) -> wgpu::RenderPipeline {
     const VERTEX_ATTRS: [wgpu::VertexAttribute; 2] =
         wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
+    let buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 4]>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_ATTRS,
+    })];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("siv-canvas-sdr"),
+        label: Some("siv-canvas"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<[f32; 4]>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &VERTEX_ATTRS,
-            })],
+            buffers: if vertex_buffers { &buffers } else { &[] },
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1991,14 +2027,21 @@ impl UploadPixels {
 
     /// Bytes of rows `row_start .. row_start + rows` (tightly packed rows).
     fn row_bytes(&self, row_start: u32, width: u32, rows: u32) -> &[u8] {
-        let start = row_start as usize * width as usize;
-        let count = rows as usize * width as usize;
+        let start_pixels = row_start as usize * width as usize;
+        let count_pixels = rows as usize * width as usize;
         match self {
+            // RGBA8: 1 element per pixel.
             UploadPixels::Sdr(pixels) => {
-                let s = start * 4;
-                &pixels[s..s + count * 4]
+                let start = start_pixels * 4;
+                let end = start + count_pixels * 4;
+                &pixels[start..end]
             }
-            UploadPixels::Hdr(pixels) => bytemuck::cast_slice(&pixels[start..start + count]),
+            // RGBA32F: 4 f32 elements per pixel.
+            UploadPixels::Hdr(pixels) => {
+                let start = start_pixels * 4;
+                let end = start + count_pixels * 4;
+                bytemuck::cast_slice(&pixels[start..end])
+            }
         }
     }
 }
@@ -2291,6 +2334,27 @@ mod tests {
     }
 
     #[test]
+    fn upload_rows_slice_packed_rgba8_and_rgba32f() {
+        // 3x2 SDR image (24 bytes): row 1 is bytes 12..24.
+        let sdr = UploadPixels::Sdr(Arc::from((0u8..24).collect::<Vec<u8>>()));
+        assert_eq!(sdr.bytes_per_pixel(), 4);
+        assert_eq!(sdr.row_bytes(0, 3, 1), &(0u8..12).collect::<Vec<u8>>()[..]);
+        assert_eq!(sdr.row_bytes(1, 3, 1), &(12u8..24).collect::<Vec<u8>>()[..]);
+        assert_eq!(sdr.row_bytes(0, 3, 2).len(), 24);
+        // 3x2 HDR image: 6 RGBA32F pixels = 24 floats = 96 bytes; row 1 = 12 floats (48 bytes).
+        let floats: Vec<f32> = (0..24).map(|v| v as f32).collect();
+        let hdr = UploadPixels::Hdr(Arc::from(floats.into_boxed_slice()));
+        assert_eq!(hdr.bytes_per_pixel(), 16);
+        assert_eq!(hdr.row_bytes(0, 3, 1).len(), 3 * 16);
+        assert_eq!(hdr.row_bytes(0, 3, 2).len(), 6 * 16);
+        let row1: &[f32] = bytemuck::cast_slice(hdr.row_bytes(1, 3, 1));
+        assert_eq!(row1, &[12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0]);
+        // Every byte of the HDR buffer is reachable through row bands.
+        let all: Vec<u8> = (0..2u32).flat_map(|row| hdr.row_bytes(row, 3, 1).to_vec()).collect();
+        assert_eq!(all.len(), 96);
+    }
+
+    #[test]
     fn shaders_parse_as_wgsl() {
         naga::front::wgsl::parse_str(include_str!("sdr.wgsl")).expect("sdr.wgsl parses");
         naga::front::wgsl::parse_str(include_str!("hdr.wgsl")).expect("hdr.wgsl parses");
@@ -2366,6 +2430,30 @@ mod tests {
         let m = screen_to_uv(&scaled);
         let (u, v) = (m.a * 295.0 + m.b * 247.5 + m.c, m.d * 295.0 + m.e * 247.5 + m.f);
         assert!((u - 0.0).abs() < 1e-4 && (v - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn transition_flags_encode_as_integer_valued_floats() {
+        // Fade, from+to present, forward: 0 + 16 + 32 + 64 = 112.
+        let f = encode_transition_flags(TransitionStyle::Fade, true, true, true);
+        assert_eq!(f, 112.0);
+        let d = f as u32;
+        assert_eq!(d & 0x0F, 0);
+        assert_ne!(d & 16, 0);
+        assert_ne!(d & 32, 0);
+        assert_ne!(d & 64, 0);
+        // Curtain, no from, to present, backward: 6 + 32 = 38.
+        let f = encode_transition_flags(TransitionStyle::Curtain, false, true, false);
+        assert_eq!(f, 38.0);
+        assert_eq!(f as u32, 6 | 32);
+        // Never denormal: every encoding is either 0.0 or a normal float.
+        for style in TransitionStyle::RANDOM_POOL {
+            for (hf, ht, fw) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
+                let bits = encode_transition_flags(style, hf, ht, fw);
+                assert!(bits.fract() == 0.0);
+                assert!(bits == 0.0 || bits >= f32::MIN_POSITIVE, "{bits} would be denormal");
+            }
+        }
     }
 
     #[test]
