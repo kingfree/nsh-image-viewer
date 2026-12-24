@@ -48,6 +48,9 @@ pub enum AudioCommand {
     /// Previous / next file in the scanned playlist.
     PrevFile,
     NextFile,
+    /// "Previous" with the car-audio rule (restart the current track past 3 s,
+    /// else go to the previous track/file) — the five-key bar's and HUD's ⏮.
+    PrevSmart,
     /// Previous / next CUE track inside the current file.
     PrevTrack,
     NextTrack,
@@ -74,6 +77,7 @@ impl AudioCommand {
             AudioCommand::TogglePlayPause => "TogglePlayPause",
             AudioCommand::PrevFile => "PrevFile",
             AudioCommand::NextFile => "NextFile",
+            AudioCommand::PrevSmart => "PrevSmart",
             AudioCommand::PrevTrack => "PrevTrack",
             AudioCommand::NextTrack => "NextTrack",
             AudioCommand::Seek(_) => "Seek",
@@ -371,6 +375,7 @@ impl AppState {
             AudioCommand::TogglePlayPause => self.audio_toggle_play(),
             AudioCommand::PrevFile => self.audio_prev_file(),
             AudioCommand::NextFile => self.audio_next_smart(),
+            AudioCommand::PrevSmart => self.audio_prev_smart(),
             AudioCommand::PrevTrack => self.audio_prev_track(),
             AudioCommand::NextTrack => self.audio_next_track(),
             AudioCommand::Seek(seconds) => self.audio_seek_seconds(seconds),
@@ -998,6 +1003,15 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn smart_prev_command_is_the_five_key_bar_previous() {
+        // The UI's ⏮ must use the car-audio rule, not the raw playlist step.
+        assert_eq!(AudioCommand::PrevSmart.name(), "PrevSmart");
+        assert_ne!(AudioCommand::PrevSmart, AudioCommand::PrevFile);
+        assert_eq!(prev_action(3_001, false), PrevAction::RestartCurrent);
+        assert_eq!(prev_action(3_000, false), PrevAction::PreviousFile);
     }
 
     #[test]

@@ -6,7 +6,6 @@ use nsh_core::prelude::*;
 use siv_ui::prelude::*;
 
 use crate::i18n::{LOCALES, tr};
-use crate::settings_ui::seam_note;
 use crate::state::AppState;
 
 pub fn language_tab(state: AppState) -> impl IntoElement + 'static {
@@ -53,7 +52,6 @@ pub fn language_tab(state: AppState) -> impl IntoElement + 'static {
                     format!("{}: {}", tr(&s_list.locale, "settings.language_shipped"), tags.join(" · "))
                 })),
         ))
-        .child(seam_note("meta.seam_generic", state))
 }
 
 #[cfg(test)]

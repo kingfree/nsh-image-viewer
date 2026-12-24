@@ -957,6 +957,18 @@ impl AppState {
     pub fn quit_app(&self, why: &str) {
         log::info!(target: "app.action", "{why}");
         self.status.set(why.to_string());
+        // Upstream persists `last_viewed_image` in `on_exit` when resume is on; on the
+        // normal path apply_snapshot already queued the save for the current image.
+        if self.settings.with_untracked(|doc| doc.resume_last_image) {
+            let current = self.file_path.get_untracked();
+            let changed = {
+                let mut last = self.last_viewed_image.borrow_mut();
+                crate::viewer::remember_viewed_image(true, current.as_deref(), &mut last)
+            };
+            if changed {
+                self.queue_save_settings();
+            }
+        }
         quit();
     }
 
@@ -1043,7 +1055,14 @@ impl AppState {
     /// restart (the controller ignores fields it does not own).
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
         let mut next = self.settings.with_untracked(|s| s.clone());
+        let resume_before = next.resume_last_image;
         f(&mut next);
+        // Turning "resume last viewed image" on anchors it to the image on screen.
+        if !resume_before && next.resume_last_image {
+            let current = self.file_path.get_untracked();
+            let mut last = self.last_viewed_image.borrow_mut();
+            crate::viewer::remember_viewed_image(true, current.as_deref(), &mut last);
+        }
         self.settings.set(next.clone());
         self.send_command(ViewerCommand::UpdateSettings(Box::new(next)));
         self.queue_save_settings();
@@ -1317,6 +1336,7 @@ fn is_toggle(action: AppAction) -> bool {
             | AppAction::ToggleGoto
             | AppAction::RefreshFileList
             | AppAction::ToggleDirectoryTreeNav
+            | AppAction::ToggleDirectoryTree
             | AppAction::Delete
             | AppAction::PermanentDelete
             | AppAction::MusicPlayPause
