@@ -173,6 +173,9 @@ fn synthetic_oriented_ultra_hdr_jpeg() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
 #[test]
 fn issue194_ultra_hdr_orientation_aligns_gain_map_with_primary() {
+    // Serialize against tests that override the global `TILED_THRESHOLD` (e.g. set it
+    // to 1), otherwise this tiny Ultra HDR JPEG can route to `ImageData::HdrTiled`.
+    let _threshold_lock = lock_tiled_threshold_for_test();
     let (bytes, primary_jpeg, gain_jpeg_plain) = synthetic_oriented_ultra_hdr_jpeg();
     let path = std::env::temp_dir().join(format!(
         "siv_issue194_ultra_hdr_orientation_{}.jpg",
@@ -225,6 +228,9 @@ fn issue194_ultra_hdr_orientation_aligns_gain_map_with_primary() {
 
 #[test]
 fn paris_exif_orientation_5_jpeg_loads_transposed_dimensions() {
+    // `TILED_THRESHOLD` is process-global; lock it so a concurrent test cannot route
+    // this JPEG to the tiled path.
+    let _threshold_lock = lock_tiled_threshold_for_test();
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/paris_exif_orientation_5.jpg");
     if !path.is_file() {
