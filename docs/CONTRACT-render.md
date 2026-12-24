@@ -1,6 +1,6 @@
 # Canvas renderer contract (`siv-render` ↔ engine)
 
-Status: milestones 1–5 (SDR static image, tiling, HDR tone-map). GPL-3.0-only.
+Status: milestones 1–6 (SDR static image, tiling, HDR tone-map, transitions). GPL-3.0-only.
 
 `CanvasRenderer` is a `nsh_gpu::GpuRenderer` running on NSH's GPU render
 thread. The engine thread and worker threads never touch wgpu: they push
@@ -34,6 +34,7 @@ Commands are processed in order at the start of the next `render()`.
 | `UploadTile(TileUpload)` | `id`, `tile_size`, `col`, `row`, `width`, `height`, `pixels: Arc<[u8]>` | Upload or replace one tile of a tiled image (same RGBA8 premultiplied sRGB bytes as `UploadImage`). `col`/`row` index a grid of `tile_size`-pixel tiles from the image's top-left; `width`/`height` are the tile's pixel size (≤ `tile_size`; edge tiles are clipped). The first tile of a new `tile_size` for an id drops older-grid tiles of that id. |
 | `UploadHdrImage(HdrImageUpload)` | `id`, `width`, `height`, `pixels: Arc<[f32]>`, `color_space`, `transfer`, `reference`, `sdr_grade_clamp` | Upload or replace a linear HDR float plane: RGBA32F, `width * height * 4` floats, row-major. Drawn tone-mapped to SDR (see "HDR"), taking precedence over an SDR texture uploaded for the same id (which stays as fallback). |
 | `SetToneMap(ToneMapSettings)` | `{ exposure_ev, sdr_white_nits, max_display_nits }` | Replace the tone-map settings used for every HDR plane; re-renders without re-uploading. |
+| `StartTransition(TransitionStart)` | `style`, `from: Option<ImageId>`, `to: Option<ImageId>`, `forward: bool`, `duration_ms: u32` | Play a transition from the outgoing image to the incoming one (see "Transitions"). |
 | `DropImage(ImageId)` | id | Drop the GPU image (full texture, HDR plane **and** tiles) and cancel any queued uploads for that id. |
 | `ClearImages` | — | Drop every GPU image/tile and cancel every queued upload. |
 | `SetScene(Scene)` | see below | Replace the static scene. |
@@ -97,7 +98,9 @@ Parsed from `on_native_event` (`event.name`, `event.data` as JSON):
 | `image_uploaded` | A full image's or HDR plane's last row band was written and it is drawable. | `{ image, width, height, hdr }` |
 | `tile_uploaded` | A tile's last row band was written and the tile is drawable. | `{ image, tile_size, col, row, width, height }` |
 | `upload_rejected` | An `UploadImage` or `UploadTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
-| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
+| `transition_start` | A `StartTransition` was accepted (style already resolved if it was `Random`). | `{ style, from, to, forward, duration_ms }` |
+| `transition_end` | The transition's final frame was drawn (the static scene path draws it); emitted on the next rendered frame for `style: None` / `duration_ms: 0`. | `{ style, from, to, forward, duration_ms }` |
+| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
 
 `renderer_ready` is the resync point: GPU textures belong to the device they
 were made on, and NSH closes a surface's device after it has had no GPU views
@@ -201,15 +204,49 @@ implemented. HDR **tiles** and gain-map compose (ISO 21496 / Apple HEIC /
 RAW demosaic) are not implemented yet — the app should upload the decoded
 float plane via `HdrImageUpload` (and may keep an SDR fallback texture).
 
+## Transitions
+
+`StartTransition(TransitionStart { style, from, to, forward, duration_ms })`
+starts an animation: NSH renders every display frame while
+`CanvasRenderer::animating()` is `true` (it returns `self.transition.is_some()`),
+and the static quad draw is replaced by one fullscreen two-texture pass
+(`transition.wgsl`, bind groups: outgoing SDR texture + sampler, incoming SDR
+texture + sampler, uniform). When the elapsed time reaches `duration_ms` the
+renderer drops the transition (so `animating()` becomes false), draws the
+normal static scene as the final frame and emits `transition_end`.
+
+`TransitionStyle` options and how they map to upstream
+(`compute_transition_params` / `standard/draw.rs` / `standard/transitions.rs`):
+
+| Style | Motion |
+|---|---|
+| `None` | No animation; emits `transition_end` on the next frame. |
+| `Fade` | Incoming alpha = cubic-out(t); outgoing alpha = 1 - t, underneath. |
+| `ZoomFade` | As Fade, incoming scales 0.95 → 1, outgoing scales 1 → 1.05 about centre. |
+| `Slide` | Incoming offset `dir·(1 - ease_out)·canvas_width`; outgoing static underneath. |
+| `Push` | Incoming `dir·(1 - ease_out)·W`, outgoing `-dir·ease_out·W`. |
+| `PageFlip` | Wipe at `clip_x` across the union of both destinations (smoothstep), 40 pt shadow strip. |
+| `Ripple` | Incoming revealed inside a circle of radius `max_radius·smoothstep(t)` from the incoming image centre; 4 decorative rings. |
+| `Curtain` | Incoming opens from the centre (`±ease_out·half_width`); outgoing halves slide apart; 30 pt split shadows. |
+| `Random` | Resolved by the renderer to one of the seven pool styles. |
+
+`forward` selects the direction of Slide/Push/PageFlip (next vs previous).
+Both images use the current `Scene` transform (scale mode, zoom, pan,
+rotation) applied to their own dimensions; `to` defaults to `scene.image`;
+`from: None` comes from the plain background. The pass samples the **SDR
+full textures** of the two ids: an id that is only available as tiles needs a
+full preview texture as `from`, and an id that only has an HDR float plane
+is treated as absent (upload an SDR fallback texture for the same id to
+animate HDR images). Blending is done in linear premultiplied light through
+the same sRGB-encoded UNORM output as the SDR pass; shadow/ring alpha and
+sizes scale with `frame.scale()`. A new `StartTransition` replaces a running
+one silently. Keep `from` resident until `transition_end`.
+
 ## Planned extension points (not implemented yet)
 
-- **HDR tiles / gain map**: HDR tiles (`Rgba32Float` tiles) and gain-map
-  compose (ISO 21496, Apple HEIC, JPEG_R) on the GPU.
-- **Transitions**: `RenderCmd::StartTransition { style, from, to, duration_ms }`
-  (8 styles), `animating()` true while running, `emit("transition_end",
-  { style })`.
-- **Compute jobs**: `RenderCmd::GpuJob(...)` for RAW demosaic / PSD layer
-  blend, results delivered as new uploads / events.
+- **HDR tiles / gain map**: HDR tiles (`Rgba32Float` tiles), gain-map
+  compose (ISO 21496, Apple HEIC, JPEG_R), RAW demosaic and PSD layer blend
+  compute jobs (`RenderCmd::GpuJob`) on the GPU.
 
 New variants will be added to `RenderCmd` without changing the existing
 ones; `Scene` gains fields with `with_*` builders and `Default`.

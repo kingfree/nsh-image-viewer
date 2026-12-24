@@ -12,11 +12,12 @@
 //! rotation, linear / nearest sampling, sRGB encode into the BGRA8 or RGBA8
 //! UNORM target, background clear, tiled drawing with an LRU tile cache, HDR
 //! float planes tone-mapped to SDR (upstream `SdrToneMap` path, live EV /
-//! nits), and the events `renderer_ready`, `image_uploaded`,
-//! `tile_uploaded`, `upload_rejected` and `frame_stats`.
+//! nits), two-texture transitions (8 styles), and the events
+//! `renderer_ready`, `image_uploaded`, `tile_uploaded`, `upload_rejected`,
+//! `transition_start`, `transition_end` and `frame_stats`.
 //!
-//! See `docs/CONTRACT-render.md` for the bridge contract. Transitions and
-//! compute jobs are the next milestones.
+//! See `docs/CONTRACT-render.md` for the bridge contract. Compute jobs
+//! (RAW demosaic, PSD layer blend) are the next milestone.
 
 mod bridge;
 mod geometry;
@@ -25,7 +26,7 @@ mod renderer;
 pub use bridge::{
     CanvasBridge, DEFAULT_MAX_DISPLAY_NITS, DEFAULT_SDR_WHITE_NITS, FilterMode, HdrColorSpace,
     HdrImageUpload, HdrReference, HdrTransfer, ImageId, ImageUpload, RenderCmd, ScaleMode, Scene,
-    TileUpload, ToneMapSettings,
+    TileUpload, ToneMapSettings, TransitionStart, TransitionStyle,
 };
 pub use geometry::{
     PlaneLayout, Rect, Vec2, compute_plane_layout, quad_vertices, tile_pixel_rect,

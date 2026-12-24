@@ -371,6 +371,121 @@ impl TileUpload {
     }
 }
 
+
+/// Transition styles (upstream `TransitionStyle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionStyle {
+    /// No animation (the switch is immediate; `transition_end` is still emitted).
+    #[default]
+    None,
+    /// Cross-fade: incoming fades in over the outgoing image.
+    Fade,
+    /// Zoom & fade: incoming fades in while scaling 0.95 → 1, outgoing fades out scaling 1 → 1.05.
+    ZoomFade,
+    /// Slide: incoming slides in horizontally over the stable outgoing image.
+    Slide,
+    /// Push: incoming slides in from one side while pushing the outgoing image out the other.
+    Push,
+    /// Page flip: vertical wipe across the union of both destinations with a soft shadow.
+    PageFlip,
+    /// Ripple: incoming revealed by an expanding circle from the image centre, with rings.
+    Ripple,
+    /// Curtain: incoming opens from the centre while the outgoing halves slide apart.
+    Curtain,
+    /// Pick one of the other styles pseudo-randomly on the renderer (upstream `Random`).
+    Random,
+}
+
+impl TransitionStyle {
+    /// Styles `Random` chooses from (upstream `RANDOM_POOL`).
+    pub const RANDOM_POOL: [TransitionStyle; 7] = [
+        TransitionStyle::Fade,
+        TransitionStyle::ZoomFade,
+        TransitionStyle::Slide,
+        TransitionStyle::Push,
+        TransitionStyle::PageFlip,
+        TransitionStyle::Ripple,
+        TransitionStyle::Curtain,
+    ];
+
+    /// The style's index in the shader (`None`/`Random` are resolved first).
+    pub(crate) fn shader_index(self) -> u32 {
+        match self {
+            TransitionStyle::Fade => 0,
+            TransitionStyle::ZoomFade => 1,
+            TransitionStyle::Slide => 2,
+            TransitionStyle::Push => 3,
+            TransitionStyle::PageFlip => 4,
+            TransitionStyle::Ripple => 5,
+            TransitionStyle::Curtain => 6,
+            TransitionStyle::None | TransitionStyle::Random => 0,
+        }
+    }
+
+    /// Lower-case name used in `transition_start` / `transition_end` events.
+    pub fn name(self) -> &'static str {
+        match self {
+            TransitionStyle::None => "none",
+            TransitionStyle::Fade => "fade",
+            TransitionStyle::ZoomFade => "zoom_fade",
+            TransitionStyle::Slide => "slide",
+            TransitionStyle::Push => "push",
+            TransitionStyle::PageFlip => "page_flip",
+            TransitionStyle::Ripple => "ripple",
+            TransitionStyle::Curtain => "curtain",
+            TransitionStyle::Random => "random",
+        }
+    }
+}
+
+/// Start a transition between the outgoing image and the incoming one.
+///
+/// Both images use the current [`Scene`] transform (fit/original size, zoom,
+/// pan, rotation) applied to their own dimensions. Transitions draw the
+/// **SDR textures** of the two ids; an id that only has an HDR float plane
+/// is treated as absent (upload an SDR fallback texture to animate HDR
+/// images). Tiles are not animated: upload a full preview texture for the
+/// outgoing image if it is tiled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionStart {
+    /// Style to play. `Random` is resolved by the renderer when the command
+    /// is processed; `None` completes immediately.
+    pub style: TransitionStyle,
+    /// Outgoing image (the one shown before), or `None` to come from the
+    /// plain background. Must stay resident until `transition_end`.
+    pub from: Option<ImageId>,
+    /// Incoming image, or `None` for the current [`Scene::image`].
+    pub to: Option<ImageId>,
+    /// `true` = forward (next: slides in from the right, pushes left, page
+    /// flips left-to-right); `false` = backward.
+    pub forward: bool,
+    /// Duration in milliseconds (0 completes on the next frame).
+    pub duration_ms: u32,
+}
+
+impl TransitionStart {
+    /// A forward transition of 300 ms from `from` to `to`.
+    pub fn new(style: TransitionStyle, from: Option<ImageId>, to: Option<ImageId>) -> Self {
+        Self {
+            style,
+            from,
+            to,
+            forward: true,
+            duration_ms: 300,
+        }
+    }
+
+    pub fn with_forward(mut self, forward: bool) -> Self {
+        self.forward = forward;
+        self
+    }
+
+    pub fn with_duration_ms(mut self, duration_ms: u32) -> Self {
+        self.duration_ms = duration_ms;
+        self
+    }
+}
+
 /// A command from the engine thread to the render thread.
 ///
 /// Variants are processed in order inside `CanvasRenderer::render`. All of
@@ -393,6 +508,13 @@ pub enum RenderCmd {
     /// Replace the tone-map settings (exposure EV, white/peak nits) used for
     /// every HDR plane. Re-renders HDR scenes without re-uploading pixels.
     SetToneMap(ToneMapSettings),
+    /// Start a transition animation from the outgoing to the incoming image.
+    /// While it runs, `CanvasRenderer::animating()` is `true` (NSH renders
+    /// every display frame) and the static scene draw is replaced by the
+    /// transition pass. A new `StartTransition` replaces a running one
+    /// silently. Events: `transition_start` when accepted, `transition_end`
+    /// when the final frame is drawn.
+    StartTransition(TransitionStart),
     /// Drop a GPU image (its full texture and its tiles) and cancel any
     /// queued uploads for it.
     DropImage(ImageId),
@@ -484,6 +606,11 @@ impl CanvasBridge {
     /// Queue [`RenderCmd::SetToneMap`].
     pub fn set_tone_map(&self, settings: ToneMapSettings) {
         self.push(RenderCmd::SetToneMap(settings));
+    }
+
+    /// Queue [`RenderCmd::StartTransition`].
+    pub fn start_transition(&self, transition: TransitionStart) {
+        self.push(RenderCmd::StartTransition(transition));
     }
 
     /// Queue [`RenderCmd::DropImage`].
