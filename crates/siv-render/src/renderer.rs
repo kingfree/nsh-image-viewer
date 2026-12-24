@@ -23,6 +23,8 @@ use crate::bridge::{
     ToneMapSettings, TransitionStyle,
 };
 use crate::geometry::{self, PlaneLayout, QUAD_INDICES, Vec2};
+use crate::jobs::{self, CompletedJob, JobGpu, PendingJob};
+pub use crate::jobs::DEFAULT_JOB_BUDGET;
 
 /// Per-frame `queue.write_texture` budgets, mirroring upstream's 16/32/64 MiB
 /// upload tiers (see `src/tile_cache.rs` / `src/hdr/renderer/upload.rs`). The
@@ -79,6 +81,13 @@ pub struct CanvasRenderer {
     scene: Scene,
     /// Images / tiles waiting to be uploaded (or partially uploaded) in row bands.
     pending_uploads: VecDeque<UploadJob>,
+    /// GPU compute jobs waiting to run, in submission order (CPU-side queue;
+    /// survives a device rebuild, GPU staging is rebuilt in `prepare`).
+    pending_jobs: VecDeque<PendingJob>,
+    /// Next job sequence number (renderer-local; identifies the staged job).
+    next_job_seq: u64,
+    /// Per-frame job work budget in bytes (input uploads + output reservation).
+    job_budget: usize,
     /// Current HDR tone-map settings (applied to all HDR planes).
     tone_map: ToneMapSettings,
     /// HDR planes on the GPU need their uniform buffers rewritten.
@@ -108,6 +117,9 @@ impl CanvasRenderer {
             background: DEFAULT_BACKGROUND,
             scene: Scene::default(),
             pending_uploads: VecDeque::new(),
+            pending_jobs: VecDeque::new(),
+            next_job_seq: 0,
+            job_budget: DEFAULT_JOB_BUDGET,
             tone_map: ToneMapSettings::default(),
             tone_map_dirty: false,
             upload_budget: DEFAULT_UPLOAD_BUDGET,
@@ -124,6 +136,14 @@ impl CanvasRenderer {
     /// probe the larger [`SDR_UPLOAD_BUDGET_TIERS`]).
     pub fn with_upload_budget(mut self, bytes: usize) -> Self {
         self.upload_budget = bytes.max(1);
+        self
+    }
+
+    /// Override the per-frame job work budget in bytes (input uploads plus
+    /// output texture reservation; default [`DEFAULT_JOB_BUDGET`]). A frame
+    /// always makes progress on the front job even if the job exceeds it.
+    pub fn with_job_budget(mut self, bytes: usize) -> Self {
+        self.job_budget = bytes.max(1);
         self
     }
 
@@ -153,6 +173,8 @@ fn apply_commands(
     background: &mut [f32; 4],
     scene: &mut Scene,
     pending_uploads: &mut VecDeque<UploadJob>,
+    pending_jobs: &mut VecDeque<PendingJob>,
+    next_job_seq: &mut u64,
     tone_map: &mut ToneMapSettings,
     tone_map_dirty: &mut bool,
     transition: &mut Option<ActiveTransition>,
@@ -160,6 +182,7 @@ fn apply_commands(
     frame_index: u64,
     gpu: &mut GpuState,
     rejected: &mut Vec<RejectedUpload>,
+    rejected_jobs: &mut usize,
 ) {
     for cmd in cmds {
         match cmd {
@@ -290,18 +313,44 @@ fn apply_commands(
                     *transition = Some(active);
                 }
             }
+            RenderCmd::SubmitJob(job) => {
+                let kind = job.kind();
+                let image = job.output();
+                match jobs::validate_job(&job, gpu.max_texture_side) {
+                    Ok(()) => {
+                        let seq = *next_job_seq;
+                        *next_job_seq = next_job_seq.wrapping_add(1);
+                        pending_jobs.push_back(PendingJob { seq, job });
+                    }
+                    Err(reason) => {
+                        *rejected_jobs += 1;
+                        events.push((
+                            "job_failed",
+                            json!({
+                                "image": image,
+                                "kind": kind.name(),
+                                "reason": reason,
+                            }),
+                        ));
+                    }
+                }
+            }
             RenderCmd::DropImage(id) => {
                 pending_uploads.retain(|job| match job.target {
                     UploadTarget::Image { id: queued } => queued != id,
                     UploadTarget::Tile { key } => key.id != id,
                     UploadTarget::HdrImage { id: queued } => queued != id,
                 });
+                // Drop queued jobs that have not finished for this id (their
+                // GPU staging is discarded when the queue front changes).
+                pending_jobs.retain(|entry| entry.job.output() != id);
                 gpu.images.remove(&id);
                 gpu.hdr_images.remove(&id);
                 gpu.retain_tiles(|k| k.id != id);
             }
             RenderCmd::ClearImages => {
                 pending_uploads.clear();
+                pending_jobs.clear();
                 gpu.images.clear();
                 gpu.hdr_images.clear();
                 gpu.retain_tiles(|_| false);
@@ -353,6 +402,7 @@ impl GpuRenderer for CanvasRenderer {
         // ---- 1. Drain commands ----
         let cmds = self.bridge.take_pending();
         let mut rejected: Vec<RejectedUpload> = Vec::new();
+        let mut rejected_jobs = 0usize;
         let mut events: Vec<(&'static str, JsonValue)> = Vec::new();
         let gpu = self.gpu.as_mut().expect("GPU state initialised above");
         gpu.ensure_pipeline(frame.device(), format);
@@ -361,6 +411,8 @@ impl GpuRenderer for CanvasRenderer {
             &mut self.background,
             &mut self.scene,
             &mut self.pending_uploads,
+            &mut self.pending_jobs,
+            &mut self.next_job_seq,
             &mut self.tone_map,
             &mut self.tone_map_dirty,
             &mut self.transition,
@@ -368,7 +420,56 @@ impl GpuRenderer for CanvasRenderer {
             frame_index,
             gpu,
             &mut rejected,
+            &mut rejected_jobs,
         );
+
+        // ---- 1b. Run GPU compute jobs (submission order, bounded per frame) ----
+        // Device/Queue are cheap handles; cloning them avoids borrowing the
+        // frame while its command encoder is lent to the job pipelines.
+        let job_device = frame.device().clone();
+        let job_queue = frame.queue().clone();
+        let job_step = {
+            let encoder = frame.encoder();
+            gpu.jobs.run(
+                &mut self.pending_jobs,
+                &job_device,
+                &job_queue,
+                encoder,
+                self.job_budget,
+            )
+        };
+        let job_done_count = job_step.completed.len();
+        for completed in job_step.completed {
+            let id = completed.id;
+            let kind = completed.kind;
+            let hdr = completed.hdr;
+            let (w, h) = (completed.width, completed.height);
+            gpu.insert_job_output(&job_device, &job_queue, completed, &self.tone_map);
+            events.push((
+                "job_done",
+                json!({
+                    "image": id,
+                    "kind": kind.name(),
+                    "width": w,
+                    "height": h,
+                    "hdr": hdr,
+                }),
+            ));
+        }
+        for failed in &job_step.failed {
+            events.push((
+                "job_failed",
+                json!({
+                    "image": failed.id,
+                    "kind": failed.kind.name(),
+                    "reason": failed.reason,
+                }),
+            ));
+        }
+        let job_failed_count = rejected_jobs + job_step.failed.len();
+        let job_chunks = job_step.chunks;
+        let job_bytes = job_step.bytes;
+        let pending_jobs = self.pending_jobs.len();
 
         // ---- 2. Upload pending images / tiles within this frame's budget ----
         let budget = self.upload_budget.max(1);
@@ -650,6 +751,11 @@ impl GpuRenderer for CanvasRenderer {
                 "upload_bytes": upload_stats.bytes as u64,
                 "pending_uploads": pending_uploads,
                 "pending_upload_bytes": pending_upload_bytes as u64,
+                "jobs_done": job_done_count,
+                "jobs_failed": job_failed_count,
+                "pending_jobs": pending_jobs,
+                "job_chunks": job_chunks,
+                "job_bytes": job_bytes as u64,
                 "tiles_drawn": tiles_drawn,
                 "tiles_resident": gpu.tiles.len(),
                 "tile_bytes": gpu.tile_bytes as u64,
@@ -661,8 +767,8 @@ impl GpuRenderer for CanvasRenderer {
             }),
         );
 
-        // ---- 7. More bands to upload: ask for another frame ----
-        if pending_uploads > 0 {
+        // ---- 7. More upload bands / job steps: ask for another frame ----
+        if pending_uploads > 0 || pending_jobs > 0 {
             self.bridge.wake();
         }
     }
@@ -1421,6 +1527,8 @@ struct GpuState {
     /// 1x1 transparent texture bound for a missing transition layer.
     _placeholder_texture: wgpu::Texture,
     placeholder_bind: wgpu::BindGroup,
+    /// Compute-job pipelines + the staging of the job being processed.
+    jobs: JobGpu,
     max_texture_side: u32,
 }
 
@@ -1782,7 +1890,70 @@ impl GpuState {
             transition_uniform_bind,
             _placeholder_texture: placeholder_texture,
             placeholder_bind,
+            jobs: JobGpu::new(device, queue),
             max_texture_side: device.limits().max_texture_dimension_2d,
+        }
+    }
+
+    /// Register a completed job's output texture in the image table.
+    ///
+    /// HDR job outputs (RAW demosaic, gain-map compose) become linear
+    /// scene-referred `Rgba32Float` planes with a fresh tone-map uniform;
+    /// SDR job outputs (PSD blend) are already premultiplied sRGB bytes and
+    /// become `GpuImage`s drawn by the SDR pass. A job output replaces any
+    /// existing image of either kind under the same id so `SetScene(Some(id))`
+    /// always shows the job result.
+    fn insert_job_output(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        completed: CompletedJob,
+        tone_map: &ToneMapSettings,
+    ) {
+        let id = completed.id;
+        let view = completed.texture.create_view(&Default::default());
+        if completed.hdr {
+            let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("siv-jobs-hdr-uniform"),
+                size: std::mem::size_of::<HdrToneMapUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = self.make_hdr_bind_group(device, &view, &uniform_buf);
+            let hdr_image = GpuHdrImage {
+                width: completed.width,
+                height: completed.height,
+                _texture: completed.texture,
+                uniform_buf,
+                bind_group,
+                // Job outputs are scene-linear sRGB (LinearSrgb, linear
+                // transfer, scene-linear reference, no SDR-grade clamp).
+                meta: HdrMeta {
+                    color_space: 0,
+                    transfer: 0,
+                    reference: 0,
+                    grade_clamp: 0,
+                },
+            };
+            queue.write_buffer(
+                &hdr_image.uniform_buf,
+                0,
+                bytemuck::bytes_of(&hdr_image.uniform(tone_map)),
+            );
+            self.images.remove(&id);
+            self.hdr_images.insert(id, hdr_image);
+        } else {
+            let image = GpuImage {
+                width: completed.width,
+                height: completed.height,
+                _texture: completed.texture,
+                bind_groups: [
+                    self.make_bind_group(device, &view, 0),
+                    self.make_bind_group(device, &view, 1),
+                ],
+            };
+            self.hdr_images.remove(&id);
+            self.images.insert(id, image);
         }
     }
 

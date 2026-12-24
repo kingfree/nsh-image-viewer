@@ -486,6 +486,397 @@ impl TransitionStart {
     }
 }
 
+/// Kind of a GPU compute job submitted with [`RenderCmd::SubmitJob`].
+///
+/// Named as `kind` in the `job_done` / `job_failed` events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuJobKind {
+    /// RAW Bayer demosaic (PPG + LibRaw colour step) → linear HDR plane.
+    RawDemosaic,
+    /// PSD/PSB layer stack blend (separable + non-separable modes) → SDR image.
+    PsdLayerBlend,
+    /// ISO 21496-1 / Ultra HDR gain-map compose (SDR + gain map) → linear HDR plane.
+    GainMapCompose,
+}
+
+impl GpuJobKind {
+    /// Lower-case name used in `job_done` / `job_failed` events.
+    pub fn name(self) -> &'static str {
+        match self {
+            GpuJobKind::RawDemosaic => "raw_demosaic",
+            GpuJobKind::PsdLayerBlend => "psd_layer_blend",
+            GpuJobKind::GainMapCompose => "gain_map_compose",
+        }
+    }
+}
+
+/// RAW demosaic job (upstream `src/hdr/raw_demosaic_gpu.rs`): Bayer CFA
+/// samples → scene-linear RGBA32F HDR image under `output`.
+///
+/// `raw_pixels` are the CFA samples exactly as the upstream host prepared
+/// them (`RawGpuSource::raw_pixels`: output of LibRaw `raw2image_ex` +
+/// `scale_colors`, i.e. black level and CFA scale are already applied on the
+/// host; `black_level` / `cfa_scale` are carried only to mirror the upstream
+/// uniform layout and are normally `[0; 4]` / `[1; 4]`). The shader is a
+/// faithful port of the upstream two-pass PPG compute shader (green plane,
+/// then R/B interpolation + LibRaw `rgb_cam` + `scene_color_scale / 65535`).
+#[derive(Clone, Debug)]
+pub struct RawDemosaicJob {
+    /// Output image id (registered as an HDR plane in the renderer's image table).
+    pub output: ImageId,
+    /// CFA / image width in pixels.
+    pub width: u32,
+    /// CFA / image height in pixels.
+    pub height: u32,
+    /// `width * height` u16 CFA samples, row-major.
+    pub raw_pixels: Arc<[u16]>,
+    /// Per-CFA black level (LibRaw `cblack`), for host CFA extraction parity.
+    pub black_level: [f32; 4],
+    /// LibRaw `scale_colors` multipliers (host CFA extraction parity).
+    pub cfa_scale: [f32; 4],
+    /// Bayer colour of each of the 4 CFA phases: 0 = R, 1 = G, 2 = B, 3 = G2.
+    /// Standard RGGB is `[0, 1, 1, 2]`.
+    pub bayer_pattern: [u32; 4],
+    /// LibRaw `rgb_cam` output matrix (3x4 row-major; the 4th column is ignored).
+    pub rgb_cam: [f32; 12],
+    /// Per-channel scene colour scale (LibRaw output colour / PPG counts).
+    /// The shader multiplies by `scene_color_scale / 65535`.
+    pub scene_color_scale: [f32; 3],
+}
+
+impl RawDemosaicJob {
+    /// Identity colour matrix / scale, black level 0, RGGB pattern.
+    pub fn new(output: ImageId, width: u32, height: u32, raw_pixels: Arc<[u16]>) -> Self {
+        Self {
+            output,
+            width,
+            height,
+            raw_pixels,
+            black_level: [0.0; 4],
+            cfa_scale: [1.0; 4],
+            bayer_pattern: [0, 1, 1, 2],
+            rgb_cam: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            scene_color_scale: [1.0, 1.0, 1.0],
+        }
+    }
+
+    pub fn with_black_level(mut self, black_level: [f32; 4]) -> Self {
+        self.black_level = black_level;
+        self
+    }
+
+    pub fn with_cfa_scale(mut self, cfa_scale: [f32; 4]) -> Self {
+        self.cfa_scale = cfa_scale;
+        self
+    }
+
+    pub fn with_bayer_pattern(mut self, bayer_pattern: [u32; 4]) -> Self {
+        self.bayer_pattern = bayer_pattern;
+        self
+    }
+
+    pub fn with_rgb_cam(mut self, rgb_cam: [f32; 12]) -> Self {
+        self.rgb_cam = rgb_cam;
+        self
+    }
+
+    pub fn with_scene_color_scale(mut self, scene_color_scale: [f32; 3]) -> Self {
+        self.scene_color_scale = scene_color_scale;
+        self
+    }
+}
+
+/// One decoded PSD/PSB layer for [`PsdLayerBlendJob`].
+///
+/// Pixels are **straight (non-premultiplied) RGBA8**, row-major, tightly
+/// packed, exactly the bytes upstream decodes for a layer (layer opacity and
+/// masks are already folded into the alpha channel by the decoder). `blend`
+/// is the PSD 4-byte blend key (`"norm"`, `"mul "`, `"scrn"`, `"colr"`, …).
+#[derive(Clone)]
+pub struct PsdBlendLayer {
+    /// Layer left edge in canvas pixels (may be negative).
+    pub left: i32,
+    /// Layer top edge in canvas pixels (may be negative).
+    pub top: i32,
+    /// Layer width in pixels (0 = empty layer, skipped).
+    pub width: u32,
+    /// Layer height in pixels (0 = empty layer, skipped).
+    pub height: u32,
+    /// PSD 4-byte blend key; separable, non-separable, `"pass"` / `"diss"`
+    /// (both Normal, like the CPU path) and unknown keys (Normal) are accepted.
+    pub blend: [u8; 4],
+    /// Non-zero = clipping layer (clipped to the base layer below it, upstream
+    /// `clipping` byte semantics).
+    pub clipping: u8,
+    /// Straight RGBA8 pixels (`width * height * 4` bytes).
+    pub pixels: Arc<[u8]>,
+}
+
+impl fmt::Debug for PsdBlendLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PsdBlendLayer")
+            .field("left", &self.left)
+            .field("top", &self.top)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("blend", &String::from_utf8_lossy(&self.blend))
+            .field("clipping", &self.clipping)
+            .field("bytes", &self.pixels.len())
+            .finish()
+    }
+}
+
+impl PsdBlendLayer {
+    /// A normal-blend layer at `(left, top)` with straight RGBA8 pixels.
+    pub fn new(
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        blend: [u8; 4],
+        pixels: Arc<[u8]>,
+    ) -> Self {
+        Self {
+            left,
+            top,
+            width,
+            height,
+            blend,
+            clipping: 0,
+            pixels,
+        }
+    }
+
+    /// Mark this layer as clipped to the base layer below it.
+    pub fn with_clipping(mut self, clipping: bool) -> Self {
+        self.clipping = u8::from(clipping);
+        self
+    }
+}
+
+/// PSD/PSB layer stack blend job (upstream `src/psb_layer_blend_gpu.rs`):
+/// straight RGBA8 canvas + ordered layers (bottom to top) → blended straight
+/// RGBA8 composited on the GPU, then premultiplied sRGB RGBA8 registered as an
+/// SDR image under `output` (drawable like an `ImageUpload`).
+#[derive(Clone, Debug)]
+pub struct PsdLayerBlendJob {
+    /// Output image id (registered as an SDR image in the renderer's image table).
+    pub output: ImageId,
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// Straight RGBA8 initial canvas (`width * height * 4` bytes). When `None`
+    /// the canvas starts fully transparent.
+    pub initial_canvas: Option<Arc<[u8]>>,
+    /// Layers in upstream compositing order: bottommost first, topmost last.
+    pub layers: Vec<PsdBlendLayer>,
+}
+
+impl PsdLayerBlendJob {
+    /// Empty (transparent) canvas without layers; add layers with
+    /// [`Self::with_layer`] / [`Self::with_layers`].
+    pub fn new(output: ImageId, width: u32, height: u32) -> Self {
+        Self {
+            output,
+            width,
+            height,
+            initial_canvas: None,
+            layers: Vec::new(),
+        }
+    }
+
+    /// Straight RGBA8 canvas to start from (e.g. the decoded flattened image).
+    pub fn with_initial_canvas(mut self, pixels: Arc<[u8]>) -> Self {
+        self.initial_canvas = Some(pixels);
+        self
+    }
+
+    pub fn with_layer(mut self, layer: PsdBlendLayer) -> Self {
+        self.layers.push(layer);
+        self
+    }
+
+    pub fn with_layers(mut self, layers: impl IntoIterator<Item = PsdBlendLayer>) -> Self {
+        self.layers.extend(layers);
+        self
+    }
+}
+
+/// ISO 21496-1 / Ultra HDR gain-map compose job (upstream
+/// `src/hdr/jpeg_compose_gpu.rs`): SDR primary + gain map → scene-linear
+/// RGBA32F HDR image under `output`.
+///
+/// Both inputs are RGBA8 as decoded (sRGB-encoded for `sdr_pixels`; raw
+/// `[0, 1]` gain values for `gain_pixels`, e.g. a grayscale map replicated
+/// into RGB). The gain map is bilinearly resampled to the primary size; the
+/// HDR recovery follows the upstream WGSL: `boost =
+/// 2^(min + (max - min) * gain^(1/gamma) * weight)`, `hdr = max((linear(SDR)
+/// + offset_sdr) * boost - offset_hdr, 0)`.
+#[derive(Clone, Debug)]
+pub struct GainMapComposeJob {
+    /// Output image id (registered as an HDR plane in the renderer's image table).
+    pub output: ImageId,
+    /// Primary / SDR image width (output width).
+    pub width: u32,
+    /// Primary / SDR image height (output height).
+    pub height: u32,
+    /// SDR primary, RGBA8 sRGB-encoded (`width * height * 4` bytes).
+    pub sdr_pixels: Arc<[u8]>,
+    /// Gain map width in pixels.
+    pub gain_width: u32,
+    /// Gain map height in pixels.
+    pub gain_height: u32,
+    /// Gain map, RGBA8 (`gain_width * gain_height * 4` bytes).
+    pub gain_pixels: Arc<[u8]>,
+    /// Per-channel ISO gain-map min value (log2 gain at gain 0).
+    pub gain_map_min: [f32; 3],
+    /// Per-channel ISO gain-map max value (log2 gain at gain 1).
+    pub gain_map_max: [f32; 3],
+    /// Per-channel gamma (≥ 1e-20).
+    pub gamma: [f32; 3],
+    /// Per-channel SDR offset (ISO `offset_sdr`).
+    pub offset_sdr: [f32; 3],
+    /// Per-channel HDR offset (ISO `offset_hdr`).
+    pub offset_hdr: [f32; 3],
+    /// ISO `hdr_capacity_min` (ratio to SDR white).
+    pub hdr_capacity_min: f32,
+    /// ISO `hdr_capacity_max` (ratio to SDR white).
+    pub hdr_capacity_max: f32,
+    /// Target display HDR capacity (upstream `target_hdr_capacity()` =
+    /// `max(max_display_nits, sdr_white_nits) / sdr_white_nits`); the gain-map
+    /// weight interpolates between min and max capacity.
+    pub target_hdr_capacity: f32,
+}
+
+impl GainMapComposeJob {
+    /// Neutral metadata (min = max = 0, gamma 1, zero offsets, capacity 1).
+    pub fn new(
+        output: ImageId,
+        width: u32,
+        height: u32,
+        sdr_pixels: Arc<[u8]>,
+        gain_width: u32,
+        gain_height: u32,
+        gain_pixels: Arc<[u8]>,
+    ) -> Self {
+        Self {
+            output,
+            width,
+            height,
+            sdr_pixels,
+            gain_width,
+            gain_height,
+            gain_pixels,
+            gain_map_min: [0.0; 3],
+            gain_map_max: [0.0; 3],
+            gamma: [1.0; 3],
+            offset_sdr: [0.0; 3],
+            offset_hdr: [0.0; 3],
+            hdr_capacity_min: 1.0,
+            hdr_capacity_max: 1.0,
+            target_hdr_capacity: DEFAULT_MAX_DISPLAY_NITS / DEFAULT_SDR_WHITE_NITS,
+        }
+    }
+
+    pub fn with_gain_map_min(mut self, gain_map_min: [f32; 3]) -> Self {
+        self.gain_map_min = gain_map_min;
+        self
+    }
+
+    pub fn with_gain_map_max(mut self, gain_map_max: [f32; 3]) -> Self {
+        self.gain_map_max = gain_map_max;
+        self
+    }
+
+    pub fn with_gamma(mut self, gamma: [f32; 3]) -> Self {
+        self.gamma = gamma;
+        self
+    }
+
+    pub fn with_offset_sdr(mut self, offset_sdr: [f32; 3]) -> Self {
+        self.offset_sdr = offset_sdr;
+        self
+    }
+
+    pub fn with_offset_hdr(mut self, offset_hdr: [f32; 3]) -> Self {
+        self.offset_hdr = offset_hdr;
+        self
+    }
+
+    pub fn with_hdr_capacity(mut self, min: f32, max: f32) -> Self {
+        self.hdr_capacity_min = min;
+        self.hdr_capacity_max = max;
+        self
+    }
+
+    pub fn with_target_hdr_capacity(mut self, capacity: f32) -> Self {
+        self.target_hdr_capacity = capacity;
+        self
+    }
+
+    /// Upstream `gain_map_weight(metadata, target_hdr_capacity)`.
+    pub fn gain_weight(&self) -> f32 {
+        gain_map_weight(
+            self.hdr_capacity_min,
+            self.hdr_capacity_max,
+            self.target_hdr_capacity,
+        )
+    }
+}
+
+/// Upstream `hdr::gain_map::gain_map_weight`: interpolate the gain-map weight
+/// from the display's target HDR capacity between `hdr_capacity_min` and
+/// `hdr_capacity_max` (log2 space, clamped to [-1, 1]; 0 when the capacities
+/// coincide).
+pub fn gain_map_weight(hdr_capacity_min: f32, hdr_capacity_max: f32, target_hdr_capacity: f32) -> f32 {
+    let base_log2 = hdr_capacity_min.max(f32::MIN_POSITIVE).log2();
+    let alt_log2 = hdr_capacity_max.max(f32::MIN_POSITIVE).log2();
+    let denom = alt_log2 - base_log2;
+    if denom.abs() <= 1e-5 {
+        return 0.0;
+    }
+    let display_log2 = target_hdr_capacity.max(f32::MIN_POSITIVE).log2();
+    let w = ((display_log2 - base_log2) / denom).clamp(0.0, 1.0);
+    if alt_log2 < base_log2 { -w } else { w }
+}
+
+/// A GPU compute job submitted with [`RenderCmd::SubmitJob`].
+///
+/// Jobs run on the render thread at the start of `render()` in submission
+/// order, before the frame is drawn. Each job writes its result into the
+/// renderer's image table under its `output` id, so a following
+/// `SetScene(Scene::new(Some(output)))` draws it like an uploaded image
+/// (RAW demosaic and gain-map compose produce linear HDR planes; PSD layer
+/// blend produces a premultiplied sRGB SDR image). Completion is reported with
+/// `job_done { image, kind, width, height, hdr }`; invalid jobs are rejected
+/// with `job_failed { image, kind, reason }`.
+#[derive(Clone, Debug)]
+pub enum GpuJob {
+    RawDemosaic(RawDemosaicJob),
+    PsdLayerBlend(PsdLayerBlendJob),
+    GainMapCompose(GainMapComposeJob),
+}
+
+impl GpuJob {
+    pub fn kind(&self) -> GpuJobKind {
+        match self {
+            GpuJob::RawDemosaic(_) => GpuJobKind::RawDemosaic,
+            GpuJob::PsdLayerBlend(_) => GpuJobKind::PsdLayerBlend,
+            GpuJob::GainMapCompose(_) => GpuJobKind::GainMapCompose,
+        }
+    }
+
+    /// The output [`ImageId`] this job produces.
+    pub fn output(&self) -> ImageId {
+        match self {
+            GpuJob::RawDemosaic(job) => job.output,
+            GpuJob::PsdLayerBlend(job) => job.output,
+            GpuJob::GainMapCompose(job) => job.output,
+        }
+    }
+}
+
 /// A command from the engine thread to the render thread.
 ///
 /// Variants are processed in order inside `CanvasRenderer::render`. All of
@@ -520,6 +911,11 @@ pub enum RenderCmd {
     DropImage(ImageId),
     /// Drop every GPU image and cancel every queued upload.
     ClearImages,
+    /// Submit a GPU compute job (RAW demosaic, PSD/PSB layer blend, gain-map
+    /// compose). Jobs run at the start of `render()` in submission order before
+    /// drawing, in bounded per-frame steps; the result is stored under the
+    /// job's `output` id and reported with `job_done` / `job_failed`.
+    SubmitJob(GpuJob),
     /// Replace the static scene (image, fit/zoom/pan/rotation/filter).
     SetScene(Scene),
     /// Render one frame even though nothing else changed.
@@ -623,6 +1019,11 @@ impl CanvasBridge {
         self.push(RenderCmd::ClearImages);
     }
 
+    /// Queue [`RenderCmd::SubmitJob`].
+    pub fn submit_job(&self, job: GpuJob) {
+        self.push(RenderCmd::SubmitJob(job));
+    }
+
     /// Queue [`RenderCmd::SetScene`].
     pub fn set_scene(&self, scene: Scene) {
         self.push(RenderCmd::SetScene(scene));
@@ -674,6 +1075,70 @@ mod tests {
         assert!(bridge.take_pending().is_empty());
         bridge.drop_image(7);
         assert!(matches!(bridge.take_pending().as_slice(), [RenderCmd::DropImage(7)]));
+    }
+
+    #[test]
+    fn submit_job_queues_gpu_jobs_in_submission_order() {
+        let bridge = CanvasBridge::new();
+        let raw = GpuJob::RawDemosaic(RawDemosaicJob::new(10, 2, 2, Arc::from(vec![0u16; 4])));
+        let psd = GpuJob::PsdLayerBlend(PsdLayerBlendJob::new(11, 2, 2));
+        let gain = GpuJob::GainMapCompose(GainMapComposeJob::new(
+            12,
+            1,
+            1,
+            Arc::from(vec![0u8; 4]),
+            1,
+            1,
+            Arc::from(vec![0u8; 4]),
+        ));
+        bridge.submit_job(raw);
+        bridge.submit_job(psd);
+        bridge.submit_job(gain);
+        let drained = bridge.take_pending();
+        assert_eq!(drained.len(), 3);
+        match &drained[0] {
+            RenderCmd::SubmitJob(job) => {
+                assert_eq!(job.kind(), GpuJobKind::RawDemosaic);
+                assert_eq!(job.output(), 10);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        match &drained[1] {
+            RenderCmd::SubmitJob(job) => {
+                assert_eq!(job.kind(), GpuJobKind::PsdLayerBlend);
+                assert_eq!(job.output(), 11);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        match &drained[2] {
+            RenderCmd::SubmitJob(job) => {
+                assert_eq!(job.kind(), GpuJobKind::GainMapCompose);
+                assert_eq!(job.output(), 12);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        // Cloneable / Send / Sync payloads keep the bridge thread-safe.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<GpuJob>();
+    }
+
+    #[test]
+    fn gain_map_job_weight_follows_bridge_helper() {
+        assert_eq!(gain_map_weight(1.0, 1.0, 4.926), 0.0);
+        assert_eq!(gain_map_weight(1.0, 4.0, 2.0), 0.5);
+        assert_eq!(gain_map_weight(1.0, 4.0, 128.0), 1.0);
+        let job = GainMapComposeJob::new(
+            1,
+            1,
+            1,
+            Arc::from(vec![0u8; 4]),
+            1,
+            1,
+            Arc::from(vec![0u8; 4]),
+        )
+        .with_hdr_capacity(1.0, 4.0)
+        .with_target_hdr_capacity(2.0);
+        assert_eq!(job.gain_weight(), 0.5);
     }
 
     #[test]
