@@ -2,16 +2,18 @@
 //! nsh-image-viewer: the app's Rust UI (NSH Rust mode).
 //!
 //! The main window hosts the GPU canvas (a `siv_render::CanvasRenderer`
-//! driven by the headless `siv_viewer::ViewerCore`) with the OSD drawn over
-//! its frame, the status bar, a placeholder settings panel, input →
-//! `AppAction` → `ViewerCommand` dispatch, and the platform plumbing
-//! (fullscreen, tray + close-to-tray, single instance, file dialog, i18n,
-//! theme, `siv_settings.yaml` persistence).
+//! driven by the headless `siv_viewer::ViewerCore`) with the siv-ui OSD
+//! layer over its frame, the siv-ui status bar, the ten-tab siv-ui settings
+//! panel, the upstream modal dialogs (Goto, confirm, EXIF/XMP, copy/cut,
+//! pixel region, wallpaper, file associations) and the config-driven
+//! context menu, plus the platform plumbing (fullscreen, tray + close-to-tray,
+//! single instance, file dialog, i18n, siv-ui theme, YAML persistence).
 
-use nsh_base::theme;
 use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::window as app_window;
+use nsh_core::element::effect;
 use nsh_core::prelude::*;
+use siv_ui::theme::{self, Scheme};
 
 use crate::canvas::CanvasBridge;
 use crate::state::AppState;
@@ -21,12 +23,16 @@ use crate::state::AppState;
 rust_i18n::i18n!("../locales", fallback = "en");
 
 pub mod actions;
+pub mod audio;
 mod canvas;
+pub mod context_menu;
+pub mod dialogs;
 pub mod i18n;
 pub mod keys;
 pub mod osd;
 mod persist;
 mod platform;
+pub mod settings_ui;
 mod state;
 mod ui;
 mod viewer;
@@ -43,6 +49,13 @@ fn native(registry: &mut Registry) {
 /// the desktops, the app's screen off them.
 #[component]
 pub fn App() -> impl IntoElement {
+    // siv-ui design system: tokens + scrollbars are installed before the
+    // first view is built (nsh.json also names theme.json so geometry is
+    // right on the first frame); the persisted scheme is applied by the
+    // effect in `app_content` once the settings arrived.
+    theme::init(Scheme::Dark);
+    siv_ui::primitives::install_scrollbars();
+
     // Resolve the system language before any text is built so the first
     // render (initial status, window title, OSD) is already localized.
     let initial_locale = i18n::apply_locale(i18n::system_locale());
@@ -83,20 +96,50 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
     let saver = persist::spawn_saver();
     let state = AppState::new(window, bridge, root_ref, locale, wake_tx, saver);
 
-    // Startup language (system → shipped locale) and appearance.
+    // Startup language (system -> shipped locale) and appearance.
     state.apply_initial_preferences();
     // Focus, window hooks, tray, single-instance / open-files listeners.
     platform::install(&state);
-    // Pump loop + off-thread settings load → `ViewerCore`.
+    // Pump loop + off-thread settings load -> `ViewerCore`.
     state.start_viewer(wake_rx);
 
+    // siv-ui runtime theme bindings: colour scheme (dark / light / system),
+    // interface text size (12-32 px -> NSH font scale) and font family.
+    {
+        let s_scheme = state.clone();
+        effect(move || {
+            theme::apply_scheme(s_scheme.scheme.get().to_scheme());
+            // Keep the GPU canvas clear colour on the theme's canvas token.
+            s_scheme.apply_canvas_background();
+        });
+    }
+    {
+        let s_ui = state.clone();
+        effect(move || {
+            let px = s_ui
+                .font_size
+                .get()
+                .clamp(theme::UI_SIZE_MIN, theme::UI_SIZE_MAX);
+            theme::set_ui_scale(Some(px));
+        });
+    }
+    {
+        let s_font = state.clone();
+        effect(move || {
+            let family = s_font.font_family.get();
+            let choice = settings_ui::appearance::resolve_family(&family);
+            theme::set_font_family(choice.as_deref());
+        });
+    }
+
     let s_key = state.clone();
+    let s_settings = state.clone();
     view()
         .flex_1()
         .size_full()
         .flex_col()
-        .bg(move || theme().background)
-        .text_color(move || theme().foreground)
+        .bg(move || siv_ui::theme::tokens().background)
+        .text_color(move || siv_ui::theme::tokens().foreground)
         // The root is a keyboard focus stop and captures every key, so the
         // platform defaults (F11, Ctrl+Q, Tab traversal) do not fire and the
         // key table sees them. Alt+F4 is never capturable and reaches
@@ -107,4 +150,9 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
         .on_key_down(move |event: &KeyEvent| s_key.on_key_event(event))
         .child(ui::canvas_area(&state))
         .child(ui::status_bar(&state))
+        .child(when(
+            move || s_settings.settings_open.get(),
+            move || settings_ui::settings_panel_view(s_settings.clone()),
+        ))
+        .child(dialogs::mount_dialogs(state.clone()))
 }

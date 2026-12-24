@@ -6,6 +6,8 @@
   "rust": "app",
   "root": "App",
   "icon": "assets/icon.png",
+  "theme": "crates/siv-ui/src/theme.json",
+  "appearance": "dark",
   "singleInstance": true,
   "window": {
     "title": "nsh-image-viewer",

@@ -81,8 +81,46 @@ impl AppState {
 
         let s_boot = self.clone();
         spawn(async move {
-            let settings = blocking(Settings::load).await.unwrap_or_default();
-            s_boot.finish_boot(settings);
+            // Settings, hotkeys and the context-menu config are small YAML
+            // files read together on one blocking worker (never on the engine
+            // thread; missing files are seeded with upstream defaults).
+            let loaded = blocking(|| {
+                let settings = Settings::load();
+                let hotkeys = siv_core::hotkeys::io::load_or_init_hotkeys_file().unwrap_or_else(|err| {
+                    log::warn!(target: "app.hotkeys", "loading hotkey config failed: {err}");
+                    siv_core::hotkeys::model::default_hotkey_config_file()
+                });
+                let ctx = siv_core::context_menu::io::load_or_init_context_menu_file().unwrap_or_else(|err| {
+                    log::warn!(target: "app.ctxmenu", "loading context menu config failed: {err}");
+                    siv_core::context_menu::model::default_context_menu_config_file()
+                });
+                (settings, hotkeys, ctx)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    Settings::default(),
+                    siv_core::hotkeys::model::default_hotkey_config_file(),
+                    siv_core::context_menu::model::default_context_menu_config_file(),
+                )
+            });
+            s_boot.finish_boot(loaded.0, loaded.1, loaded.2);
+        });
+
+        // The image-format registry builds LibRaw's extension list; snapshot
+        // it on a worker for the file-association checklist.
+        let s_formats = self.clone();
+        spawn(async move {
+            let rows = blocking(crate::dialogs::file_assoc::load_format_rows)
+                .await
+                .unwrap_or_default();
+            if rows.is_empty() {
+                return;
+            }
+            s_formats
+                .assoc_selected
+                .set(rows.iter().map(|f| f.extension.clone()).collect());
+            s_formats.formats.set(rows);
         });
     }
 
@@ -90,7 +128,12 @@ impl AppState {
     /// preferences from them, mirrors the first snapshot and opens any path
     /// requested before the viewer existed (launch args), else resumes the
     /// last gallery folder.
-    pub fn finish_boot(&self, settings: Settings) {
+    pub fn finish_boot(
+        &self,
+        settings: Settings,
+        hotkeys: siv_core::hotkeys::model::HotkeyConfigFile,
+        ctx_config: siv_core::context_menu::model::ContextMenuConfigFile,
+    ) {
         let metrics = self.current_canvas_metrics();
         let tx = self.wake_tx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -103,6 +146,8 @@ impl AppState {
             settings.clone(),
         ));
         *self.viewer.borrow_mut() = Some(core);
+        // After the core queued its fixed dark background: use the theme's canvas token.
+        self.apply_canvas_background();
 
         // Shell state from the loaded settings.
         self.recursive.set(settings.recursive);
@@ -112,11 +157,29 @@ impl AppState {
         }
         let theme = ThemeMode::from_app_theme(settings.theme);
         self.scheme.set(theme);
-        nsh_core::element::set_color_scheme(theme.appearance());
+        siv_ui::theme::apply_scheme(theme.to_scheme());
+        self.apply_canvas_background();
         self.osd_visible.set(settings.show_osd);
         self.close_to_tray.set(settings.minimize_to_tray_on_close);
         *self.last_image_dir.borrow_mut() = settings.last_image_dir.clone();
         *self.last_viewed_image.borrow_mut() = settings.last_viewed_image.clone();
+
+        // Settings document + interface font (siv-ui theme scale/family).
+        self.font_size.set(settings.font_size);
+        self.font_family.set(settings.font_family.clone());
+        self.font_family_draft.set(if settings.font_family == "System Default" {
+            String::new()
+        } else {
+            settings.font_family.clone()
+        });
+        self.settings.set(settings.clone());
+
+        // Hotkeys and the context menu config.
+        self.hotkey_config.set(hotkeys.clone());
+        self.hotkey_draft.set(hotkeys.clone());
+        *self.hotkey_map.borrow_mut() = crate::keys::runtime_map_from_config(&hotkeys);
+        self.ctx_config.set(ctx_config.clone());
+        self.ctx_draft.set(ctx_config);
 
         {
             let slot = self.viewer.borrow();
@@ -140,13 +203,29 @@ impl AppState {
         for path in pending {
             self.open_path(path, "launch");
         }
-        // Session resume (upstream: reopen the last gallery folder).
+        // Session resume: reopen the last viewed image when "Resume from last
+        // viewed image" is on, else the last gallery folder (upstream).
         if !had_pending {
-            let dir = self.last_image_dir.borrow().clone();
-            if let Some(dir) = dir
-                && dir.is_dir()
+            let last_image = self.last_viewed_image.borrow().clone();
+            let resumed_image = if settings.resume_last_image
+                && last_image.as_ref().is_some_and(|p| p.is_file())
             {
-                self.open_folder(dir, "resume");
+                if let Some(image) = last_image {
+                    self.open_file(image, "resume");
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !resumed_image {
+                let dir = self.last_image_dir.borrow().clone();
+                if let Some(dir) = dir
+                    && dir.is_dir()
+                {
+                    self.open_folder(dir, "resume");
+                }
             }
         }
     }
@@ -167,6 +246,7 @@ impl AppState {
         };
         if let Some((snapshot, settings)) = cycle {
             self.apply_snapshot(&snapshot);
+            self.sync_settings_from_core(&settings);
             self.maybe_persist_from_core(&settings);
         }
         // Always re-arm: a timer can fire a hair early without the tick
@@ -337,10 +417,16 @@ impl AppState {
         if self.viewer.borrow().is_none() {
             return;
         }
+        let was_renderer_ready = event.name.as_ref() == "renderer_ready";
         self.send_command(ViewerCommand::RendererEvent {
             name: event.name.to_string(),
             data: event.data.clone(),
         });
+        // The core re-sends its fixed dark background on renderer_ready; keep
+        // the theme's canvas colour on top of it.
+        if was_renderer_ready {
+            self.apply_canvas_background();
+        }
     }
 
     /// Initial canvas metrics for `ViewerCore::new`: the last layout if the
@@ -444,10 +530,8 @@ impl AppState {
         // Upstream: opening a file updates the gallery folder unless the
         // "keep gallery folder on double-click" option is on.
         let keep_gallery = self
-            .viewer
-            .borrow()
-            .as_ref()
-            .is_some_and(|core| core.settings().keep_gallery_dir_on_double_click);
+            .settings
+            .with_untracked(|doc| doc.keep_gallery_dir_on_double_click);
         if !keep_gallery {
             if let Some(parent) = parent {
                 *self.last_image_dir.borrow_mut() = Some(parent);
@@ -498,6 +582,10 @@ impl AppState {
             return;
         };
         let mut settings = core.settings().clone();
+        // ViewerCore owns the fields its commands mutate (scale mode,
+        // slideshow, transition, preload, RAW/PSD/HDR display modes); every
+        // shell-owned field comes from the settings document / shell signals.
+        let doc = self.settings.with_untracked(|doc| doc.clone());
         settings.theme = self.scheme.get_untracked().to_app_theme();
         settings.language = self.locale.get_untracked().to_string();
         settings.show_osd = self.osd_visible.get_untracked();
@@ -505,6 +593,32 @@ impl AppState {
         settings.recursive = self.recursive.get_untracked();
         settings.last_image_dir = self.last_image_dir.borrow().clone();
         settings.last_viewed_image = self.last_viewed_image.borrow().clone();
+        settings.browse_mode = doc.browse_mode;
+        settings.show_directory_tree_nav = doc.show_directory_tree_nav;
+        settings.directory_tree_nav_style = doc.directory_tree_nav_style;
+        settings.directory_tree_show_list_previews = doc.directory_tree_show_list_previews;
+        settings.directory_tree_list_preview_size = doc.directory_tree_list_preview_size;
+        settings.fullscreen = self.fullscreen.get_untracked();
+        settings.keep_gallery_dir_on_double_click = doc.keep_gallery_dir_on_double_click;
+        settings.paired_raw_jpeg_handling = doc.paired_raw_jpeg_handling;
+        settings.paired_psd_jpeg_handling = doc.paired_psd_jpeg_handling;
+        settings.resume_last_image = doc.resume_last_image;
+        settings.play_music = doc.play_music;
+        settings.music_path = doc.music_path;
+        settings.volume = doc.volume;
+        settings.music_paused = doc.music_paused;
+        settings.show_music_osd = doc.show_music_osd;
+        settings.last_music_file = doc.last_music_file;
+        settings.last_music_cue_track = doc.last_music_cue_track;
+        settings.audio_device = doc.audio_device;
+        settings.font_family = doc.font_family;
+        settings.font_size = doc.font_size;
+        settings.show_pixel_inspector = doc.show_pixel_inspector;
+        settings.hdr_native_surface_enabled = doc.hdr_native_surface_enabled;
+        settings.hdr_exposure_ev_native = doc.hdr_exposure_ev_native;
+        settings.hdr_sdr_white_nits = doc.hdr_sdr_white_nits;
+        settings.hdr_max_display_nits = doc.hdr_max_display_nits;
+        settings.last_copy_cut_dir = doc.last_copy_cut_dir;
         let _ = tx.send(settings);
     }
 
