@@ -126,11 +126,13 @@ impl GpuRenderer for CanvasRenderer {
             }
         }
         let [r, g, b, a] = self.background;
-        let target = frame.target();
+        // `frame.target()` borrows `frame`; clone the view handle first so the
+        // encoder can be borrowed mutably below (TextureView is a cheap handle).
+        let target = frame.target().clone();
         let _pass = frame.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("siv-canvas-clear"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: &target,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
