@@ -1924,6 +1924,7 @@ dependencies = [
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "rust-i18n",
  "siv-render",
  "siv-ui",
 ]

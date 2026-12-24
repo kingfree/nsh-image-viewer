@@ -5,6 +5,7 @@
   "build": 1,
   "rust": "app",
   "root": "App",
+  "singleInstance": true,
   "window": {
     "title": "nsh-image-viewer",
     "defaultSize": { "width": 1200, "height": 800 },
