@@ -8,26 +8,38 @@
 //! start async work — no decoding, scanning, YAML or file I/O here.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 
 use nsh_core::desktop::WindowMode;
-use nsh_core::element::desktop::{MenuItem, WindowRef, popup_menu_at, quit};
+use nsh_core::element::desktop::{WindowRef, popup_menu_at, quit};
 use nsh_core::element::{
     Appearance, ContextMenuEvent, ElementRef, KeyEvent, MouseButton, MouseEvent, PressEvent,
-    Signal, WheelEvent, file_dialog, signal, spawn,
+    Signal, SignalEquals, WheelEvent, file_dialog, signal, signal_with, spawn,
 };
+use siv_core::context_menu::model::{
+    ContextMenuConfigFile, default_context_menu_config_file,
+};
+use siv_core::hotkeys::model::{HotkeyActionId, HotkeyConfigFile, default_hotkey_config_file};
 use siv_core::settings::Settings;
 use siv_core::theme::AppTheme;
 use siv_viewer::{CanvasMetrics, HdrInfo, LoadingStage, ViewerCommand, ViewerCore};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::actions::AppAction;
+use crate::audio::AudioCommand;
 use crate::canvas::CanvasBridge;
+use crate::context_menu::CtxEditor;
+use crate::dialogs::file_assoc::FormatRow;
+use crate::dialogs::{AlertAction, AlertState, DialogId, PixelRegionState, XmpData};
 use crate::i18n::tr;
-use crate::keys::{KeyChord, default_action};
+use crate::keys::{
+    Key, KeyChord, core_chord_string, default_runtime_map, runtime_map_from_config,
+};
 use crate::osd::{ImageOsdMode, OsdFrame, OsdLines, ScaleMode, format_osd_lines};
+use crate::settings_ui::SettingsTab;
 use crate::viewer::PersistState;
 
 /// The app's theme choice (upstream `theme: dark | light | system`).
@@ -45,6 +57,15 @@ impl ThemeMode {
             ThemeMode::System => Appearance::System,
             ThemeMode::Dark => Appearance::Dark,
             ThemeMode::Light => Appearance::Light,
+        }
+    }
+
+    /// The siv-ui scheme that renders this choice.
+    pub fn to_scheme(self) -> siv_ui::theme::Scheme {
+        match self {
+            ThemeMode::System => siv_ui::theme::Scheme::System,
+            ThemeMode::Dark => siv_ui::theme::Scheme::Dark,
+            ThemeMode::Light => siv_ui::theme::Scheme::Light,
         }
     }
 
@@ -158,6 +179,50 @@ pub struct AppState {
     /// Current folder shown in the status bar.
     pub folder: Signal<Option<String>>,
 
+    // --- Settings document, settings panel, hotkeys and context-menu config.
+    /// Full settings document mirrored from `siv_settings.yaml` and edited by
+    /// the settings panel (signal_with Never: every update notifies).
+    pub settings: Signal<Settings>,
+    /// Interface text size in px (12-32) and font family, mirrored to siv-ui.
+    pub font_size: Signal<f32>,
+    pub font_family: Signal<String>,
+    /// Selected settings tab.
+    pub settings_tab: Signal<SettingsTab>,
+    /// Typed custom font family draft (Font & UI tab).
+    pub font_family_draft: Signal<String>,
+    /// Persisted hotkey config: applied and draft (Hotkeys tab) copies.
+    pub hotkey_config: Signal<HotkeyConfigFile>,
+    pub hotkey_draft: Signal<HotkeyConfigFile>,
+    pub hotkey_capture: Signal<Option<HotkeyActionId>>,
+    pub hotkey_message: Signal<Option<String>>,
+    pub hotkey_error: Signal<bool>,
+    /// Runtime chord -> action map rebuilt from the validated hotkey config.
+    pub hotkey_map: Rc<RefCell<HashMap<KeyChord, AppAction>>>,
+    /// Context-menu config: live, draft (Context Menu tab) and inline editor.
+    pub ctx_config: Signal<ContextMenuConfigFile>,
+    pub ctx_draft: Signal<ContextMenuConfigFile>,
+    pub ctx_editor: Signal<Option<CtxEditor>>,
+    pub ctx_message: Signal<Option<String>>,
+    // --- Modal dialogs and alert state.
+    pub dialog: Signal<Option<DialogId>>,
+    pub alert: Signal<Option<AlertState>>,
+    pub goto_input: Signal<String>,
+    pub goto_error: Signal<Option<String>>,
+    pub copy_cut_dir: Signal<String>,
+    pub copy_cut_overwrite: Signal<bool>,
+    pub copy_cut_error: Signal<Option<String>>,
+    pub wallpaper_mode: Signal<String>,
+    pub wallpaper_target: Signal<String>,
+    pub wallpaper_monitors: Signal<Vec<String>>,
+    /// Slideshow "loop at the end" (core slideshow state; not in Settings).
+    pub slideshow_loop: Signal<bool>,
+    pub pixel_region: Signal<Option<PixelRegionState>>,
+    pub exif_data: Signal<Option<Vec<(String, String)>>>,
+    pub xmp_data: Signal<Option<XmpData>>,
+    pub formats: Signal<Vec<FormatRow>>,
+    pub assoc_selected: Signal<Vec<String>>,
+    pub assoc_touched: Signal<bool>,
+
     // --- Viewer snapshot mirror (`ViewerSnapshot` → signals).
     pub file_name: Signal<Option<String>>,
     pub file_path: Signal<Option<String>>,
@@ -222,6 +287,38 @@ impl AppState {
             close_to_tray: signal(false),
             hidden_to_tray: signal(false),
             folder: signal(None),
+            settings: signal_with(Settings::default(), SignalEquals::Never),
+            font_size: signal(siv_core::settings::Settings::default().font_size),
+            font_family: signal(siv_core::settings::Settings::default().font_family),
+            settings_tab: signal(SettingsTab::Library),
+            font_family_draft: signal(String::new()),
+            hotkey_config: signal(default_hotkey_config_file()),
+            hotkey_draft: signal(default_hotkey_config_file()),
+            hotkey_capture: signal(None),
+            hotkey_message: signal(None),
+            hotkey_error: signal(false),
+            hotkey_map: Rc::new(RefCell::new(default_runtime_map())),
+            ctx_config: signal(default_context_menu_config_file()),
+            ctx_draft: signal(default_context_menu_config_file()),
+            ctx_editor: signal(None),
+            ctx_message: signal(None),
+            dialog: signal(None),
+            alert: signal(None),
+            goto_input: signal(String::new()),
+            goto_error: signal(None),
+            copy_cut_dir: signal(String::new()),
+            copy_cut_overwrite: signal(false),
+            copy_cut_error: signal(None),
+            wallpaper_mode: signal("crop".to_string()),
+            wallpaper_target: signal("all".to_string()),
+            wallpaper_monitors: signal(Vec::new()),
+            slideshow_loop: signal(true),
+            pixel_region: signal(None),
+            exif_data: signal(None),
+            xmp_data: signal(None),
+            formats: signal(Vec::new()),
+            assoc_selected: signal(Vec::new()),
+            assoc_touched: signal(false),
             file_name: signal(None),
             file_path: signal(None),
             index: signal(0),
@@ -312,6 +409,10 @@ impl AppState {
     // ------------------------------------------------------------------
 
     /// Key down on the root view (all keys are captured; see `lib.rs`).
+    ///
+    /// While the hotkeys tab is waiting for a chord, the event is consumed by
+    /// the capture instead of running an action. While a modal (settings
+    /// panel, dialog or alert) is open only F1 (settings toggle) is honoured.
     pub fn on_key_event(&self, event: &KeyEvent) {
         log::debug!(
             target: "app.input",
@@ -326,10 +427,25 @@ impl AppState {
             event.default_prevented,
             event.is_composing
         );
+        if self.capture_hotkey_event(event) {
+            return;
+        }
         let Some(chord) = KeyChord::from_key_event(event) else {
             return;
         };
-        if let Some(action) = default_action(chord) {
+        if self.modal_open() {
+            // F1 still toggles the settings panel from inside it.
+            if chord == KeyChord::key(crate::keys::MOD_NONE, Key::F(1)) {
+                self.dispatch(AppAction::ToggleSettings);
+            }
+            return;
+        }
+        let action = self.hotkey_action(chord).or_else(|| {
+            // Ctrl+Q always quits: the persisted hotkey model omits Quit on
+            // Windows, but the root view captures all keys (upstream Ctrl+Q).
+            (chord == KeyChord::key(crate::keys::MOD_CTRL, Key::Char('q'))).then_some(AppAction::Quit)
+        });
+        if let Some(action) = action {
             // Toggles ignore key auto-repeat; navigation-like keys repeat.
             if event.repeat && is_toggle(action) {
                 return;
@@ -338,10 +454,17 @@ impl AppState {
         }
     }
 
+    /// Whether a modal surface (settings panel, dialog or alert) owns input.
+    pub fn modal_open(&self) -> bool {
+        self.settings_open.get_untracked()
+            || self.dialog.get_untracked().is_some()
+            || self.alert.get_untracked().is_some()
+    }
+
     /// Wheel over the canvas: plain wheel navigates, Ctrl zooms, Alt
     /// rotates (the default bindings decide; the viewer zooms about centre).
     pub fn on_wheel_event(&self, event: &WheelEvent) {
-        if self.settings_open.get_untracked() {
+        if self.modal_open() {
             return;
         }
         let chord = KeyChord::from_wheel(event);
@@ -353,11 +476,10 @@ impl AppState {
         let Some(chord) = chord else {
             return;
         };
-        if let Some(action) = default_action(chord) {
+        if let Some(action) = self.hotkey_action(chord) {
             self.dispatch(action);
         }
     }
-
     /// Whether a drag should pan the image: 1:1 mode, or fit mode zoomed in
     /// past fit (the image can be larger than the canvas).
     fn can_pan(&self) -> bool {
@@ -376,7 +498,7 @@ impl AppState {
         let pos = (event.position.x.0, event.position.y.0);
         self.pointer.set(Some(pos));
         if let Some(chord) = KeyChord::from_mouse(MouseButton::Left, &event.modifiers) {
-            if default_action(chord) == Some(AppAction::SelectPixelRegion) {
+            if self.hotkey_action(chord) == Some(AppAction::SelectPixelRegion) {
                 self.dispatch(AppAction::SelectPixelRegion);
                 return;
             }
@@ -442,58 +564,18 @@ impl AppState {
 
     /// Secondary click on the canvas: native popup menu at the pointer.
     pub fn on_context_menu(&self, event: &ContextMenuEvent) {
+        log::debug!(target: "app.ctxmenu", "context menu requested at ({:.0}, {:.0}) modal={}", event.page_position.x.0, event.page_position.y.0, self.modal_open());
         self.open_context_menu(event.page_position);
     }
 
     fn open_context_menu(&self, at: nsh_core::geometry::Point<nsh_core::geometry::Points>) {
-        let menu_label = |key: &str| tr(&self.locale, key);
-        let stub = |key: &str| {
-            let state = self.clone();
-            let label = tr(&state.locale, key);
-            MenuItem::new(label.clone()).on_select(move || {
-                state.note(format!("unimplemented action: {label}"));
-            })
-        };
-        let rotate_ccw = {
-            let state = self.clone();
-            MenuItem::new(menu_label("ctx.rotate_ccw")).on_select(move || {
-                state.dispatch(AppAction::RotateCCW);
-            })
-        };
-        let rotate_cw = {
-            let state = self.clone();
-            MenuItem::new(menu_label("ctx.rotate_cw")).on_select(move || {
-                state.dispatch(AppAction::RotateCW);
-            })
-        };
-        let fullscreen = {
-            let state = self.clone();
-            let label = tr(&state.locale, "ctx.fullscreen_enter");
-            MenuItem::new(label).on_select(move || {
-                state.dispatch(AppAction::ToggleFullscreen);
-            })
-        };
-        let quit_item = {
-            let state = self.clone();
-            MenuItem::new(menu_label("tray.quit")).on_select(move || {
-                state.quit_app("Quit (context menu)");
-            })
-        };
-        let items = vec![
-            stub("ctx.copy_path"),
-            stub("ctx.copy_file"),
-            stub("ctx.view_exif"),
-            stub("ctx.view_xmp"),
-            MenuItem::separator(),
-            rotate_ccw,
-            rotate_cw,
-            stub("btn.set_wallpaper"),
-            stub("ctx.print_full"),
-            MenuItem::separator(),
-            fullscreen,
-            MenuItem::separator(),
-            quit_item,
-        ];
+        if self.modal_open() {
+            return;
+        }
+        // Items come from the live ContextMenuConfigFile (order, visibility,
+        // separators, custom %1 commands); see `context_menu.rs`.
+        let items = crate::context_menu::build_menu_items(self);
+        log::debug!(target: "app.ctxmenu", "opening popup menu with {} items", items.len());
         drop(popup_menu_at(items, at));
     }
 
@@ -544,8 +626,12 @@ impl AppState {
             }
             AppAction::ExitFullscreen => {
                 if self.settings_open.get_untracked() {
-                    self.settings_open.set(false);
+                    self.close_settings();
                     self.note("Settings panel closed (Esc)");
+                } else if self.dialog.get_untracked().is_some() {
+                    self.close_dialog();
+                } else if self.alert.get_untracked().is_some() {
+                    self.close_alert();
                 } else if self.fullscreen.get_untracked() {
                     self.set_fullscreen(false);
                 } else {
@@ -562,32 +648,106 @@ impl AppState {
                 self.queue_save_settings();
             }
             AppAction::ToggleSettings => {
-                let next = !self.settings_open.get_untracked();
-                self.settings_open.set(next);
-                self.note(format!(
-                    "Settings panel {}",
-                    if next { "opened" } else { "closed" }
-                ));
+                if self.settings_open.get_untracked() {
+                    self.close_settings();
+                } else {
+                    self.dialog.set(None);
+                    self.alert.set(None);
+                    self.settings_open.set(true);
+                    self.note("Settings panel opened");
+                }
             }
             AppAction::PickDirectory => self.pick_directory(),
             AppAction::ToggleTray => self.hide_to_tray("Minimize to tray"),
             AppAction::Quit => self.quit_app("Quit"),
-            // Actions whose UI/logic arrives in a later wave (goto dialog,
-            // file ops, print, pixel inspector, tree, music transport).
-            AppAction::Delete
-            | AppAction::PermanentDelete
-            | AppAction::Print
-            | AppAction::ToggleGoto
-            | AppAction::SelectPixelRegion
-            | AppAction::CopyTo
-            | AppAction::CutTo
-            | AppAction::ToggleDirectoryTreeNav
-            | AppAction::MusicPrev
-            | AppAction::MusicPlayPause
-            | AppAction::MusicNext => {
-                self.note(format!("unimplemented action: {}", action.name()));
+            AppAction::Delete => self.confirm_delete(false),
+            AppAction::PermanentDelete => self.confirm_delete(true),
+            AppAction::Print => {
+                let _ = self.locale.get();
+                self.note(rust_i18n::t!("print.seam").into_owned());
             }
+            AppAction::ToggleGoto => {
+                if self.dialog.get_untracked() == Some(DialogId::Goto) {
+                    self.close_dialog();
+                } else {
+                    self.open_goto_dialog();
+                }
+            }
+            AppAction::SelectPixelRegion => self.open_pixel_region_dialog(),
+            AppAction::CopyTo => self.open_copy_cut_dialog(false),
+            AppAction::CutTo => self.open_copy_cut_dialog(true),
+            AppAction::ToggleDirectoryTreeNav => {
+                self.note("Directory tree navigation is not available in this build");
+            }
+            AppAction::MusicPrev => self.send_audio(AudioCommand::PrevFile),
+            AppAction::MusicPlayPause => self.send_audio(AudioCommand::TogglePlayPause),
+            AppAction::MusicNext => self.send_audio(AudioCommand::NextFile),
         }
+    }
+
+    /// Closes the settings panel and leaves any hotkey capture mode.
+    pub fn close_settings(&self) {
+        if self.hotkey_capture.get_untracked().is_some() {
+            self.hotkey_capture.set(None);
+        }
+        if self.settings_open.get_untracked() {
+            self.settings_open.set(false);
+            self.note("Settings panel closed");
+        }
+    }
+
+    /// Asks for confirmation before deleting the current image (the file
+    /// operation itself is a seam until siv-extras lands).
+    pub fn confirm_delete(&self, permanent: bool) {
+        let Some(name) = self.file_name.get_untracked() else {
+            self.note("No image selected");
+            return;
+        };
+        let _ = self.locale.get();
+        let message = if permanent {
+            rust_i18n::t!("confirm.permanent_delete_msg", name = name).into_owned()
+        } else {
+            rust_i18n::t!("confirm.delete_msg", name = name).into_owned()
+        };
+        self.show_alert(AlertState {
+            title: rust_i18n::t!("confirm.delete_title").into_owned(),
+            message,
+            confirm_label: if permanent {
+                rust_i18n::t!("btn.delete_permanently").into_owned()
+            } else {
+                rust_i18n::t!("btn.move_to_recycle_bin").into_owned()
+            },
+            cancel_label: Some(rust_i18n::t!("btn.cancel").into_owned()),
+            destructive: permanent,
+            action: AlertAction::DeleteCurrent { permanent },
+        });
+    }
+
+    /// Opens the pixel-region grid shell with a small region around the
+    /// image centre (drag selection arrives with the pixel inspector).
+    pub fn open_pixel_region_dialog(&self) {
+        let (x0, y0, x1, y1) = match self.resolution.get_untracked() {
+            Some((w, h)) if w > 0 && h > 0 => {
+                let cx = w / 2;
+                let cy = h / 2;
+                let half = 4u32.min(w / 2).min(h / 2).max(1);
+                (
+                    cx.saturating_sub(half),
+                    cy.saturating_sub(half),
+                    (cx + half).min(w),
+                    (cy + half).min(h),
+                )
+            }
+            _ => (0, 0, 1, 1),
+        };
+        self.pixel_region.set(Some(PixelRegionState {
+            x0,
+            y0,
+            x1,
+            y1,
+            pixels: None,
+        }));
+        self.open_dialog(DialogId::PixelRegion);
     }
 
     // ------------------------------------------------------------------
@@ -684,7 +844,8 @@ impl AppState {
     /// Switches dark / light / follow-system.
     pub fn set_scheme(&self, scheme: ThemeMode) {
         self.scheme.set(scheme);
-        nsh_core::element::set_color_scheme(scheme.appearance());
+        siv_ui::theme::apply_scheme(scheme.to_scheme());
+        self.apply_canvas_background();
         self.note(format!("Theme → {scheme:?}"));
         self.queue_save_settings();
     }
@@ -699,16 +860,239 @@ impl AppState {
     /// Toggle recursive directory scanning for later opens.
     pub fn set_recursive(&self, on: bool) {
         self.recursive.set(on);
+        self.settings.update(|s| s.recursive = on);
         self.note(format!("Recursive scan: {}", if on { "on" } else { "off" }));
         self.queue_save_settings();
     }
 
-    /// Applies the startup appearance (system) before the saved settings
-    /// arrive; `finish_boot` applies the persisted theme and language.
+    /// Applies the startup appearance (siv-ui dark default) before the saved
+    /// settings arrive; `finish_boot` applies the persisted theme and language.
     pub fn apply_initial_preferences(&self) {
-        nsh_core::element::set_color_scheme(self.scheme.get_untracked().appearance());
+        siv_ui::theme::apply_scheme(self.scheme.get_untracked().to_scheme());
     }
-}
+
+    /// Pushes the active theme's `canvas` token to the GPU renderer clear
+    /// colour. `ViewerCore` always sends the fixed dark background, so the
+    /// app re-applies this after the core's own `SetBackground` (at boot, on
+    /// scheme change and after `renderer_ready`) so the OSD tokens stay
+    /// legible in the light palette too.
+    pub fn apply_canvas_background(&self) {
+        let canvas = siv_ui::theme::tokens().canvas;
+        let dark = match self.scheme.get_untracked() {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => nsh_core::element::dark(),
+        };
+        let c = if dark { canvas.dark } else { canvas.light };
+        let rgb = c.to_rgb();
+        self.bridge.set_background([rgb.r, rgb.g, rgb.b, 1.0]);
+    }
+
+    // ------------------------------------------------------------------
+    // Settings document + hotkeys
+    // ------------------------------------------------------------------
+
+    /// Mutates the settings document and queues a background save. The engine
+    /// thread only clones and writes the signal; YAML stays on the saver.
+    pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
+        let mut next = self.settings.with_untracked(|s| s.clone());
+        f(&mut next);
+        self.settings.set(next);
+        self.queue_save_settings();
+    }
+
+    /// Mirrors the fields `ViewerCore` owns (changed by commands, hotkeys or
+    /// its own snapshot) back into the settings document so the settings
+    /// panel always shows the live values.
+    pub fn sync_settings_from_core(&self, core: &Settings) {
+        let mut changed = false;
+        let mut next = self.settings.with_untracked(|doc| {
+            let mut doc = doc.clone();
+            macro_rules! sync {
+                ($field:ident) => {
+                    if doc.$field != core.$field {
+                        doc.$field = core.$field.clone();
+                        changed = true;
+                    }
+                };
+            }
+            sync!(scale_mode);
+            sync!(transition_style);
+            sync!(transition_ms);
+            sync!(preload);
+            sync!(raw_high_quality);
+            sync!(raw_demosaic_mode);
+            sync!(psd_hidden_layer_strategy);
+            sync!(hdr_gain_map_sdr_display);
+            sync!(auto_switch);
+            sync!(auto_switch_interval);
+            sync!(random_slideshow_order);
+            sync!(hdr_exposure_ev_sdr);
+            doc
+        });
+        if changed {
+            next.recursive = self.recursive.get_untracked();
+            self.settings.set(next);
+        }
+    }
+
+    /// The action `chord` is bound to by the live hotkey config.
+    pub fn hotkey_action(&self, chord: KeyChord) -> Option<AppAction> {
+        self.hotkey_map.borrow().get(&chord).copied()
+    }
+
+    /// Installs a hotkey config: validates/normalizes it, rebuilds the runtime
+    /// lookup and persists the YAML on a worker thread.
+    pub fn apply_hotkeys_config(&self, config: &HotkeyConfigFile) {
+        let validation = siv_core::hotkeys::validate::validate_hotkey_config(config);
+        let normalized = validation.normalized.clone();
+        *self.hotkey_map.borrow_mut() = runtime_map_from_config(&normalized);
+        self.hotkey_config.set(normalized.clone());
+        self.hotkey_draft.set(normalized.clone());
+        self.hotkey_capture.set(None);
+        let state = self.clone();
+        spawn(async move {
+            let result = nsh_core::element::blocking(move || {
+                siv_core::hotkeys::io::save_hotkeys_file(&normalized)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => log::debug!(target: "app.hotkeys", "hotkey config saved"),
+                Ok(Err(err)) => {
+                    log::warn!(target: "app.hotkeys", "saving hotkey config failed: {err}");
+                    state.note(format!("Saving hotkey config failed: {err}"));
+                }
+                Err(err) => {
+                    log::warn!(target: "app.hotkeys", "hotkey save task failed: {err}");
+                }
+            }
+        });
+    }
+
+    /// Validates the Hotkeys-tab draft; blocks on conflicts (upstream
+    /// `hotkeys.conflict_block_save`), otherwise applies and saves it.
+    pub fn apply_hotkeys_draft(&self) -> bool {
+        let draft = self.hotkey_draft.get_untracked();
+        let validation = siv_core::hotkeys::validate::validate_hotkey_config(&draft);
+        if !validation.conflicts.is_empty() {
+            self.hotkey_error.set(true);
+            self.hotkey_message
+                .set(Some(tr(&self.locale, "hotkeys.conflict_block_save")));
+            return false;
+        }
+        self.apply_hotkeys_config(&draft);
+        self.hotkey_error.set(false);
+        self.hotkey_message
+            .set(Some(tr(&self.locale, "hotkeys.apply_success")));
+        self.note(tr(&self.locale, "hotkeys.apply_success"));
+        true
+    }
+
+    /// Restores the draft and the live config to the built-in defaults.
+    pub fn reset_hotkeys_to_defaults(&self) {
+        let defaults = default_hotkey_config_file();
+        self.hotkey_draft.set(defaults.clone());
+        self.apply_hotkeys_config(&defaults);
+        self.hotkey_error.set(false);
+        self.hotkey_message
+            .set(Some(tr(&self.locale, "hotkeys.apply_success")));
+    }
+
+    /// Starts capturing the next key chord for `action`.
+    pub fn begin_hotkey_capture(&self, action: HotkeyActionId) {
+        self.hotkey_capture.set(Some(action));
+        self.hotkey_message
+            .set(Some(tr(&self.locale, "hotkeys.capture_hint")));
+        self.hotkey_error.set(false);
+    }
+
+    /// Feeds a key event to the capture mode. Returns true when capture owns
+    /// the event (the caller must not dispatch an action).
+    pub fn capture_hotkey_event(&self, event: &KeyEvent) -> bool {
+        let Some(action) = self.hotkey_capture.get_untracked() else {
+            return false;
+        };
+        if event.repeat || event.is_composing {
+            return true;
+        }
+        let name = event.key.as_str();
+        if name == "Escape" || event.code.as_str() == "Escape" {
+            self.hotkey_capture.set(None);
+            self.hotkey_error.set(false);
+            self.hotkey_message
+                .set(Some(tr(&self.locale, "hotkeys.capture_cancelled")));
+            return true;
+        }
+        // Standalone modifier presses are not a chord yet.
+        if matches!(
+            name,
+            "Shift" | "Control" | "Alt" | "Meta" | "AltGraph" | "CapsLock" | "NumLock"
+        ) {
+            return true;
+        }
+        let Some(chord) = KeyChord::from_key_event(event) else {
+            return true;
+        };
+        let Some(text) = core_chord_string(chord) else {
+            self.hotkey_error.set(true);
+            self.hotkey_message
+                .set(Some(tr(&self.locale, "hotkeys.capture_unsupported")));
+            self.hotkey_capture.set(None);
+            return true;
+        };
+        self.set_captured_hotkey(action, text);
+        true
+    }
+
+    /// Writes a captured chord into the draft for `action` (replacing its
+    /// chords, like upstream's single captured binding) and leaves capture.
+    pub fn set_captured_hotkey(&self, action: HotkeyActionId, chord_text: String) {
+        use siv_core::hotkeys::model::{HotkeyBindingEntry, action_id_to_str};
+        let id_str = action_id_to_str(action);
+        let mut draft = self.hotkey_draft.get_untracked();
+        match draft.bindings.iter_mut().find(|b| b.action_id == id_str) {
+            Some(entry) => {
+                entry.keys = vec![chord_text];
+                entry.enabled = true;
+            }
+            None => draft.bindings.push(HotkeyBindingEntry {
+                action_id: id_str.to_string(),
+                keys: vec![chord_text],
+                enabled: true,
+                comment: String::new(),
+            }),
+        }
+        self.hotkey_draft.set(draft);
+        self.hotkey_capture.set(None);
+        self.hotkey_error.set(false);
+        self.hotkey_message
+            .set(Some(tr(&self.locale, "hotkeys.capture_recorded")));
+    }
+
+    /// Resets one action's chords in the draft to the built-in defaults.
+    pub fn reset_hotkey_action(&self, action: HotkeyActionId) {
+        use siv_core::hotkeys::model::action_id_to_str;
+        let id_str = action_id_to_str(action);
+        let defaults = default_hotkey_config_file();
+        let keys = defaults
+            .bindings
+            .iter()
+            .find(|b| b.action_id == id_str)
+            .map(|b| b.keys.clone())
+            .unwrap_or_default();
+        let mut draft = self.hotkey_draft.get_untracked();
+        if let Some(entry) = draft.bindings.iter_mut().find(|b| b.action_id == id_str) {
+            entry.keys = keys;
+            entry.enabled = true;
+        }
+        self.hotkey_draft.set(draft);
+        if self.hotkey_capture.get_untracked() == Some(action) {
+            self.hotkey_capture.set(None);
+        }
+        self.hotkey_error.set(false);
+        self.hotkey_message
+            .set(Some(tr(&self.locale, "hotkeys.reset_one_done")));
+    }}
 
 /// Formats the HDR OSD line from the viewer's [`HdrInfo`] using upstream's
 /// `hdr.osd.*` locale keys, or `None` when the current image has no HDR

@@ -5,6 +5,8 @@
   "build": 1,
   "rust": "app",
   "root": "App",
+  "theme": "crates/siv-ui/src/theme.json",
+  "appearance": "dark",
   "singleInstance": true,
   "window": {
     "title": "nsh-image-viewer",

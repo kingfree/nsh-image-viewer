@@ -65,6 +65,10 @@ pub fn tr(locale: &Signal<&'static str>, key: &str) -> String {
     rust_i18n::t!(key).into_owned()
 }
 
+/// Serialises tests that switch the process-wide rust-i18n locale.
+#[cfg(test)]
+pub(crate) static LOCALE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,7 +88,29 @@ mod tests {
     }
 
     #[test]
+    fn screens_locale_keys_exist_in_all_shipped_locales() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (tag, _) in LOCALES {
+            rust_i18n::set_locale(tag);
+            for key in [
+                "settings.title",
+                "library.choose_folder",
+                "library.refresh",
+                "library.scanning",
+                "goto.err.out_of_range",
+                "context_menu.add_custom",
+                "about.license_notice",
+            ] {
+                let text = rust_i18n::t!(key).into_owned();
+                assert_ne!(text, key, "missing {key} in {tag}");
+            }
+        }
+        rust_i18n::set_locale("en");
+    }
+
+    #[test]
     fn locale_files_are_compiled_in() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         rust_i18n::set_locale("en");
         assert_eq!(rust_i18n::t!("app.title"), "Simple Image Viewer");
         rust_i18n::set_locale("zh-CN");

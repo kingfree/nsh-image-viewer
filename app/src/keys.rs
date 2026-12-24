@@ -499,6 +499,254 @@ pub fn default_action(chord: KeyChord) -> Option<AppAction> {
         .map(|(_, action)| *action)
 }
 
+// ---------------------------------------------------------------------------
+// Hotkey-config bridge (siv_core::hotkeys <-> the app's key chords/actions)
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+use siv_core::hotkeys::key::Key as CoreKey;
+use siv_core::hotkeys::model::{
+    HotkeyActionId, HotkeyConfigFile, HotkeyLogicalKey, KeyChord as CoreModelChord,
+};
+use siv_core::hotkeys::validate::validate_hotkey_config;
+
+/// Maps a persisted hotkey action id to the app's own action.
+pub fn app_action_for_hotkey(id: HotkeyActionId) -> Option<AppAction> {
+    use HotkeyActionId::*;
+    Some(match id {
+        NextImage => AppAction::Next,
+        PrevImage => AppAction::Prev,
+        FirstImage => AppAction::First,
+        LastImage => AppAction::Last,
+        ZoomIn => AppAction::ZoomIn,
+        ZoomOut => AppAction::ZoomOut,
+        ZoomReset => AppAction::ZoomReset,
+        ToggleSettings => AppAction::ToggleSettings,
+        ToggleFullscreen => AppAction::ToggleFullscreen,
+        ToggleScaleMode => AppAction::ToggleScaleMode,
+        ToggleOsd => AppAction::ToggleOSD,
+        RotateCw => AppAction::RotateCW,
+        RotateCcw => AppAction::RotateCCW,
+        HdrExposureUp => AppAction::HdrExposureUp,
+        HdrExposureDown => AppAction::HdrExposureDown,
+        DeleteToRecycleBin => AppAction::Delete,
+        PermanentDelete => AppAction::PermanentDelete,
+        PrintCurrent => AppAction::Print,
+        ToggleGoto => AppAction::ToggleGoto,
+        ToggleSlideshow => AppAction::ToggleAutoSwitch,
+        RefreshFileList => AppAction::RefreshFileList,
+        SelectPixelRegion => AppAction::SelectPixelRegion,
+        #[cfg(not(target_os = "windows"))]
+        Quit => AppAction::Quit,
+        ExitFullscreen => AppAction::ExitFullscreen,
+        CopyTo => AppAction::CopyTo,
+        CutTo => AppAction::CutTo,
+        ToggleTray => AppAction::ToggleTray,
+        PickDirectory => AppAction::PickDirectory,
+        ToggleDirectoryTreeNav => AppAction::ToggleDirectoryTreeNav,
+    })
+}
+
+/// Canonical hotkey-config spelling of an app chord (what the model's
+/// display_string produces: "Ctrl+Shift+C", "Ctrl+Plus", "Asterisk",
+/// "WheelDown", "LeftClick"), or None for keys the hotkey model cannot name.
+pub fn core_chord_string(chord: KeyChord) -> Option<String> {
+    let mut mods = siv_core::hotkeys::key::Modifiers::default();
+    mods.ctrl = chord.modifiers & MOD_CTRL != 0 || chord.modifiers & MOD_CMD != 0;
+    mods.shift = chord.modifiers & MOD_SHIFT != 0;
+    mods.alt = chord.modifiers & MOD_ALT != 0;
+    let core = match chord.key {
+        ChordKey::WheelUp => CoreModelChord::from_wheel_input(-1.0, mods)?,
+        ChordKey::WheelDown => CoreModelChord::from_wheel_input(1.0, mods)?,
+        ChordKey::MouseLeft => {
+            CoreModelChord::from_pointer_button(siv_core::hotkeys::key::PointerButton::Primary, mods)?
+        }
+        ChordKey::MouseRight => {
+            CoreModelChord::from_pointer_button(siv_core::hotkeys::key::PointerButton::Secondary, mods)?
+        }
+        ChordKey::MouseMiddle => {
+            CoreModelChord::from_pointer_button(siv_core::hotkeys::key::PointerButton::Middle, mods)?
+        }
+        ChordKey::Key(key) => match key {
+            Key::Plus => {
+                let mut k = CoreModelChord::from_input_event(CoreKey::Plus, mods);
+                // Core names the keypad '+' / logical "+" as Plus through the
+                // text fallback; force the canonical "Plus" spelling.
+                k.key = HotkeyLogicalKey::Text("+");
+                k
+            }
+            Key::Star => {
+                let mut k = CoreModelChord::from_input_event(CoreKey::Equals, mods);
+                k.key = HotkeyLogicalKey::Text("*");
+                k
+            }
+            Key::Char(' ') | Key::Space => CoreModelChord::from_input_event(CoreKey::Space, mods),
+            Key::Char(c) => CoreModelChord::from_input_event(CoreKey::from_name(&c.to_string())?, mods),
+            Key::Enter => CoreModelChord::from_input_event(CoreKey::Enter, mods),
+            Key::Escape => CoreModelChord::from_input_event(CoreKey::Escape, mods),
+            Key::Tab => CoreModelChord::from_input_event(CoreKey::Tab, mods),
+            Key::Backspace => CoreModelChord::from_input_event(CoreKey::Backspace, mods),
+            Key::Delete => CoreModelChord::from_input_event(CoreKey::Delete, mods),
+            Key::Insert => CoreModelChord::from_input_event(CoreKey::Insert, mods),
+            Key::Up => CoreModelChord::from_input_event(CoreKey::ArrowUp, mods),
+            Key::Down => CoreModelChord::from_input_event(CoreKey::ArrowDown, mods),
+            Key::Left => CoreModelChord::from_input_event(CoreKey::ArrowLeft, mods),
+            Key::Right => CoreModelChord::from_input_event(CoreKey::ArrowRight, mods),
+            Key::Home => CoreModelChord::from_input_event(CoreKey::Home, mods),
+            Key::End => CoreModelChord::from_input_event(CoreKey::End, mods),
+            Key::PageUp => CoreModelChord::from_input_event(CoreKey::PageUp, mods),
+            Key::PageDown => CoreModelChord::from_input_event(CoreKey::PageDown, mods),
+            Key::F(n) => CoreModelChord::from_input_event(CoreKey::from_name(&format!("F{n}"))?, mods),
+        },
+    };
+    Some(core.display_string())
+}
+
+fn app_key_from_core(key: CoreKey) -> Option<Key> {
+    use CoreKey::*;
+    Some(match key {
+        ArrowUp => Key::Up,
+        ArrowDown => Key::Down,
+        ArrowLeft => Key::Left,
+        ArrowRight => Key::Right,
+        Escape => Key::Escape,
+        Tab => Key::Tab,
+        Backspace => Key::Backspace,
+        Enter => Key::Enter,
+        Space => Key::Space,
+        Insert => Key::Insert,
+        Delete => Key::Delete,
+        Home => Key::Home,
+        End => Key::End,
+        PageUp => Key::PageUp,
+        PageDown => Key::PageDown,
+        Num0 => Key::Char('0'),
+        Num1 => Key::Char('1'),
+        Num2 => Key::Char('2'),
+        Num3 => Key::Char('3'),
+        Num4 => Key::Char('4'),
+        Num5 => Key::Char('5'),
+        Num6 => Key::Char('6'),
+        Num7 => Key::Char('7'),
+        Num8 => Key::Char('8'),
+        Num9 => Key::Char('9'),
+        A => Key::Char('a'),
+        B => Key::Char('b'),
+        C => Key::Char('c'),
+        D => Key::Char('d'),
+        E => Key::Char('e'),
+        F => Key::Char('f'),
+        G => Key::Char('g'),
+        H => Key::Char('h'),
+        I => Key::Char('i'),
+        J => Key::Char('j'),
+        K => Key::Char('k'),
+        L => Key::Char('l'),
+        M => Key::Char('m'),
+        N => Key::Char('n'),
+        O => Key::Char('o'),
+        P => Key::Char('p'),
+        Q => Key::Char('q'),
+        R => Key::Char('r'),
+        S => Key::Char('s'),
+        T => Key::Char('t'),
+        U => Key::Char('u'),
+        V => Key::Char('v'),
+        W => Key::Char('w'),
+        X => Key::Char('x'),
+        Y => Key::Char('y'),
+        Z => Key::Char('z'),
+        F1 => Key::F(1),
+        F2 => Key::F(2),
+        F3 => Key::F(3),
+        F4 => Key::F(4),
+        F5 => Key::F(5),
+        F6 => Key::F(6),
+        F7 => Key::F(7),
+        F8 => Key::F(8),
+        F9 => Key::F(9),
+        F10 => Key::F(10),
+        F11 => Key::F(11),
+        F12 => Key::F(12),
+        F13 => Key::F(13),
+        F14 => Key::F(14),
+        F15 => Key::F(15),
+        F16 => Key::F(16),
+        F17 => Key::F(17),
+        F18 => Key::F(18),
+        F19 => Key::F(19),
+        F20 => Key::F(20),
+        F21 => Key::F(21),
+        F22 => Key::F(22),
+        F23 => Key::F(23),
+        F24 => Key::F(24),
+        Minus => Key::Char('-'),
+        Equals => Key::Char('='),
+        Plus => Key::Plus,
+        Comma => Key::Char(','),
+        Period => Key::Char('.'),
+        Slash => Key::Char('/'),
+        Semicolon => Key::Char(';'),
+        Quote => Key::Char('\''),
+        OpenBracket => Key::Char('['),
+        CloseBracket => Key::Char(']'),
+        Backslash => Key::Char('\\'),
+        Backtick => Key::Char('`'),
+        _ => return None,
+    })
+}
+
+/// Converts a hotkey-model chord to the app's chord type.
+pub fn app_chord_from_core(chord: &CoreModelChord) -> Option<KeyChord> {
+    let mut modifiers = 0u8;
+    if chord.modifiers & siv_core::hotkeys::model::MOD_CTRL != 0 {
+        modifiers |= MOD_CTRL;
+    }
+    if chord.modifiers & siv_core::hotkeys::model::MOD_SHIFT != 0 {
+        modifiers |= MOD_SHIFT;
+    }
+    if chord.modifiers & siv_core::hotkeys::model::MOD_ALT != 0 {
+        modifiers |= MOD_ALT;
+    }
+    let key = match chord.key {
+        HotkeyLogicalKey::WheelUp => ChordKey::WheelUp,
+        HotkeyLogicalKey::WheelDown => ChordKey::WheelDown,
+        HotkeyLogicalKey::MouseLeft => ChordKey::MouseLeft,
+        HotkeyLogicalKey::MouseRight => ChordKey::MouseRight,
+        HotkeyLogicalKey::MouseMiddle => ChordKey::MouseMiddle,
+        HotkeyLogicalKey::Text("+") => ChordKey::Key(Key::Plus),
+        HotkeyLogicalKey::Text("-") => ChordKey::Key(Key::Char('-')),
+        HotkeyLogicalKey::Text("*") => ChordKey::Key(Key::Star),
+        HotkeyLogicalKey::Egui(key) => ChordKey::Key(app_key_from_core(key)?),
+        _ => return None,
+    };
+    Some(KeyChord::new(modifiers, key))
+}
+
+/// Validates the config and builds the chord -> action lookup the key
+/// handlers use. Chords the app cannot represent (media keys, ...) are
+/// skipped.
+pub fn runtime_map_from_config(config: &HotkeyConfigFile) -> HashMap<KeyChord, AppAction> {
+    let validation = validate_hotkey_config(config);
+    let mut map = HashMap::new();
+    for binding in &validation.runtime_bindings {
+        let Some(action) = app_action_for_hotkey(binding.action_id) else {
+            continue;
+        };
+        let Some(chord) = app_chord_from_core(&binding.chord) else {
+            continue;
+        };
+        map.entry(chord).or_insert(action);
+    }
+    map
+}
+
+/// The default key lookup (built from the persisted hotkey model's defaults).
+pub fn default_runtime_map() -> HashMap<KeyChord, AppAction> {
+    runtime_map_from_config(&siv_core::hotkeys::model::default_hotkey_config_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
