@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! nsh-image-viewer: the app's Rust UI (NSH Rust mode).
 //!
-//! Wave 1 (application shell): the main window hosts the GPU canvas with the
-//! OSD drawn over its frame, the status bar, a placeholder settings panel,
-//! input → `AppAction` dispatch, and the platform plumbing (fullscreen,
-//! tray + close-to-tray, single instance, file dialog, i18n, theme).
-//! Viewer logic (file list, loader, settings, dialogs) arrives from the core
-//! role in later waves; see the `TODO(core)` markers.
+//! The main window hosts the GPU canvas (a `siv_render::CanvasRenderer`
+//! driven by the headless `siv_viewer::ViewerCore`) with the OSD drawn over
+//! its frame, the status bar, a placeholder settings panel, input →
+//! `AppAction` → `ViewerCommand` dispatch, and the platform plumbing
+//! (fullscreen, tray + close-to-tray, single instance, file dialog, i18n,
+//! theme, `siv_settings.yaml` persistence).
 
 use nsh_base::theme;
 use nsh_core::desktop::WindowAttributes;
@@ -25,9 +25,11 @@ mod canvas;
 pub mod i18n;
 pub mod keys;
 pub mod osd;
+mod persist;
 mod platform;
 mod state;
 mod ui;
+mod viewer;
 
 pub use actions::AppAction;
 
@@ -71,12 +73,22 @@ pub fn App() -> impl IntoElement {
 fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoElement {
     let window = nsh_core::element::desktop::current_window();
     let root_ref = element_ref();
-    let state = AppState::new(window, bridge, root_ref, locale);
 
-    // Startup language (system → shipped locale) and theme.
+    // Engine-thread wake channel: the viewer's `wake` callback (worker
+    // threads) and every handler send on the unbounded side; the pump task
+    // spawned by `start_viewer` drains it.
+    let (wake_tx, wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // Debounced YAML saver thread (settings are loaded on a blocking worker
+    // in `start_viewer`; never on the engine thread).
+    let saver = persist::spawn_saver();
+    let state = AppState::new(window, bridge, root_ref, locale, wake_tx, saver);
+
+    // Startup language (system → shipped locale) and appearance.
     state.apply_initial_preferences();
     // Focus, window hooks, tray, single-instance / open-files listeners.
     platform::install(&state);
+    // Pump loop + off-thread settings load → `ViewerCore`.
+    state.start_viewer(wake_rx);
 
     let s_key = state.clone();
     view()

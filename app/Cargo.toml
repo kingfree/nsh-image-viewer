@@ -12,8 +12,11 @@ nsh-gpu.workspace = true
 env_logger = "0.11"
 log = "0.4"
 rust-i18n = "4"
+siv-viewer = { path = "../crates/siv-viewer" }
+siv_core = { package = "siv-core", path = "../crates/siv-core" }
 siv-render = { path = "../crates/siv-render" }
 siv-ui = { path = "../crates/siv-ui" }
+tokio = { version = "1", features = ["sync"] }
 
 # GPU views (nsh-gpu / wgpu 30) live behind the platform's `shader` feature;
 # the generated template leaves it off by default.

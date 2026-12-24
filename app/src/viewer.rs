@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Viewer glue: boots the headless `ViewerCore` off the engine thread, runs
+//! its engine-thread pump loop, mirrors `ViewerSnapshot` into signals, and
+//! routes open requests (`OpenFolder` / `OpenFile`) and settings persistence.
+//!
+//! Threading: `ViewerCore` lives behind `Rc<RefCell<Option<..>>>` on the
+//! engine thread. Worker threads (scanner, loader) and the GPU render thread
+//! only call the `wake` callback (an unbounded tokio channel send), which
+//! wakes the engine-thread pump task. `siv_settings.yaml` is read on a
+//! blocking worker before the core is built and written by `persist.rs`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nsh_core::element::{NativeEvent, blocking, set_timeout, spawn};
+use nsh_core::geometry::{Bounds, Points};
+use siv_core::settings::Settings;
+use siv_viewer::{
+    CanvasMetrics, ScaleMode as ViewerScaleMode, ViewerCommand, ViewerConfig, ViewerCore,
+    ViewerSnapshot,
+};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::osd::ScaleMode;
+use crate::state::{AppState, ThemeMode, TimerKind};
+
+/// The viewer-side settings fields the controller mirrors into its own
+/// `Settings` copy; a change means the user changed something persisted.
+#[derive(Clone, PartialEq)]
+struct PersistKey {
+    scale_mode: siv_core::settings::ScaleMode,
+    auto_switch: bool,
+    auto_switch_interval: u32,
+    random_slideshow_order: bool,
+    transition_style: siv_core::settings::TransitionStyle,
+    transition_ms: u32,
+    hdr_exposure_ev_sdr: u32,
+    preload: bool,
+}
+
+impl PersistKey {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            scale_mode: settings.scale_mode,
+            auto_switch: settings.auto_switch,
+            auto_switch_interval: settings.auto_switch_interval.to_bits(),
+            random_slideshow_order: settings.random_slideshow_order,
+            transition_style: settings.transition_style,
+            transition_ms: settings.transition_ms,
+            hdr_exposure_ev_sdr: settings.hdr_exposure_ev_sdr.to_bits(),
+            preload: settings.preload,
+        }
+    }
+}
+
+/// Persisted-settings bookkeeping shared between the engine-thread helpers.
+#[derive(Default)]
+pub struct PersistState {
+    last_key: Option<PersistKey>,
+}
+
+impl AppState {
+    // ------------------------------------------------------------------
+    // Startup / pump loop
+    // ------------------------------------------------------------------
+
+    /// Starts the engine-side viewer pump loop and loads `siv_settings.yaml`
+    /// on a blocking worker thread; when it arrives, `finish_boot` builds the
+    /// `ViewerCore` on the engine thread.
+    pub fn start_viewer(&self, wake_rx: UnboundedReceiver<()>) {
+        let s_pump = self.clone();
+        spawn(async move {
+            let mut rx = wake_rx;
+            while rx.recv().await.is_some() {
+                // Coalesce the burst of wakes queued while the engine was busy.
+                while rx.try_recv().is_ok() {}
+                s_pump.pump_and_sync();
+            }
+        });
+
+        let s_boot = self.clone();
+        spawn(async move {
+            let settings = blocking(Settings::load).await.unwrap_or_default();
+            s_boot.finish_boot(settings);
+        });
+    }
+
+    /// Creates the `ViewerCore` with the loaded settings, applies the shell
+    /// preferences from them, mirrors the first snapshot and opens any path
+    /// requested before the viewer existed (launch args), else resumes the
+    /// last gallery folder.
+    pub fn finish_boot(&self, settings: Settings) {
+        let metrics = self.current_canvas_metrics();
+        let tx = self.wake_tx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let core = ViewerCore::new(ViewerConfig::with_bridge(
+            self.bridge.clone(),
+            wake,
+            metrics,
+            settings.clone(),
+        ));
+        *self.viewer.borrow_mut() = Some(core);
+
+        // Shell state from the loaded settings.
+        self.recursive.set(settings.recursive);
+        if !settings.language.is_empty() {
+            let tag = crate::i18n::apply_locale(&settings.language);
+            self.locale.set(tag);
+        }
+        let theme = ThemeMode::from_app_theme(settings.theme);
+        self.scheme.set(theme);
+        nsh_core::element::set_color_scheme(theme.appearance());
+        self.osd_visible.set(settings.show_osd);
+        self.close_to_tray.set(settings.minimize_to_tray_on_close);
+        *self.last_image_dir.borrow_mut() = settings.last_image_dir.clone();
+        *self.last_viewed_image.borrow_mut() = settings.last_viewed_image.clone();
+
+        {
+            let slot = self.viewer.borrow();
+            if let Some(core) = slot.as_ref() {
+                self.persist.borrow_mut().last_key = Some(PersistKey::from_settings(core.settings()));
+                self.apply_snapshot(&core.snapshot());
+            }
+        }
+        self.schedule_timers();
+        log::info!(
+            target: "app.viewer",
+            "viewer ready: canvas {}x{} @{}x, settings loaded",
+            metrics.physical_width,
+            metrics.physical_height,
+            metrics.scale_factor
+        );
+
+        // Launch paths queued before the viewer existed.
+        let pending: Vec<PathBuf> = self.pending_paths.borrow_mut().drain(..).collect();
+        let had_pending = !pending.is_empty();
+        for path in pending {
+            self.open_path(path, "launch");
+        }
+        // Session resume (upstream: reopen the last gallery folder).
+        if !had_pending {
+            let dir = self.last_image_dir.borrow().clone();
+            if let Some(dir) = dir
+                && dir.is_dir()
+            {
+                self.open_folder(dir, "resume");
+            }
+        }
+    }
+
+    /// Drains viewer work (non-blocking), mirrors a changed snapshot into the
+    /// signals, persists viewer-side setting changes, and re-arms timers.
+    pub fn pump_and_sync(&self) {
+        let cycle = {
+            let mut slot = self.viewer.borrow_mut();
+            let Some(core) = slot.as_mut() else {
+                return;
+            };
+            if core.pump() {
+                Some((core.snapshot(), core.settings().clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((snapshot, settings)) = cycle {
+            self.apply_snapshot(&snapshot);
+            self.maybe_persist_from_core(&settings);
+        }
+        // Always re-arm: a timer can fire a hair early without the tick
+        // advancing anything, and the next deadline is then the same instant.
+        self.schedule_timers();
+    }
+
+    /// Sends `command` to the viewer and wakes the pump task. Commands are
+    /// cheap/non-blocking; state and queued `RenderCmd`s update synchronously.
+    pub fn send_command(&self, command: ViewerCommand) {
+        {
+            let mut slot = self.viewer.borrow_mut();
+            let Some(core) = slot.as_mut() else {
+                return;
+            };
+            core.handle(command);
+        }
+        let _ = self.wake_tx.send(());
+    }
+
+    fn schedule_timers(&self) {
+        let deadlines = {
+            let slot = self.viewer.borrow();
+            let Some(core) = slot.as_ref() else {
+                return;
+            };
+            (
+                core.next_animation_deadline(),
+                core.next_slideshow_deadline(),
+                core.next_transition_deadline(),
+            )
+        };
+        self.arm_timer(TimerKind::Animation, deadlines.0, ViewerCommand::AnimationTick);
+        self.arm_timer(TimerKind::Slideshow, deadlines.1, ViewerCommand::SlideshowTick);
+        self.arm_timer(
+            TimerKind::Transition,
+            deadlines.2,
+            ViewerCommand::TransitionTick,
+        );
+    }
+
+    /// Schedules one timer through NSH's `set_timeout`; a newer schedule for
+    /// the same slot bumps the generation so the old timeout is ignored.
+    fn arm_timer(&self, kind: TimerKind, deadline: Option<Instant>, tick: ViewerCommand) {
+        let slot = self.timers.slot(kind).clone();
+        let generation = slot.get().wrapping_add(1);
+        slot.set(generation);
+        let Some(deadline) = deadline else {
+            return;
+        };
+        // A deadline already in the past is retried at a bounded pace: some
+        // ticks cannot advance yet (slideshow enabled with no files, a
+        // refresh scan running) and must not spin the engine thread at 1 ms.
+        let minimum = match kind {
+            TimerKind::Animation => Duration::from_millis(1),
+            TimerKind::Transition => Duration::from_millis(5),
+            TimerKind::Slideshow => Duration::from_millis(250),
+        };
+        let delay = deadline.saturating_duration_since(Instant::now()).max(minimum);
+        let state = self.clone();
+        set_timeout(delay, move || {
+            if state.timers.slot(kind).get() != generation {
+                return;
+            }
+            state.send_command(tick);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Snapshot → signals
+    // ------------------------------------------------------------------
+
+    /// Copies the viewer's snapshot into the shell's fine-grained signals,
+    /// only writing signals whose value changed.
+    pub fn apply_snapshot(&self, snap: &ViewerSnapshot) {
+        set_changed(&self.file_name, snap.file_name.clone());
+
+        // File size is not in the snapshot: fetch it off the engine thread
+        // when the current path changes.
+        let path_str = snap
+            .file_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        if set_changed(&self.file_path, path_str.clone()) {
+            set_changed(&self.file_size, None);
+            if let Some(path) = snap.file_path.clone() {
+                let state = self.clone();
+                let expected = path_str;
+                spawn(async move {
+                    let size = blocking(move || {
+                        std::fs::metadata(&path).ok().map(|meta| meta.len())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if state.file_path.get_untracked() == expected {
+                        state.file_size.set(size);
+                    }
+                });
+            }
+        }
+
+        if let Some(parent) = snap.file_path.as_ref().and_then(|path| path.parent()) {
+            set_changed(
+                &self.folder,
+                Some(parent.to_string_lossy().into_owned()),
+            );
+        }
+
+        set_changed(&self.index, snap.index);
+        set_changed(&self.position, snap.position);
+        set_changed(&self.total, snap.count);
+        set_changed(&self.resolution, snap.dimensions.map(|[w, h]| (w, h)));
+        set_changed(&self.zoom_percent, snap.zoom_percent);
+        set_changed(&self.zoom_factor, snap.zoom_factor);
+        set_changed(&self.scale_mode, osd_scale_mode(snap.scale_mode));
+        set_changed(&self.rotation_deg, snap.rotation as i32 * 90);
+        set_changed(&self.exposure_ev, snap.hdr.exposure_ev);
+        set_changed(&self.hdr, Some(snap.hdr.clone()));
+        set_changed(&self.stage, snap.loading.stage);
+        set_changed(&self.error, snap.error.clone());
+        set_changed(&self.scanning, snap.scanning);
+        set_changed(&self.refresh_scanning, snap.refresh_scanning);
+        set_changed(
+            &self.slideshow_running,
+            snap.slideshow.enabled && !snap.slideshow.paused,
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Canvas layout / renderer events
+    // ------------------------------------------------------------------
+
+    /// GPU view laid out at `bounds` (points, relative to its parent): turn
+    /// it into physical pixels with NSH's pixels-per-point and tell the
+    /// viewer (`Resize`). Verified on the 200% DPI machine: 1200x776 pt →
+    /// 2400x1552 px at scale 2.
+    pub fn on_canvas_layout(&self, bounds: &Bounds<Points>) {
+        let scale = nsh_core::element::pixel_ratio();
+        if !(scale.is_finite() && scale > 0.0) {
+            return;
+        }
+        let width = (bounds.size.width.0 * scale).round().max(0.0) as u32;
+        let height = (bounds.size.height.0 * scale).round().max(0.0) as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let metrics = CanvasMetrics::new(width, height, scale);
+        if self.canvas_metrics.replace(Some(metrics)) == Some(metrics) {
+            return;
+        }
+        log::debug!(
+            target: "app.viewer",
+            "canvas layout: {}x{} px @ {}x",
+            width,
+            height,
+            scale
+        );
+        if self.viewer.borrow().is_some() {
+            self.send_command(ViewerCommand::Resize(metrics));
+        }
+    }
+
+    /// The GPU view's `on_native_event`: forward the renderer's events
+    /// (`renderer_ready`, `transition_end`, `image_uploaded`, ...) to the
+    /// viewer, which decides what each one means.
+    pub fn forward_renderer_event(&self, event: &NativeEvent) {
+        if self.viewer.borrow().is_none() {
+            return;
+        }
+        self.send_command(ViewerCommand::RendererEvent {
+            name: event.name.to_string(),
+            data: event.data.clone(),
+        });
+    }
+
+    /// Initial canvas metrics for `ViewerCore::new`: the last layout if the
+    /// GPU view was already laid out, else the window content size minus the
+    /// status bar, times the window's scale factor.
+    fn current_canvas_metrics(&self) -> CanvasMetrics {
+        if let Some(metrics) = self.canvas_metrics.get() {
+            return metrics;
+        }
+        let scale = {
+            let ratio = nsh_core::element::pixel_ratio();
+            if ratio.is_finite() && ratio > 0.0 {
+                ratio
+            } else {
+                1.0
+            }
+        };
+        let (width_pt, height_pt) = self
+            .window
+            .state()
+            .map(|state| {
+                (
+                    state.content_bounds.size.width.0,
+                    (state.content_bounds.size.height.0 - 24.0).max(1.0),
+                )
+            })
+            .unwrap_or((1200.0, 776.0));
+        CanvasMetrics::new(
+            (width_pt * scale).round().max(1.0) as u32,
+            (height_pt * scale).round().max(1.0) as u32,
+            scale,
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Opening folders / files (dialogs, launch args, second instance, drops)
+    // ------------------------------------------------------------------
+
+    /// Resolves a path argument from any source and opens it as a folder or
+    /// file. Queued until the viewer finished booting.
+    pub fn open_path(&self, path: PathBuf, source: &str) {
+        if self.viewer.borrow().is_none() {
+            self.pending_paths.borrow_mut().push(path);
+            return;
+        }
+        if path.is_dir() {
+            self.open_folder(path, source);
+        } else if path.is_file() {
+            self.open_file(path, source);
+        } else {
+            self.note(format!(
+                "Open request ({source}): not found: {}",
+                path.display()
+            ));
+        }
+    }
+
+    /// Opens `path` as the gallery folder (scanner on the worker pool).
+    pub fn open_folder(&self, path: PathBuf, source: &str) {
+        if !path.is_dir() {
+            self.note(format!(
+                "Open request ({source}): not a folder: {}",
+                path.display()
+            ));
+            return;
+        }
+        if self.viewer.borrow().is_none() {
+            self.pending_paths.borrow_mut().push(path);
+            return;
+        }
+        let recursive = self.recursive.get_untracked();
+        self.folder.set(Some(path.to_string_lossy().into_owned()));
+        *self.last_image_dir.borrow_mut() = Some(path.clone());
+        self.send_command(ViewerCommand::OpenFolder {
+            path: path.clone(),
+            recursive,
+        });
+        self.note(format!("Open folder: {}", path.display()));
+        self.queue_save_settings();
+    }
+
+    /// Opens one image file; the viewer shows it immediately and scans its
+    /// parent folder in the background (upstream double-click behaviour).
+    pub fn open_file(&self, path: PathBuf, source: &str) {
+        if !path.is_file() {
+            self.note(format!(
+                "Open request ({source}): not a file: {}",
+                path.display()
+            ));
+            return;
+        }
+        if self.viewer.borrow().is_none() {
+            self.pending_paths.borrow_mut().push(path);
+            return;
+        }
+        let parent = path.parent().map(|parent| parent.to_path_buf());
+        if let Some(parent) = &parent {
+            self.folder.set(Some(parent.to_string_lossy().into_owned()));
+        }
+        *self.last_viewed_image.borrow_mut() = Some(path.clone());
+        // Upstream: opening a file updates the gallery folder unless the
+        // "keep gallery folder on double-click" option is on.
+        let keep_gallery = self
+            .viewer
+            .borrow()
+            .as_ref()
+            .is_some_and(|core| core.settings().keep_gallery_dir_on_double_click);
+        if !keep_gallery {
+            if let Some(parent) = parent {
+                *self.last_image_dir.borrow_mut() = Some(parent);
+            }
+        }
+        self.send_command(ViewerCommand::OpenFile(path.clone()));
+        self.note(format!("Open file: {}", path.display()));
+        self.queue_save_settings();
+    }
+
+    /// Handles a command line passed by a first or later launch (or a tray
+    /// "open with" hand-off): opens the first path-looking argument.
+    pub fn handle_launch_args(&self, args: &[String], cwd: &str, source: &str) {
+        for arg in args {
+            if arg.starts_with('-') {
+                continue;
+            }
+            let path = Path::new(arg);
+            let full = if path.is_absolute() || cwd.is_empty() {
+                path.to_path_buf()
+            } else {
+                Path::new(cwd).join(path)
+            };
+            self.open_path(full, source);
+            return;
+        }
+        if !args.is_empty() {
+            log::info!(
+                target: "app",
+                "launch ({source}) with flag arguments only: {}",
+                args.join(" ")
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Settings persistence
+    // ------------------------------------------------------------------
+
+    /// Sends the current settings snapshot to the background saver (debounced
+    /// YAML write on the saver thread). No-op until the viewer exists.
+    pub fn queue_save_settings(&self) {
+        let Some(tx) = self.saver.as_ref() else {
+            return;
+        };
+        let viewer = self.viewer.borrow();
+        let Some(core) = viewer.as_ref() else {
+            return;
+        };
+        let mut settings = core.settings().clone();
+        settings.theme = self.scheme.get_untracked().to_app_theme();
+        settings.language = self.locale.get_untracked().to_string();
+        settings.show_osd = self.osd_visible.get_untracked();
+        settings.minimize_to_tray_on_close = self.close_to_tray.get_untracked();
+        settings.recursive = self.recursive.get_untracked();
+        settings.last_image_dir = self.last_image_dir.borrow().clone();
+        settings.last_viewed_image = self.last_viewed_image.borrow().clone();
+        let _ = tx.send(settings);
+    }
+
+    /// Saves only when the viewer mirrored a persisted setting change
+    /// (`scale_mode`, slideshow, HDR EV, transition, preload).
+    fn maybe_persist_from_core(&self, settings: &Settings) {
+        let key = PersistKey::from_settings(settings);
+        let changed = {
+            let mut persist = self.persist.borrow_mut();
+            if persist.last_key.as_ref() == Some(&key) {
+                false
+            } else {
+                persist.last_key = Some(key);
+                true
+            }
+        };
+        if changed {
+            self.queue_save_settings();
+        }
+    }
+}
+
+/// Writes a signal only when its value differs (keeps reactive re-renders
+/// down while the viewer pumps).
+fn set_changed<T: Clone + PartialEq + 'static>(signal: &nsh_core::element::Signal<T>, value: T) -> bool {
+    if signal.get_untracked() != value {
+        signal.set(value);
+        true
+    } else {
+        false
+    }
+}
+
+/// Viewer scale mode → OSD scale mode.
+fn osd_scale_mode(mode: ViewerScaleMode) -> ScaleMode {
+    match mode {
+        ViewerScaleMode::OriginalSize => ScaleMode::OneToOne,
+        ViewerScaleMode::FitToWindow => ScaleMode::Fit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_scale_mode_maps_to_osd_scale_mode() {
+        assert_eq!(osd_scale_mode(ViewerScaleMode::FitToWindow), ScaleMode::Fit);
+        assert_eq!(osd_scale_mode(ViewerScaleMode::OriginalSize), ScaleMode::OneToOne);
+    }
+}

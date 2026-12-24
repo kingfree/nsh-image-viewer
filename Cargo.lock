@@ -2636,8 +2636,11 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "rust-i18n",
+ "siv-core",
  "siv-render",
  "siv-ui",
+ "siv-viewer",
+ "tokio",
 ]
 
 [[package]]
