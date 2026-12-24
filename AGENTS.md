@@ -55,3 +55,9 @@ nsh test                         # cargo test + headless TS tests
   `vcpkg` shell calls export both yourself. The scoop vcpkg (older tool) is gone; do not reinstall it.
 - VS 2026 Community on this machine is incomplete (x86 only); always build with VS 2022 (default for cargo).
 - Headless tests do not load images; visual GPU work must be checked with `nsh run` / `nsh test --target windows`.
+- Monkey's Audio SDK: `libraries/monkey-sdk-sys` builds against `3rdparty/monkey-sdk` (upstream CI downloads
+  `MAC_1327_SDK.zip` from monkeysaudio.com). Every worktree needs its own copy (`3rdparty/` is git-ignored;
+  the main worktree and `.worktrees/core` have one). vcpkg installs its ports to `<worktree>/vcpkg_installed/`
+  from the shared binary cache on the first `cargo check -p siv-core`.
+- The upstream egui code that has not been ported yet stays under `src/` (app, ui, startup, hdr/renderer, …) as
+  reference; `crates/siv-core` holds the moved egui-free core (lib name `simple_image_viewer`).
