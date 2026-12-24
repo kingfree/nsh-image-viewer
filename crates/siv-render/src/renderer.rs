@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,11 +20,12 @@ use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, wgpu};
 use serde_json::json;
 
 use crate::bridge::{
-    CanvasBridge, FilterMode, HdrImageUpload, ImageId, ImageUpload, RenderCmd, Scene, TileUpload,
-    ToneMapSettings, TransitionStyle,
+    CanvasBridge, FilterMode, HdrImageUpload, HdrTileUpload, ImageId, ImageUpload, RenderCmd, Scene,
+    TileUpload, ToneMapSettings, TransitionStyle,
 };
 use crate::geometry::{self, PlaneLayout, QUAD_INDICES, Vec2};
 use crate::jobs::{self, CompletedJob, JobGpu, PendingJob};
+use crate::pipeline_cache::{self, PipelineCacheIo};
 pub use crate::jobs::DEFAULT_JOB_BUDGET;
 
 /// Per-frame `queue.write_texture` budgets, mirroring upstream's 16/32/64 MiB
@@ -41,6 +43,46 @@ pub const DEFAULT_TILE_BUDGET_BYTES: usize = 256 << 20;
 
 /// Default canvas clear colour (sRGB-encoded), a neutral dark grey.
 pub const DEFAULT_BACKGROUND: [f32; 4] = [0.09, 0.09, 0.11, 1.0];
+/// Longest side of an internal transition snapshot texture (tiled-only or
+/// HDR-only outgoing/incoming images). Images with a longer side are scaled
+/// down (aspect preserved) into the snapshot for the duration of the
+/// transition; the snapshot is drawn with the full image's logical size.
+pub const TRANSITION_SNAPSHOT_MAX_SIDE: u32 = 4096;
+
+/// Pick a per-frame upload budget tier (one of [`SDR_UPLOAD_BUDGET_TIERS`])
+/// for a canvas of `width_pt` × `height_pt` **logical points** shown at
+/// `scale` (physical pixels per point, `GpuFrame::scale()`; pass 1.0 if the
+/// size is already in physical pixels):
+///
+/// - up to 4 MP physical → 16 MiB,
+/// - up to 16 MP physical → 32 MiB,
+/// - more → 64 MiB.
+///
+/// The renderer default stays 16 MiB; the engine can call
+/// `CanvasBridge::set_upload_budget(recommend_upload_budget(w, h, scale))`
+/// on startup and on resize (the bigger the canvas, the more bytes a frame
+/// can afford to upload). Non-finite/zero inputs fall back to 16 MiB.
+pub fn recommend_upload_budget(width_pt: u32, height_pt: u32, scale: f32) -> usize {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let physical = f64::from(width_pt) * scale * f64::from(height_pt) * scale;
+    let megapixels = physical / 1_000_000.0;
+    if !megapixels.is_finite() || megapixels <= 4.0 {
+        SDR_UPLOAD_BUDGET_TIERS[0]
+    } else if megapixels <= 16.0 {
+        SDR_UPLOAD_BUDGET_TIERS[1]
+    } else {
+        SDR_UPLOAD_BUDGET_TIERS[2]
+    }
+}
+
+/// Clamp an upload budget from a command to a usable value.
+fn sanitize_upload_budget(bytes: usize) -> usize {
+    bytes.max(1)
+}
 
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -50,6 +92,7 @@ enum UploadTarget {
     Image { id: ImageId },
     Tile { key: TileKey },
     HdrImage { id: ImageId },
+    HdrTile { key: TileKey },
 }
 
 /// A tile in the GPU tile cache. `tile_size` is the grid pitch in image
@@ -94,10 +137,17 @@ pub struct CanvasRenderer {
     tone_map_dirty: bool,
     /// Per-frame upload byte budget.
     upload_budget: usize,
-    /// GPU memory budget for resident tiles.
+    /// GPU memory budget for resident tiles (SDR + HDR tiles share it).
     tile_budget_bytes: usize,
     /// Running transition animation, if any (`animating()` is true while set).
     transition: Option<ActiveTransition>,
+    /// Full image extents remembered from `Scene::source_size` (for tiled
+    /// images whose outgoing transition snapshot needs the full extent).
+    known_sizes: HashMap<ImageId, [u32; 2]>,
+    /// Where the on-disk wgpu pipeline cache lives (if any); loading runs on
+    /// `cache_io`'s helper thread.
+    cache_path: Option<PathBuf>,
+    cache_io: Option<Arc<PipelineCacheIo>>,
     /// Counts rendered frames (including the first).
     frame_index: u64,
     /// `renderer_ready` has been emitted for the current device.
@@ -111,6 +161,17 @@ pub struct CanvasRenderer {
 
 impl CanvasRenderer {
     pub fn new(bridge: CanvasBridge) -> Self {
+        // Settings pushed through the bridge earlier (by a previous renderer
+        // of a remounted view or by the app before the first mount) win over
+        // the defaults / environment.
+        let cache_path = bridge
+            .recorded_cache_path()
+            .unwrap_or_else(pipeline_cache::default_cache_path_from_env);
+        let cache_io = cache_path.clone().map(PipelineCacheIo::start);
+        let upload_budget = bridge
+            .recorded_upload_budget()
+            .map(sanitize_upload_budget)
+            .unwrap_or(DEFAULT_UPLOAD_BUDGET);
         Self {
             bridge,
             instance_id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
@@ -122,14 +183,26 @@ impl CanvasRenderer {
             job_budget: DEFAULT_JOB_BUDGET,
             tone_map: ToneMapSettings::default(),
             tone_map_dirty: false,
-            upload_budget: DEFAULT_UPLOAD_BUDGET,
+            upload_budget,
             tile_budget_bytes: DEFAULT_TILE_BUDGET_BYTES,
             transition: None,
+            known_sizes: HashMap::new(),
+            cache_path,
+            cache_io,
             frame_index: 0,
             ready: false,
             warned_format: None,
             gpu: None,
         }
+    }
+
+    /// Override the on-disk wgpu pipeline cache path (same effect as
+    /// `RenderCmd::SetCachePath(Some(path))`, applied at the next `prepare`).
+    pub fn with_cache_path(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        self.cache_io = Some(PipelineCacheIo::start(path.clone()));
+        self.cache_path = Some(path);
+        self
     }
 
     /// Override the per-frame upload byte budget (useful for tests and to
@@ -175,6 +248,10 @@ fn apply_commands(
     pending_uploads: &mut VecDeque<UploadJob>,
     pending_jobs: &mut VecDeque<PendingJob>,
     next_job_seq: &mut u64,
+    known_sizes: &mut HashMap<ImageId, [u32; 2]>,
+    upload_budget: &mut usize,
+    cache_path: &mut Option<PathBuf>,
+    cache_io: &mut Option<Arc<PipelineCacheIo>>,
     tone_map: &mut ToneMapSettings,
     tone_map_dirty: &mut bool,
     transition: &mut Option<ActiveTransition>,
@@ -194,8 +271,25 @@ fn apply_commands(
                     sanitize_unit(color[3], DEFAULT_BACKGROUND[3]),
                 ];
             }
-            RenderCmd::SetScene(next) => *scene = sanitize_scene(next),
+            RenderCmd::SetScene(next) => {
+                let next = sanitize_scene(next);
+                // Remember the full extent of tiled (or preview) images so an
+                // outgoing transition snapshot can use the right aspect.
+                if let (Some(id), Some(size)) = (next.image, next.source_size) {
+                    known_sizes.insert(id, size);
+                }
+                *scene = next;
+            }
             RenderCmd::Redraw => {}
+            RenderCmd::SetUploadBudget { bytes } => {
+                *upload_budget = sanitize_upload_budget(bytes);
+            }
+            RenderCmd::SetCachePath(path) => {
+                if *cache_path != path {
+                    *cache_io = path.clone().map(PipelineCacheIo::start);
+                    *cache_path = path;
+                }
+            }
             RenderCmd::UploadImage(upload) => {
                 match validate_upload(&upload, gpu.max_texture_side) {
                     Ok(()) => {
@@ -229,16 +323,14 @@ fn apply_commands(
                         };
                         let target = UploadTarget::Tile { key };
                         // A new grid pitch for an image invalidates tiles of
-                        // other pitches (resident and queued).
-                        gpu.retain_tiles(|k| !(k.id == tile.id && k.tile_size != tile.tile_size));
-                        pending_uploads.retain(|job| match job.target {
-                            UploadTarget::Tile { key: queued } => {
-                                queued != key
-                                    && !(queued.id == tile.id
-                                        && queued.tile_size != tile.tile_size)
-                            }
-                            UploadTarget::Image { .. } | UploadTarget::HdrImage { .. } => true,
-                        });
+                        // other pitches (resident and queued, SDR and HDR).
+                        invalidate_other_tile_pitches(
+                            gpu,
+                            pending_uploads,
+                            tile.id,
+                            tile.tile_size,
+                        );
+                        pending_uploads.retain(|job| job.target != target);
                         pending_uploads.push_back(UploadJob::new(
                             target,
                             tile.width,
@@ -275,9 +367,45 @@ fn apply_commands(
                     }),
                 }
             }
+            RenderCmd::UploadHdrTile(tile) => {
+                match validate_hdr_tile(&tile, gpu.max_texture_side) {
+                    Ok(()) => {
+                        let key = TileKey {
+                            id: tile.id,
+                            tile_size: tile.tile_size,
+                            col: tile.col,
+                            row: tile.row,
+                        };
+                        let meta = HdrMeta::from_hdr_tile(&tile);
+                        let target = UploadTarget::HdrTile { key };
+                        invalidate_other_tile_pitches(
+                            gpu,
+                            pending_uploads,
+                            tile.id,
+                            tile.tile_size,
+                        );
+                        pending_uploads.retain(|job| job.target != target);
+                        pending_uploads.push_back(UploadJob::new_hdr(
+                            target,
+                            tile.width,
+                            tile.height,
+                            tile.pixels,
+                            meta,
+                        ));
+                    }
+                    Err(reason) => rejected.push(RejectedUpload {
+                        id: tile.id,
+                        reason,
+                        tile: Some([tile.col, tile.row]),
+                    }),
+                }
+            }
             RenderCmd::SetToneMap(settings) => {
                 *tone_map = sanitize_tone_map(settings);
                 *tone_map_dirty = true;
+                // Active HDR transition snapshots bake the tone map; let them
+                // rebuild with the new exposure/nits on this frame.
+                gpu.bump_content_revision();
             }
             RenderCmd::StartTransition(start) => {
                 let seed = frame_index
@@ -294,6 +422,8 @@ fn apply_commands(
                     start.forward,
                     start.duration_ms,
                 );
+                // Internal snapshot layers of a previous transition are stale now.
+                gpu.transition_snapshots.clear();
                 if style == TransitionStyle::None {
                     // Immediate switch: the static scene is the final frame;
                     // report the end so the engine can settle its state.
@@ -340,20 +470,30 @@ fn apply_commands(
                     UploadTarget::Image { id: queued } => queued != id,
                     UploadTarget::Tile { key } => key.id != id,
                     UploadTarget::HdrImage { id: queued } => queued != id,
+                    UploadTarget::HdrTile { key } => key.id != id,
                 });
                 // Drop queued jobs that have not finished for this id (their
                 // GPU staging is discarded when the queue front changes).
                 pending_jobs.retain(|entry| entry.job.output() != id);
+                known_sizes.remove(&id);
                 gpu.images.remove(&id);
                 gpu.hdr_images.remove(&id);
+                gpu.transition_snapshots.remove(&id);
                 gpu.retain_tiles(|k| k.id != id);
+                gpu.retain_hdr_tiles(|k| k.id != id);
+                gpu.bump_content_revision();
             }
             RenderCmd::ClearImages => {
                 pending_uploads.clear();
                 pending_jobs.clear();
+                known_sizes.clear();
                 gpu.images.clear();
                 gpu.hdr_images.clear();
+                gpu.hdr_tiles.clear();
+                gpu.hdr_tile_bytes = 0;
+                gpu.transition_snapshots.clear();
                 gpu.retain_tiles(|_| false);
+                gpu.bump_content_revision();
             }
         }
     }
@@ -361,7 +501,15 @@ fn apply_commands(
 
 impl GpuRenderer for CanvasRenderer {
     fn prepare(&mut self, cx: &GpuContext<'_>) {
-        self.gpu = Some(GpuState::new(cx.device(), cx.queue(), self.tile_budget_bytes));
+        let cache_bytes = self.cache_io.as_ref().and_then(|io| io.loaded_bytes());
+        let cache_path = self.cache_io.as_ref().map(|io| io.path().to_path_buf());
+        self.gpu = Some(GpuState::new(
+            cx.device(),
+            cx.queue(),
+            self.tile_budget_bytes,
+            cache_bytes.as_deref(),
+            cache_path,
+        ));
         // Whatever was uploaded before belonged to the previous device (or
         // this is a fresh renderer): the engine must resend its state.
         self.ready = false;
@@ -391,10 +539,14 @@ impl GpuRenderer for CanvasRenderer {
         // Lazily build GPU state if `prepare` never ran (defensive only:
         // NSH always calls `prepare` before the first frame).
         if self.gpu.is_none() {
+            let cache_bytes = self.cache_io.as_ref().and_then(|io| io.loaded_bytes());
+            let cache_path = self.cache_io.as_ref().map(|io| io.path().to_path_buf());
             self.gpu = Some(GpuState::new(
                 frame.device(),
                 frame.queue(),
                 self.tile_budget_bytes,
+                cache_bytes.as_deref(),
+                cache_path,
             ));
             self.ready = false;
         }
@@ -413,6 +565,10 @@ impl GpuRenderer for CanvasRenderer {
             &mut self.pending_uploads,
             &mut self.pending_jobs,
             &mut self.next_job_seq,
+            &mut self.known_sizes,
+            &mut self.upload_budget,
+            &mut self.cache_path,
+            &mut self.cache_io,
             &mut self.tone_map,
             &mut self.tone_map_dirty,
             &mut self.transition,
@@ -485,11 +641,17 @@ impl GpuRenderer for CanvasRenderer {
         // Tone-map settings changed: rewrite the uniform of every resident
         // HDR plane (same frame, before its draw).
         if self.tone_map_dirty {
-            for image in gpu.hdr_images.values() {
+            let write_uniform = |image: &GpuHdrImage| {
                 let uniform = image.uniform(&self.tone_map);
                 frame
                     .queue()
                     .write_buffer(&image.uniform_buf, 0, bytemuck::bytes_of(&uniform));
+            };
+            for image in gpu.hdr_images.values() {
+                write_uniform(image);
+            }
+            for tile in gpu.hdr_tiles.values() {
+                write_uniform(&tile.image);
             }
             self.tone_map_dirty = false;
         }
@@ -508,9 +670,46 @@ impl GpuRenderer for CanvasRenderer {
         {
             if let Some(done) = self.transition.take() {
                 events.push(("transition_end", done.info()));
+                gpu.transition_snapshots.clear();
             }
         }
         let canvas_px = Vec2::new(width as f32, height as f32);
+        // Build/refresh the internal SDR snapshots a running transition needs
+        // for sides that are tiled-only or HDR-only. The outgoing side must be
+        // drawable (full SDR texture or snapshot); if it is not, the transition
+        // is skipped gracefully (`transition_end`, static draw).
+        if let Some(active) = &self.transition {
+            let from_id = active.from;
+            let to_id = active.to.or(self.scene.image);
+            // Clone the handles so the encoder can be borrowed mutably.
+            let snap_device = frame.device().clone();
+            let snap_queue = frame.queue().clone();
+            {
+                let encoder = frame.encoder();
+                ensure_transition_snapshots(
+                    gpu,
+                    &snap_device,
+                    &snap_queue,
+                    encoder,
+                    from_id,
+                    to_id,
+                    &self.scene,
+                    &self.known_sizes,
+                );
+            }
+            let from_ok = match from_id {
+                None => true,
+                Some(id) => {
+                    gpu.images.contains_key(&id) || gpu.transition_snapshots.contains_key(&id)
+                }
+            };
+            if !from_ok {
+                if let Some(done) = self.transition.take() {
+                    events.push(("transition_end", done.info()));
+                    gpu.transition_snapshots.clear();
+                }
+            }
+        }
         let transition_frame = self.transition.as_ref().and_then(|active| {
             let progress = active.progress();
             plan_transition(gpu, &self.scene, active, progress, canvas_px, scale)
@@ -534,12 +733,24 @@ impl GpuRenderer for CanvasRenderer {
             .iter()
             .filter(|q| matches!(q.bind, BindRef::Tile(_)))
             .count();
+        let hdr_tiles_drawn = planned
+            .iter()
+            .filter(|q| matches!(q.bind, BindRef::HdrTile(_)))
+            .count();
         if drawn {
             for quad in &planned {
-                if let BindRef::Tile(key) = quad.bind
-                    && let Some(tile) = gpu.tiles.get_mut(&key)
-                {
-                    tile.last_used_frame = frame_index;
+                match quad.bind {
+                    BindRef::Tile(key) => {
+                        if let Some(tile) = gpu.tiles.get_mut(&key) {
+                            tile.last_used_frame = frame_index;
+                        }
+                    }
+                    BindRef::HdrTile(key) => {
+                        if let Some(tile) = gpu.hdr_tiles.get_mut(&key) {
+                            tile.last_used_frame = frame_index;
+                        }
+                    }
+                    BindRef::Full(_) | BindRef::Hdr(_) => {}
                 }
             }
             gpu.evict_tiles(frame_index);
@@ -586,16 +797,8 @@ impl GpuRenderer for CanvasRenderer {
             });
             if let Some(transition) = &transition_frame {
                 if let Some(pipeline) = gpu.transition_pipelines.get(&format) {
-                    let from_bind = transition
-                        .from
-                        .and_then(|id| gpu.images.get(&id))
-                        .map(|image| &image.bind_groups[0])
-                        .unwrap_or(&gpu.placeholder_bind);
-                    let to_bind = transition
-                        .to
-                        .and_then(|id| gpu.images.get(&id))
-                        .map(|image| &image.bind_groups[0])
-                        .unwrap_or(&gpu.placeholder_bind);
+                    let from_bind = transition_bind_group(gpu, transition.from);
+                    let to_bind = transition_bind_group(gpu, transition.to);
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, from_bind, &[]);
                     pass.set_bind_group(1, to_bind, &[]);
@@ -614,6 +817,19 @@ impl GpuRenderer for CanvasRenderer {
                             {
                                 pass.set_pipeline(pipeline);
                                 pass.set_bind_group(0, &image.bind_group, &[]);
+                                pass.draw_indexed(
+                                    0..QUAD_INDICES.len() as u32,
+                                    base_vertex,
+                                    0..1,
+                                );
+                            }
+                        }
+                        BindRef::HdrTile(key) => {
+                            if let (Some(pipeline), Some(tile)) =
+                                (gpu.hdr_pipelines.get(&format), gpu.hdr_tiles.get(&key))
+                            {
+                                pass.set_pipeline(pipeline);
+                                pass.set_bind_group(0, &tile.image.bind_group, &[]);
                                 pass.draw_indexed(
                                     0..QUAD_INDICES.len() as u32,
                                     base_vertex,
@@ -665,6 +881,7 @@ impl GpuRenderer for CanvasRenderer {
                     "scale": scale,
                     "format": format_label,
                     "upload_budget": self.upload_budget,
+                    "pipeline_cache": gpu.pipeline_cache.is_some(),
                 }),
             );
         }
@@ -714,6 +931,21 @@ impl GpuRenderer for CanvasRenderer {
                         );
                     }
                 }
+                UploadTarget::HdrTile { key } => {
+                    if let Some(tile) = gpu.hdr_tiles.get(&key) {
+                        frame.emit(
+                            "hdr_tile_uploaded",
+                            json!({
+                                "image": key.id,
+                                "tile_size": key.tile_size,
+                                "col": key.col,
+                                "row": key.row,
+                                "width": tile.image.width,
+                                "height": tile.image.height,
+                            }),
+                        );
+                    }
+                }
             }
         }
         let image_json = match self.scene.image {
@@ -725,7 +957,8 @@ impl GpuRenderer for CanvasRenderer {
         let hdr_drawn = self
             .scene
             .image
-            .is_some_and(|id| gpu.hdr_images.contains_key(&id));
+            .is_some_and(|id| gpu.hdr_images.contains_key(&id))
+            || hdr_tiles_drawn > 0;
         let transition_name = self.transition.as_ref().map(|t| t.style.name());
         let transition_progress = self
             .transition
@@ -759,6 +992,11 @@ impl GpuRenderer for CanvasRenderer {
                 "tiles_drawn": tiles_drawn,
                 "tiles_resident": gpu.tiles.len(),
                 "tile_bytes": gpu.tile_bytes as u64,
+                "hdr_tiles_uploaded": upload_stats.hdr_tiles_completed,
+                "hdr_tiles_drawn": hdr_tiles_drawn,
+                "hdr_tiles_resident": gpu.hdr_tiles.len(),
+                "hdr_tile_bytes": gpu.hdr_tile_bytes as u64,
+                "snapshots": gpu.transition_snapshots.len(),
                 "hdr": hdr_drawn,
                 "exposure_ev": self.tone_map.exposure_ev,
                 "zoom": self.scene.zoom,
@@ -768,6 +1006,9 @@ impl GpuRenderer for CanvasRenderer {
         );
 
         // ---- 7. More upload bands / job steps: ask for another frame ----
+        // Persist the pipeline cache once, after the first rendered frame
+        // (pipelines are all compiled by then), on a helper thread.
+        gpu.maybe_save_pipeline_cache();
         if pending_uploads > 0 || pending_jobs > 0 {
             self.bridge.wake();
         }
@@ -891,6 +1132,132 @@ fn filter_index(filter: FilterMode) -> usize {
         FilterMode::Nearest => 1,
     }
 }
+/// Reject an invalid HDR tile upload: empty, wrong pixel count, larger than
+/// its grid pitch, larger than the device's texture side, or grid overflow.
+fn validate_hdr_tile(tile: &HdrTileUpload, max_texture_side: u32) -> Result<(), &'static str> {
+    if tile.width == 0 || tile.height == 0 || tile.tile_size == 0 {
+        return Err("empty");
+    }
+    let expected = (tile.width as usize)
+        .checked_mul(tile.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(tile.pixels.len()) {
+        return Err("size_mismatch");
+    }
+    if tile.width > tile.tile_size || tile.height > tile.tile_size {
+        return Err("size_mismatch");
+    }
+    if tile.width > max_texture_side || tile.height > max_texture_side {
+        return Err("too_large");
+    }
+    if tile.col.checked_mul(tile.tile_size).is_none()
+        || tile.row.checked_mul(tile.tile_size).is_none()
+    {
+        return Err("too_large");
+    }
+    Ok(())
+}
+
+/// A new tile grid pitch for `id` invalidates resident and queued tiles
+/// (SDR and HDR) of that image with other pitches.
+fn invalidate_other_tile_pitches(
+    gpu: &mut GpuState,
+    pending_uploads: &mut VecDeque<UploadJob>,
+    id: ImageId,
+    tile_size: u32,
+) {
+    gpu.retain_tiles(|k| !(k.id == id && k.tile_size != tile_size));
+    gpu.retain_hdr_tiles(|k| !(k.id == id && k.tile_size != tile_size));
+    pending_uploads.retain(|job| match job.target {
+        UploadTarget::Tile { key } | UploadTarget::HdrTile { key } => {
+            !(key.id == id && key.tile_size != tile_size)
+        }
+        UploadTarget::Image { .. } | UploadTarget::HdrImage { .. } => true,
+    });
+}
+
+/// Full image extent covered by tiles described as `(tile_size, col, row,
+/// width, height)` — `max(col * tile_size + width, row * tile_size + height)`.
+/// Used when the full extent of a tiled image was never announced through
+/// `Scene::source_size` (e.g. an outgoing transition snapshot built from tile
+/// metadata alone).
+fn tiles_extent<I>(tiles: I) -> Option<[u32; 2]>
+where
+    I: IntoIterator<Item = (u32, u32, u32, u32, u32)>,
+{
+    let mut acc: Option<[u32; 2]> = None;
+    for (tile_size, col, row, width, height) in tiles {
+        let x = col
+            .checked_mul(tile_size)
+            .and_then(|x| x.checked_add(width))?;
+        let y = row
+            .checked_mul(tile_size)
+            .and_then(|y| y.checked_add(height))?;
+        acc = Some(match acc {
+            Some(prev) => [prev[0].max(x), prev[1].max(y)],
+            None => [x, y],
+        });
+    }
+    acc
+}
+
+/// Snapshot texture dimensions for a logical image extent `full`: scaled down
+/// (aspect preserved, at least 1x1) so the longer side is at most `max_side`.
+/// Returns `full` unchanged when it already fits.
+fn snapshot_dimensions(full: [u32; 2], max_side: u32) -> [u32; 2] {
+    let w = full[0].max(1);
+    let h = full[1].max(1);
+    let max_side = max_side.max(1);
+    if w.max(h) <= max_side {
+        return [w, h];
+    }
+    let scale = f64::from(max_side) / f64::from(w.max(h));
+    let sw = ((f64::from(w) * scale).round() as u32).clamp(1, max_side);
+    let sh = ((f64::from(h) * scale).round() as u32).clamp(1, max_side);
+    [sw, sh]
+}
+
+/// Quad vertices (NDC + uv) for a pixel rectangle `rect = [x0, y0, x1, y1]`
+/// of an image whose logical size is `logical`, drawn into a snapshot texture
+/// that covers the whole logical extent. `None` for degenerate rectangles.
+fn snapshot_quad(rect: [u32; 4], logical: [u32; 2]) -> Option<[[f32; 4]; 4]> {
+    if logical[0] == 0 || logical[1] == 0 || rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return None;
+    }
+    let lw = logical[0] as f32;
+    let lh = logical[1] as f32;
+    let x0 = rect[0] as f32 / lw * 2.0 - 1.0;
+    let x1 = rect[2] as f32 / lw * 2.0 - 1.0;
+    let y0 = 1.0 - rect[1] as f32 / lh * 2.0;
+    let y1 = 1.0 - rect[3] as f32 / lh * 2.0;
+    Some([
+        [x0, y0, 0.0, 0.0],
+        [x1, y0, 1.0, 0.0],
+        [x1, y1, 1.0, 1.0],
+        [x0, y1, 0.0, 1.0],
+    ])
+}
+
+/// Pixel rectangle of a tile in the logical image: its grid cell clipped to
+/// the image extent and to the tile texture's own dimensions.
+fn tile_rect_in_logical(
+    logical: [u32; 2],
+    key: &TileKey,
+    tile_width: u32,
+    tile_height: u32,
+) -> Option<[u32; 4]> {
+    let x0 = key.col.checked_mul(key.tile_size)?;
+    let y0 = key.row.checked_mul(key.tile_size)?;
+    if x0 >= logical[0] || y0 >= logical[1] {
+        return None;
+    }
+    let x1 = x0.saturating_add(tile_width).min(logical[0]);
+    let y1 = y0.saturating_add(tile_height).min(logical[1]);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([x0, y0, x1, y1])
+}
 
 // ---------------------------------------------------------------------------
 // Quad planning (full texture + visible tiles)
@@ -900,6 +1267,7 @@ enum BindRef {
     Full(ImageId),
     Tile(TileKey),
     Hdr(ImageId),
+    HdrTile(TileKey),
 }
 
 struct PlannedQuad {
@@ -908,7 +1276,8 @@ struct PlannedQuad {
 }
 
 /// Full source size for layout: the scene's `source_size` override, else the
-/// full texture's dimensions, else the extent covered by resident tiles.
+/// full HDR plane's dimensions, else the full SDR texture's dimensions, else
+/// the extent covered by resident SDR/HDR tiles.
 fn source_size_for(gpu: &GpuState, scene: &Scene, id: ImageId) -> Option<[u32; 2]> {
     if let Some(size) = scene.source_size {
         return Some(size);
@@ -919,23 +1288,23 @@ fn source_size_for(gpu: &GpuState, scene: &Scene, id: ImageId) -> Option<[u32; 2
     if let Some(image) = gpu.images.get(&id) {
         return Some([image.width, image.height]);
     }
-    let mut acc: Option<[u32; 2]> = None;
-    for key in gpu.tiles.keys().filter(|k| k.id == id) {
-        let Some(tile) = gpu.tiles.get(key) else {
-            continue;
-        };
-        let x = key.col.saturating_mul(key.tile_size).saturating_add(tile.image.width);
-        let y = key.row.saturating_mul(key.tile_size).saturating_add(tile.image.height);
-        acc = Some(match acc {
-            Some(prev) => [prev[0].max(x), prev[1].max(y)],
-            None => [x, y],
-        });
-    }
-    acc
+    tiles_extent(
+        gpu.tiles
+            .iter()
+            .filter(|(k, _)| k.id == id)
+            .map(|(k, t)| (k.tile_size, k.col, k.row, t.image.width, t.image.height))
+            .chain(
+                gpu.hdr_tiles
+                    .iter()
+                    .filter(|(k, _)| k.id == id)
+                    .map(|(k, t)| (k.tile_size, k.col, k.row, t.image.width, t.image.height)),
+            ),
+    )
 }
 
 /// Plan every quad to draw for `scene`: the full texture (if resident) as the
-/// base, then the visible tiles of the image (if any) on top, in grid order.
+/// base, then the visible tiles of the image (SDR and/or HDR) on top, in grid
+/// order. Tiles are culled by their rotated bounds against the canvas.
 fn plan_quads(
     gpu: &GpuState,
     scene: &Scene,
@@ -981,30 +1350,39 @@ fn plan_quads(
 
     // Tiles are used when the scene declares a source size (tiled images,
     // optionally with a full preview underneath) or when there is no full
-    // texture at all.
+    // SDR texture at all.
     let use_tiles = scene.source_size.is_some() || full.is_none();
     if use_tiles {
-        let mut keys: Vec<TileKey> = gpu.tiles.keys().copied().filter(|k| k.id == id).collect();
-        keys.sort_unstable_by_key(|k| (k.row, k.col, k.tile_size));
-        for key in keys {
-            let Some(tile) = gpu.tiles.get(&key) else {
+        // Collect SDR and HDR tiles of the image in grid order.
+        let mut entries: Vec<(TileKey, bool)> = gpu
+            .tiles
+            .keys()
+            .filter(|k| k.id == id)
+            .map(|k| (*k, false))
+            .chain(
+                gpu.hdr_tiles
+                    .keys()
+                    .filter(|k| k.id == id)
+                    .map(|k| (*k, true)),
+            )
+            .collect();
+        entries.sort_unstable_by_key(|(k, hdr)| (*hdr, k.row, k.col, k.tile_size));
+        for (key, is_hdr) in entries {
+            let (tile_w, tile_h) = if is_hdr {
+                match gpu.hdr_tiles.get(&key) {
+                    Some(tile) => (tile.image.width, tile.image.height),
+                    None => continue,
+                }
+            } else {
+                match gpu.tiles.get(&key) {
+                    Some(tile) => (tile.image.width, tile.image.height),
+                    None => continue,
+                }
+            };
+            let Some(rect) = tile_rect_in_logical([iw, ih], &key, tile_w, tile_h) else {
                 continue;
             };
-            let Some(grid_rect) = geometry::tile_pixel_rect([iw, ih], key.tile_size, key.col, key.row)
-            else {
-                continue;
-            };
-            // Anchor the tile at its grid cell, clipped to the image bounds
-            // and to what was actually uploaded.
-            let x0 = grid_rect[0];
-            let y0 = grid_rect[1];
-            let x1 = x0.saturating_add(tile.image.width).min(iw);
-            let y1 = y0.saturating_add(tile.image.height).min(ih);
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            let Some((verts, aabb)) =
-                geometry::tile_quad_vertices(&layout, [x0, y0, x1, y1], canvas_px)
+            let Some((verts, aabb)) = geometry::tile_quad_vertices(&layout, rect, canvas_px)
             else {
                 continue;
             };
@@ -1012,14 +1390,17 @@ fn plan_quads(
                 continue;
             }
             planned.push(PlannedQuad {
-                bind: BindRef::Tile(key),
+                bind: if is_hdr {
+                    BindRef::HdrTile(key)
+                } else {
+                    BindRef::Tile(key)
+                },
                 verts,
             });
         }
     }
     planned
 }
-
 // ---------------------------------------------------------------------------
 // Transitions (two-texture pass, ported from upstream transition math)
 // ---------------------------------------------------------------------------
@@ -1116,10 +1497,56 @@ const _: () = assert!(std::mem::size_of::<TransitionUniform>() == 176);
 
 /// One transition frame: the uniform to upload and the SDR textures bound as
 /// the outgoing (`from`) and incoming (`to`) layers.
+/// Which GPU texture a transition layer samples: a full SDR image (uploaded
+/// or job output) or an internal snapshot of a tiled-only / HDR-only image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransitionSource {
+    Image(ImageId),
+    Snapshot(ImageId),
+}
+
 struct TransitionFrame {
     uniform: TransitionUniform,
-    from: Option<ImageId>,
-    to: Option<ImageId>,
+    from: Option<TransitionSource>,
+    to: Option<TransitionSource>,
+}
+
+/// Resolve the SDR layer a transition side draws from: the full SDR texture
+/// when present (preferred), else the internal snapshot. Returns the texture
+/// source and the logical image size layout uses.
+fn transition_layer(
+    gpu: &GpuState,
+    id: ImageId,
+    incoming: bool,
+    scene: &Scene,
+) -> Option<(TransitionSource, [u32; 2])> {
+    if let Some(image) = gpu.images.get(&id) {
+        let size = if incoming {
+            scene.source_size.unwrap_or([image.width, image.height])
+        } else {
+            [image.width, image.height]
+        };
+        return Some((TransitionSource::Image(id), size));
+    }
+    gpu.transition_snapshots
+        .get(&id)
+        .map(|snapshot| (TransitionSource::Snapshot(id), snapshot.logical_size))
+}
+
+/// Resolve the bind group a transition pass binds for `source`.
+fn transition_bind_group(gpu: &GpuState, source: Option<TransitionSource>) -> &wgpu::BindGroup {
+    match source {
+        Some(TransitionSource::Image(id)) => gpu
+            .images
+            .get(&id)
+            .map(|image| &image.bind_groups[0]),
+        Some(TransitionSource::Snapshot(id)) => gpu
+            .transition_snapshots
+            .get(&id)
+            .map(|snapshot| &snapshot.image.bind_groups[0]),
+        None => None,
+    }
+    .unwrap_or(&gpu.placeholder_bind)
 }
 
 /// 2-D affine transform `(x, y) -> (a*x + b*y + c, d*x + e*y + f)`.
@@ -1286,28 +1713,23 @@ fn plan_transition(
         1.0
     };
 
-    // The pass samples the SDR textures of both ids (HDR planes are skipped).
-    let from_image = transition
+    // Both sides sample an SDR layer: the full SDR texture of the id when
+    // resident, else the internal snapshot built from its tiles / HDR plane
+    // (see `ensure_transition_snapshots`).
+    let from_layer = transition
         .from
-        .and_then(|id| gpu.images.get(&id).map(|image| (id, image)));
-    let to_image = transition
+        .and_then(|id| transition_layer(gpu, id, false, scene));
+    let to_layer = transition
         .to
         .or(scene.image)
-        .and_then(|id| gpu.images.get(&id).map(|image| (id, image)));
-    if from_image.is_none() && to_image.is_none() {
+        .and_then(|id| transition_layer(gpu, id, true, scene));
+    if from_layer.is_none() && to_layer.is_none() {
         return None;
     }
 
-    let layout_for = |image: &GpuImage, incoming: bool| -> Option<PlaneLayout> {
-        let [iw, ih] = if incoming {
-            scene
-                .source_size
-                .unwrap_or([image.width, image.height])
-        } else {
-            [image.width, image.height]
-        };
+    let layout_for = |size: [u32; 2]| -> Option<PlaneLayout> {
         geometry::compute_plane_layout(
-            Vec2::new(iw as f32, ih as f32),
+            Vec2::new(size[0] as f32, size[1] as f32),
             scene.rotation,
             scene.scale_mode,
             scene.zoom,
@@ -1316,8 +1738,8 @@ fn plan_transition(
             ppp,
         )
     };
-    let from_layout = from_image.and_then(|(_, image)| layout_for(image, false));
-    let to_layout = to_image.and_then(|(_, image)| layout_for(image, true));
+    let from_layout = from_layer.and_then(|(_, size)| layout_for(size));
+    let to_layout = to_layer.and_then(|(_, size)| layout_for(size));
 
     let t = progress.clamp(0.0, 1.0);
     let ease_out = 1.0 - (1.0 - t).powi(3);
@@ -1464,8 +1886,8 @@ fn plan_transition(
 
     let flags = encode_transition_flags(
         transition.style,
-        from_image.is_some(),
-        to_image.is_some(),
+        from_layer.is_some(),
+        to_layer.is_some(),
         transition.forward,
     );
     let (fl1, fl2) = from_left.rows();
@@ -1485,11 +1907,295 @@ fn plan_transition(
     slots[10] = [ppp, 0.0, 0.0, 0.0];
     Some(TransitionFrame {
         uniform: TransitionUniform { slots },
-        from: from_image.map(|(id, _)| id),
-        to: to_image.map(|(id, _)| id),
+        from: from_layer.map(|(source, _)| source),
+        to: to_layer.map(|(source, _)| source),
     })
 }
 
+// ---------------------------------------------------------------------------
+// Transition snapshots (tiled-only / HDR-only images)
+// ---------------------------------------------------------------------------
+
+/// Ensure the internal SDR snapshots a running transition needs exist and are
+/// up to date for the outgoing (`from`) and incoming (`to`) ids.
+///
+/// A side that has a full SDR texture needs no snapshot (any stale snapshot
+/// for it is dropped). Otherwise a snapshot is built from, in order: its
+/// resident HDR plane when that covers the whole image (tone-mapped to SDR),
+/// its resident SDR tiles, or its resident HDR tiles (tone-mapped per tile).
+/// A snapshot is rebuilt whenever `GpuState::content_revision` changed
+/// (tiles or planes arrived/changed/evicted). Sides with no resident source
+/// keep no snapshot; the caller decides whether that ends or pauses the
+/// transition.
+#[allow(clippy::too_many_arguments)]
+fn ensure_transition_snapshots(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    from: Option<ImageId>,
+    to: Option<ImageId>,
+    scene: &Scene,
+    known_sizes: &HashMap<ImageId, [u32; 2]>,
+) {
+    for (slot, id) in [from, to].into_iter().enumerate() {
+        let Some(id) = id else {
+            continue;
+        };
+        if gpu.images.contains_key(&id) {
+            // A full SDR texture takes precedence; drop any stale snapshot.
+            gpu.transition_snapshots.remove(&id);
+            continue;
+        }
+        let fresh = gpu
+            .transition_snapshots
+            .get(&id)
+            .is_some_and(|snapshot| snapshot.revision == gpu.content_revision);
+        if fresh {
+            continue;
+        }
+        // The full extent announced through `Scene::source_size` (remembered
+        // per image id when it was the scene's image), or the current scene's.
+        let known_size = known_sizes.get(&id).copied().or_else(|| {
+            (scene.image == Some(id))
+                .then_some(scene.source_size)
+                .flatten()
+        });
+        if !build_snapshot(gpu, device, queue, encoder, id, known_size, slot) {
+            gpu.transition_snapshots.remove(&id);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotBind {
+    HdrPlane(ImageId),
+    SdrTile(TileKey),
+    HdrTile(TileKey),
+}
+
+/// Draw an SDR snapshot of `id` into an internal `Rgba8Unorm` texture (later
+/// sampled through an `Rgba8UnormSrgb` view) covering the logical extent
+/// `known_size` (or the extent derived from the resident tiles / HDR plane).
+/// Returns `false` when no source pixels are resident.
+fn build_snapshot(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    id: ImageId,
+    known_size: Option<[u32; 2]>,
+    slot: usize,
+) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        HdrPlane,
+        SdrTiles,
+        HdrTiles,
+    }
+
+    let mut sdr_keys: Vec<TileKey> = gpu.tiles.keys().copied().filter(|k| k.id == id).collect();
+    let mut hdr_keys: Vec<TileKey> = gpu.hdr_tiles.keys().copied().filter(|k| k.id == id).collect();
+    let plane = gpu.hdr_images.get(&id);
+    // An HDR plane is the full image when its dimensions match the known
+    // extent (or no extent was announced); otherwise it is a preview and the
+    // HDR/SDR tiles carry the full resolution.
+    let plane_is_full = plane.is_some_and(|plane| {
+        known_size.is_none_or(|size| size == [plane.width, plane.height])
+            || (sdr_keys.is_empty() && hdr_keys.is_empty())
+    });
+    let (kind, logical) = if plane_is_full {
+        let plane = plane.expect("checked above");
+        (Kind::HdrPlane, known_size.unwrap_or([plane.width, plane.height]))
+    } else if !sdr_keys.is_empty() {
+        sdr_keys.sort_unstable_by_key(|k| (k.row, k.col, k.tile_size));
+        let derived = tiles_extent(sdr_keys.iter().filter_map(|k| {
+            gpu.tiles
+                .get(k)
+                .map(|tile| (k.tile_size, k.col, k.row, tile.image.width, tile.image.height))
+        }));
+        let Some(size) = known_size.or(derived) else {
+            return false;
+        };
+        (Kind::SdrTiles, size)
+    } else if !hdr_keys.is_empty() {
+        hdr_keys.sort_unstable_by_key(|k| (k.row, k.col, k.tile_size));
+        let derived = tiles_extent(hdr_keys.iter().filter_map(|k| {
+            gpu.hdr_tiles
+                .get(k)
+                .map(|tile| (k.tile_size, k.col, k.row, tile.image.width, tile.image.height))
+        }));
+        let Some(size) = known_size.or(derived) else {
+            return false;
+        };
+        (Kind::HdrTiles, size)
+    } else if let Some(plane) = plane {
+        (Kind::HdrPlane, known_size.unwrap_or([plane.width, plane.height]))
+    } else {
+        return false;
+    };
+    if logical[0] == 0 || logical[1] == 0 {
+        return false;
+    }
+
+    // Quads in snapshot NDC (logical pixel rectangles mapped onto the whole
+    // snapshot), plus which texture each samples.
+    let mut quads: Vec<[[f32; 4]; 4]> = Vec::new();
+    let mut binds: Vec<SnapshotBind> = Vec::new();
+    match kind {
+        Kind::HdrPlane => {
+            let Some(verts) = snapshot_quad([0, 0, logical[0], logical[1]], logical) else {
+                return false;
+            };
+            quads.push(verts);
+            binds.push(SnapshotBind::HdrPlane(id));
+        }
+        Kind::SdrTiles => {
+            for key in &sdr_keys {
+                let Some(tile) = gpu.tiles.get(key) else {
+                    continue;
+                };
+                let Some(rect) =
+                    tile_rect_in_logical(logical, key, tile.image.width, tile.image.height)
+                else {
+                    continue;
+                };
+                let Some(verts) = snapshot_quad(rect, logical) else {
+                    continue;
+                };
+                quads.push(verts);
+                binds.push(SnapshotBind::SdrTile(*key));
+            }
+        }
+        Kind::HdrTiles => {
+            for key in &hdr_keys {
+                let Some(tile) = gpu.hdr_tiles.get(key) else {
+                    continue;
+                };
+                let Some(rect) =
+                    tile_rect_in_logical(logical, key, tile.image.width, tile.image.height)
+                else {
+                    continue;
+                };
+                let Some(verts) = snapshot_quad(rect, logical) else {
+                    continue;
+                };
+                quads.push(verts);
+                binds.push(SnapshotBind::HdrTile(*key));
+            }
+        }
+    }
+    if quads.is_empty() {
+        return false;
+    }
+
+    let max_side = TRANSITION_SNAPSHOT_MAX_SIDE.min(gpu.max_texture_side).max(1);
+    let [sw, sh] = snapshot_dimensions(logical, max_side);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("siv-render-transition-snapshot"),
+        size: wgpu::Extent3d {
+            width: sw,
+            height: sh,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // Unorm storage rendered with raw sRGB-encoded codes (the SDR/HDR
+        // shaders write sRGB codes to UNORM targets); sampled through the
+        // sRGB view format so the transition pass gets linear light.
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+    });
+    let render_view = texture.create_view(&Default::default());
+    let srgb_view = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        ..Default::default()
+    });
+
+    // Vertex data goes into this side's own snapshot buffer: all
+    // `queue.write_buffer` calls land before the frame's command buffer, so
+    // from/to (and the main quad pass) need separate buffers.
+    let slot = slot.min(1);
+    gpu.ensure_snapshot_vertex_capacity(device, slot, quads.len() as u32);
+    let mut verts: Vec<[f32; 4]> = Vec::with_capacity(quads.len() * 4);
+    for quad in &quads {
+        verts.extend_from_slice(quad);
+    }
+    queue.write_buffer(
+        &gpu.snapshot_vertex_bufs[slot],
+        0,
+        bytemuck::cast_slice(&verts),
+    );
+
+    let target_format = wgpu::TextureFormat::Rgba8Unorm;
+    let pipeline = match kind {
+        Kind::HdrPlane | Kind::HdrTiles => gpu.hdr_pipelines.get(&target_format),
+        Kind::SdrTiles => gpu.pipelines.get(&target_format),
+    };
+    let Some(pipeline) = pipeline else {
+        return false;
+    };
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("siv-render-transition-snapshot"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &render_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    // Missing tiles stay transparent: the transition pass
+                    // blends the snapshot over the canvas background.
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, gpu.snapshot_vertex_bufs[slot].slice(..));
+        pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        for (i, bind) in binds.iter().enumerate() {
+            let bind_group = match bind {
+                SnapshotBind::HdrPlane(id) => {
+                    gpu.hdr_images.get(id).map(|image| &image.bind_group)
+                }
+                SnapshotBind::SdrTile(key) => {
+                    gpu.tiles.get(key).map(|tile| &tile.image.bind_groups[0])
+                }
+                SnapshotBind::HdrTile(key) => {
+                    gpu.hdr_tiles.get(key).map(|tile| &tile.image.bind_group)
+                }
+            };
+            if let Some(bind_group) = bind_group {
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.draw_indexed(0..QUAD_INDICES.len() as u32, (i as i32) * 4, 0..1);
+            }
+        }
+    }
+
+    let linear = gpu.make_bind_group(device, &srgb_view, 0);
+    let nearest = gpu.make_bind_group(device, &srgb_view, 1);
+    let revision = gpu.content_revision;
+    gpu.transition_snapshots.insert(
+        id,
+        GpuSnapshot {
+            image: GpuImage {
+                width: sw,
+                height: sh,
+                _texture: texture,
+                bind_groups: [linear, nearest],
+            },
+            logical_size: logical,
+            revision,
+        },
+    );
+    true
+}
 // ---------------------------------------------------------------------------
 // GPU state (everything here dies with the device)
 // ---------------------------------------------------------------------------
@@ -1513,12 +2219,32 @@ struct GpuState {
     index_buf: wgpu::Buffer,
     /// Full textures (non-tiled images, and previews for tiled ones).
     images: HashMap<ImageId, GpuImage>,
-    /// Tiles of tiled images.
+    /// Tiles of tiled SDR images.
     tiles: HashMap<TileKey, GpuTile>,
     tile_bytes: usize,
     tile_budget_bytes: usize,
     /// HDR float planes (Rgba32Float) with their tone-map uniforms.
     hdr_images: HashMap<ImageId, GpuHdrImage>,
+    /// Tiles of tiled HDR images (Rgba32Float, tone-mapped per tile).
+    hdr_tiles: HashMap<TileKey, GpuHdrTile>,
+    hdr_tile_bytes: usize,
+    /// SDR snapshots of tiled-only / HDR-only images being animated.
+    transition_snapshots: HashMap<ImageId, GpuSnapshot>,
+    /// Quad vertex buffers for snapshot passes: one per transition side
+    /// (0 = outgoing, 1 = incoming), so both can be rebuilt in the same frame
+    /// without clobbering the main quad buffer (`queue.write_buffer` calls all
+    /// land before the frame's command buffer, hence separate buffers).
+    snapshot_vertex_bufs: [wgpu::Buffer; 2],
+    snapshot_capacity_quads: [u32; 2],
+    /// Bumped whenever resident pixels of any image change (uploads, job
+    /// outputs, drops, evictions), so transition snapshots know when they are
+    /// stale.
+    content_revision: u64,
+    /// On-disk pipeline cache (only on devices with `Features::PIPELINE_CACHE`;
+    /// saved on a helper thread after the first rendered frame and on drop).
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    cache_path: Option<PathBuf>,
+    cache_saved: bool,
     /// Two-texture transition pass (groups 0/1 reuse `bind_group_layout`).
     transition_pipeline_layout: wgpu::PipelineLayout,
     transition_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -1570,6 +2296,62 @@ impl HdrMeta {
             grade_clamp: u32::from(upload.sdr_grade_clamp),
         }
     }
+
+    fn from_hdr_tile(tile: &HdrTileUpload) -> Self {
+        Self {
+            color_space: tile.color_space as u32,
+            transfer: tile.transfer as u32,
+            reference: tile.reference as u32,
+            grade_clamp: u32::from(tile.sdr_grade_clamp),
+        }
+    }
+}
+impl Default for HdrMeta {
+    fn default() -> Self {
+        Self {
+            color_space: 0,
+            transfer: 0,
+            reference: 0,
+            grade_clamp: 0,
+        }
+    }
+}
+
+/// Build a tone-mapped HDR texture wrapper (uniform buffer + bind group)
+/// for a full plane or a tile; writes the initial uniform for `tone_map`.
+#[allow(clippy::too_many_arguments)]
+fn make_hdr_image(
+    gpu: &GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: wgpu::Texture,
+    view: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+    meta: HdrMeta,
+    tone_map: &ToneMapSettings,
+) -> GpuHdrImage {
+    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("siv-canvas-hdr-uniform"),
+        size: std::mem::size_of::<HdrToneMapUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = gpu.make_hdr_bind_group(device, view, &uniform_buf);
+    let hdr_image = GpuHdrImage {
+        width,
+        height,
+        _texture: texture,
+        uniform_buf,
+        bind_group,
+        meta,
+    };
+    queue.write_buffer(
+        &hdr_image.uniform_buf,
+        0,
+        bytemuck::bytes_of(&hdr_image.uniform(tone_map)),
+    );
+    hdr_image
 }
 
 /// Must match `ToneMapSettings` in `hdr.wgsl` (48 bytes).
@@ -1599,6 +2381,30 @@ struct GpuHdrImage {
     bind_group: wgpu::BindGroup,
     meta: HdrMeta,
 }
+impl GpuHdrImage {
+    fn bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 16
+    }
+}
+/// An HDR tile in the GPU cache: a tone-mapped `Rgba32Float` tile plus its
+/// own tone-map uniform (same layout as a full HDR plane).
+struct GpuHdrTile {
+    image: GpuHdrImage,
+    last_used_frame: u64,
+}
+
+/// An internal SDR snapshot of a tiled-only or HDR-only image, built when a
+/// transition needs an SDR layer for an id that has no full SDR texture.
+struct GpuSnapshot {
+    /// Render-target-capable texture (`Rgba8Unorm`, sampled as sRGB).
+    image: GpuImage,
+    /// Full logical image size in image pixels (layout uses this, not the
+    /// snapshot texture's possibly downscaled dimensions).
+    logical_size: [u32; 2],
+    /// `GpuState::content_revision` when the snapshot was built; a different
+    /// revision means tiles/planes changed and the snapshot is rebuilt.
+    revision: u64,
+}
 
 impl GpuHdrImage {
     fn uniform(&self, settings: &ToneMapSettings) -> HdrToneMapUniform {
@@ -1617,9 +2423,39 @@ impl GpuHdrImage {
     }
 }
 
+impl Drop for GpuState {
+    fn drop(&mut self) {
+        if !self.cache_saved
+            && let (Some(cache), Some(path)) = (self.pipeline_cache.take(), self.cache_path.take())
+        {
+            pipeline_cache::save_pipeline_cache_in_background(cache, path);
+        }
+    }
+}
+
 impl GpuState {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, tile_budget_bytes: usize) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_budget_bytes: usize,
+        cache_data: Option<&[u8]>,
+        cache_path: Option<PathBuf>,
+    ) -> Self {
+        let pipeline_cache = if device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            // SAFETY: `cache_data` comes from a previous `PipelineCache::get_data()`
+            // saved by this renderer (or is None); `fallback: true` makes data
+            // from another driver/adapter safely ignored.
+            Some(unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("siv-render"),
+                    data: cache_data,
+                    fallback: true,
+                })
+            })
+        } else {
+            None
+        };
+        let cache_enabled = pipeline_cache.is_some();        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("siv-canvas-sdr"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("sdr.wgsl"))),
         });
@@ -1663,6 +2499,7 @@ impl GpuState {
                     format,
                     SDR_BLEND,
                     true,
+                    pipeline_cache.as_ref(),
                 ),
             );
         }
@@ -1718,6 +2555,7 @@ impl GpuState {
                     // encoded colour with ALPHA_BLENDING; match it.
                     wgpu::BlendState::ALPHA_BLENDING,
                     true,
+                    pipeline_cache.as_ref(),
                 ),
             );
         }
@@ -1782,6 +2620,7 @@ impl GpuState {
                     SDR_BLEND,
                     // Fullscreen triangle from @builtin(vertex_index): no vertex buffers.
                     false,
+                    pipeline_cache.as_ref(),
                 ),
             );
         }
@@ -1866,7 +2705,17 @@ impl GpuState {
             view.copy_from_slice(bytemuck::cast_slice(&QUAD_INDICES));
         }
         index_buf.unmap();
-
+        let make_snapshot_buf = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("siv-canvas-snapshot-vertices"),
+                size: u64::from(INITIAL_QUAD_CAPACITY)
+                    * 4
+                    * std::mem::size_of::<[f32; 4]>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let snapshot_vertex_bufs = [make_snapshot_buf(), make_snapshot_buf()];
         Self {
             bind_group_layout,
             shader,
@@ -1884,6 +2733,15 @@ impl GpuState {
             tile_bytes: 0,
             tile_budget_bytes,
             hdr_images: HashMap::new(),
+            hdr_tiles: HashMap::new(),
+            hdr_tile_bytes: 0,
+            transition_snapshots: HashMap::new(),
+            snapshot_vertex_bufs,
+            snapshot_capacity_quads: [INITIAL_QUAD_CAPACITY; 2],
+            content_revision: 1,
+            pipeline_cache,
+            cache_path: if cache_enabled { cache_path } else { None },
+            cache_saved: false,
             transition_pipeline_layout,
             transition_pipelines,
             transition_uniform_buf,
@@ -1955,7 +2813,10 @@ impl GpuState {
             self.hdr_images.remove(&id);
             self.images.insert(id, image);
         }
+        self.bump_content_revision();
     }
+
+
 
     fn ensure_vertex_capacity(&mut self, device: &wgpu::Device, quads: u32) {
         if quads <= self.vertex_capacity_quads {
@@ -1974,36 +2835,105 @@ impl GpuState {
         self.vertex_capacity_quads = capacity;
     }
 
-    /// Keep only tiles matching `keep`, updating the byte count.
+    fn ensure_snapshot_vertex_capacity(&mut self, device: &wgpu::Device, slot: usize, quads: u32) {
+        let slot = slot.min(1);
+        if quads <= self.snapshot_capacity_quads[slot] {
+            return;
+        }
+        let mut capacity = self.snapshot_capacity_quads[slot].max(16);
+        while capacity < quads {
+            capacity = capacity.saturating_mul(2);
+        }
+        self.snapshot_vertex_bufs[slot] = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("siv-canvas-snapshot-vertices"),
+            size: u64::from(capacity) * 4 * std::mem::size_of::<[f32; 4]>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.snapshot_capacity_quads[slot] = capacity;
+    }
+
+    fn bump_content_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    /// Keep only SDR tiles matching `keep`, updating the byte count.
     fn retain_tiles(&mut self, keep: impl Fn(&TileKey) -> bool) {
         let before = self.tiles.len();
         self.tiles.retain(|key, _| keep(key));
         if self.tiles.len() != before {
             self.tile_bytes = self.tiles.values().map(|tile| tile.image.bytes()).sum();
+            self.bump_content_revision();
         }
     }
 
-    /// Evict least-recently-used tiles above the memory budget. Tiles used by
-    /// the frame being built (`last_used_frame == current_frame`) are never
-    /// evicted, so a frame's draw set is stable even when it alone exceeds
-    /// the budget.
+    /// Keep only HDR tiles matching `keep`, updating the byte count.
+    fn retain_hdr_tiles(&mut self, keep: impl Fn(&TileKey) -> bool) {
+        let before = self.hdr_tiles.len();
+        self.hdr_tiles.retain(|key, _| keep(key));
+        if self.hdr_tiles.len() != before {
+            self.hdr_tile_bytes = self
+                .hdr_tiles
+                .values()
+                .map(|tile| tile.image.bytes())
+                .sum();
+            self.bump_content_revision();
+        }
+    }
+
+    /// Evict least-recently-used tiles above the shared memory budget (SDR
+    /// and HDR tiles count together). Tiles used by the frame being built
+    /// (`last_used_frame == current_frame`) are never evicted, so a frame's
+    /// draw set is stable even when it alone exceeds the budget.
     fn evict_tiles(&mut self, current_frame: u64) {
-        while self.tile_bytes > self.tile_budget_bytes {
-            let Some(oldest) = self
+        while self.tile_bytes + self.hdr_tile_bytes > self.tile_budget_bytes {
+            let sdr_oldest = self
                 .tiles
                 .iter()
                 .filter(|(_, tile)| tile.last_used_frame < current_frame)
                 .min_by_key(|(_, tile)| tile.last_used_frame)
-                .map(|(key, _)| *key)
-            else {
+                .map(|(key, tile)| (tile.last_used_frame, *key));
+            let hdr_oldest = self
+                .hdr_tiles
+                .iter()
+                .filter(|(_, tile)| tile.last_used_frame < current_frame)
+                .min_by_key(|(_, tile)| tile.last_used_frame)
+                .map(|(key, tile)| (tile.last_used_frame, *key));
+            let pick = match (sdr_oldest, hdr_oldest) {
+                (Some(a), Some(b)) if a.0 <= b.0 => Some((true, a.1)),
+                (Some(_), Some(b)) => Some((false, b.1)),
+                (Some(a), None) => Some((true, a.1)),
+                (None, Some(b)) => Some((false, b.1)),
+                (None, None) => None,
+            };
+            let Some((is_sdr, key)) = pick else {
                 break;
             };
-            if let Some(removed) = self.tiles.remove(&oldest) {
-                self.tile_bytes = self.tile_bytes.saturating_sub(removed.image.bytes());
+            if is_sdr {
+                if let Some(removed) = self.tiles.remove(&key) {
+                    self.tile_bytes = self.tile_bytes.saturating_sub(removed.image.bytes());
+                    self.bump_content_revision();
+                }
+            } else if let Some(removed) = self.hdr_tiles.remove(&key) {
+                self.hdr_tile_bytes = self
+                    .hdr_tile_bytes
+                    .saturating_sub(removed.image.bytes());
+                self.bump_content_revision();
             }
         }
     }
 
+    /// Save the pipeline cache once (on a helper thread) after the first
+    /// rendered frame, when a cache and a path are configured.
+    fn maybe_save_pipeline_cache(&mut self) {
+        if self.cache_saved {
+            return;
+        }
+        if let (Some(cache), Some(path)) = (self.pipeline_cache.clone(), self.cache_path.clone()) {
+            self.cache_saved = true;
+            pipeline_cache::save_pipeline_cache_in_background(cache, path);
+        }
+    }
     /// Build the pipeline for `format` if it is one of the two 8-bit UNORM
     /// formats NSH's frames use (BGRA on Windows, RGBA elsewhere).
     fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> bool {
@@ -2019,6 +2949,7 @@ impl GpuState {
                     format,
                     SDR_BLEND,
                     true,
+                    self.pipeline_cache.as_ref(),
                 );
                 self.pipelines.insert(format, pipeline);
                 let hdr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2032,6 +2963,7 @@ impl GpuState {
                     format,
                     wgpu::BlendState::ALPHA_BLENDING,
                     true,
+                    self.pipeline_cache.as_ref(),
                 );
                 self.hdr_pipelines.insert(format, hdr_pipeline);
                 let transition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2045,6 +2977,7 @@ impl GpuState {
                     format,
                     SDR_BLEND,
                     false,
+                    self.pipeline_cache.as_ref(),
                 );
                 self.transition_pipelines.insert(format, transition_pipeline);
                 true
@@ -2117,6 +3050,7 @@ const SDR_BLEND: wgpu::BlendState = wgpu::BlendState {
 /// pipelines that generate vertices from `@builtin(vertex_index)`. A pipeline
 /// that declares a vertex buffer layout fails validation if the buffer is not
 /// bound at draw time, so the transition pass must not declare one.
+#[allow(clippy::too_many_arguments)]
 fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -2124,6 +3058,7 @@ fn create_pipeline(
     format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
     vertex_buffers: bool,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     const VERTEX_ATTRS: [wgpu::VertexAttribute; 2] =
         wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
@@ -2167,7 +3102,7 @@ fn create_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -2273,6 +3208,7 @@ struct UploadStats {
     completed: Vec<UploadTarget>,
     images_completed: usize,
     tiles_completed: usize,
+    hdr_tiles_completed: usize,
     chunks: u32,
     bytes: usize,
 }
@@ -2368,36 +3304,49 @@ fn drain_uploads(
                     let image = make_sdr_image(gpu, texture);
                     gpu.images.insert(id, image);
                     stats.images_completed += 1;
+                    gpu.bump_content_revision();
                 }
                 UploadTarget::HdrImage { id } => {
-                    let meta = job.hdr.unwrap_or(HdrMeta {
-                        color_space: 0,
-                        transfer: 0,
-                        reference: 0,
-                        grade_clamp: 0,
-                    });
-                    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("siv-canvas-hdr-uniform"),
-                        size: std::mem::size_of::<HdrToneMapUniform>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let bind_group = gpu.make_hdr_bind_group(device, &view, &uniform_buf);
-                    let hdr_image = GpuHdrImage {
-                        width: job.width,
-                        height: job.height,
-                        _texture: texture,
-                        uniform_buf,
-                        bind_group,
-                        meta,
-                    };
-                    queue.write_buffer(
-                        &hdr_image.uniform_buf,
-                        0,
-                        bytemuck::bytes_of(&hdr_image.uniform(tone_map)),
+                    let hdr_image = make_hdr_image(
+                        gpu,
+                        device,
+                        queue,
+                        texture,
+                        &view,
+                        job.width,
+                        job.height,
+                        job.hdr.unwrap_or(HdrMeta::default()),
+                        tone_map,
                     );
                     gpu.hdr_images.insert(id, hdr_image);
                     stats.images_completed += 1;
+                    gpu.bump_content_revision();
+                }
+                UploadTarget::HdrTile { key } => {
+                    let hdr_image = make_hdr_image(
+                        gpu,
+                        device,
+                        queue,
+                        texture,
+                        &view,
+                        job.width,
+                        job.height,
+                        job.hdr.unwrap_or(HdrMeta::default()),
+                        tone_map,
+                    );
+                    let bytes = hdr_image.bytes();
+                    if let Some(old) = gpu.hdr_tiles.insert(
+                        key,
+                        GpuHdrTile {
+                            image: hdr_image,
+                            last_used_frame: frame_index,
+                        },
+                    ) {
+                        gpu.hdr_tile_bytes = gpu.hdr_tile_bytes.saturating_sub(old.image.bytes());
+                    }
+                    gpu.hdr_tile_bytes += bytes;
+                    stats.hdr_tiles_completed += 1;
+                    gpu.bump_content_revision();
                 }
                 UploadTarget::Tile { key } => {
                     let image = make_sdr_image(gpu, texture);
@@ -2413,9 +3362,9 @@ fn drain_uploads(
                     }
                     gpu.tile_bytes += bytes;
                     stats.tiles_completed += 1;
+                    gpu.bump_content_revision();
                 }
-            }
-            stats.completed.push(job.target);
+            }            stats.completed.push(job.target);
         }
     }
     stats
@@ -2691,4 +3640,140 @@ mod tests {
         assert_eq!(meta.reference, 1);
         assert_eq!(meta.grade_clamp, 1);
     }
-}
+
+    #[test]
+    fn hdr_tile_validation_rejects_bad_tiles() {
+        let tile = |w, h, ts, col, row, floats| {
+            HdrTileUpload::new(1, ts, col, row, w, h, Arc::from(vec![0f32; floats]))
+        };
+        assert_eq!(validate_hdr_tile(&tile(256, 256, 256, 0, 0, 256 * 256 * 4), 8192), Ok(()));
+        // Edge tiles may be smaller than the grid pitch.
+        assert_eq!(validate_hdr_tile(&tile(16, 8, 256, 3, 2, 16 * 8 * 4), 8192), Ok(()));
+        assert_eq!(validate_hdr_tile(&tile(0, 8, 256, 0, 0, 0), 8192), Err("empty"));
+        assert_eq!(validate_hdr_tile(&tile(8, 8, 0, 0, 0, 64), 8192), Err("empty"));
+        // RGBA32F: four floats per pixel.
+        assert_eq!(
+            validate_hdr_tile(&tile(8, 8, 256, 0, 0, 8 * 8 * 4 - 1), 8192),
+            Err("size_mismatch")
+        );
+        assert_eq!(
+            validate_hdr_tile(&tile(257, 8, 256, 0, 0, 257 * 8 * 4), 8192),
+            Err("size_mismatch")
+        );
+        assert_eq!(
+            validate_hdr_tile(&tile(8, 8, 256, u32::MAX, 0, 8 * 8 * 4), 8192),
+            Err("too_large")
+        );
+        assert_eq!(
+            validate_hdr_tile(&tile(8193, 1, 8193, 0, 0, 8193 * 4), 8192),
+            Err("too_large")
+        );
+    }
+
+    #[test]
+    fn hdr_tile_metadata_maps_to_shader_discriminants() {
+        use crate::bridge::{HdrColorSpace, HdrReference, HdrTransfer};
+        let tile = HdrTileUpload::new(1, 256, 1, 2, 8, 8, Arc::from(vec![0f32; 256]))
+            .with_color_space(HdrColorSpace::Rec2020Linear)
+            .with_transfer(HdrTransfer::Hlg)
+            .with_reference(HdrReference::SdrGainMapBase)
+            .with_sdr_grade_clamp(true);
+        let meta = HdrMeta::from_hdr_tile(&tile);
+        assert_eq!(meta.color_space, 2);
+        assert_eq!(meta.transfer, 3);
+        assert_eq!(meta.reference, 2);
+        assert_eq!(meta.grade_clamp, 1);
+        let default = HdrMeta::default();
+        assert_eq!((default.color_space, default.transfer, default.reference, default.grade_clamp), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn recommended_upload_budget_follows_canvas_megapixels() {
+        // Logical size at scale 1.0: 1000x800 = 0.8 MP -> 16 MiB.
+        assert_eq!(recommend_upload_budget(1000, 800, 1.0), SDR_UPLOAD_BUDGET_TIERS[0]);
+        // 1920x1080 = 2.07 MP -> 16 MiB; at scale 1.5 = 4.66 MP -> 32 MiB.
+        assert_eq!(recommend_upload_budget(1920, 1080, 1.0), SDR_UPLOAD_BUDGET_TIERS[0]);
+        assert_eq!(recommend_upload_budget(1920, 1080, 1.5), SDR_UPLOAD_BUDGET_TIERS[1]);
+        // 1920x1080 at 2.0 = 8.29 MP -> 32 MiB.
+        assert_eq!(recommend_upload_budget(1920, 1080, 2.0), SDR_UPLOAD_BUDGET_TIERS[1]);
+        // 2560x1440 at 2.0 = 14.75 MP -> 32 MiB; 3840x2160 at 2.0 = 33.2 MP -> 64 MiB.
+        assert_eq!(recommend_upload_budget(2560, 1440, 2.0), SDR_UPLOAD_BUDGET_TIERS[1]);
+        assert_eq!(recommend_upload_budget(3840, 2160, 2.0), SDR_UPLOAD_BUDGET_TIERS[2]);
+        // Bad scale / zero size fall back to the default tier.
+        assert_eq!(recommend_upload_budget(1920, 1080, f32::NAN), SDR_UPLOAD_BUDGET_TIERS[0]);
+        assert_eq!(recommend_upload_budget(1920, 1080, 0.0), SDR_UPLOAD_BUDGET_TIERS[0]);
+        assert_eq!(recommend_upload_budget(0, 0, 2.0), SDR_UPLOAD_BUDGET_TIERS[0]);
+        // Every answer is one of the tiers.
+        for (w, h, s) in [(640, 480, 1.0), (800, 600, 2.0), (1920, 1080, 3.0), (7680, 4320, 2.0)] {
+            assert!(SDR_UPLOAD_BUDGET_TIERS.contains(&recommend_upload_budget(w, h, s)));
+        }
+    }
+
+    #[test]
+    fn upload_budget_is_clamped_to_at_least_one_byte() {
+        assert_eq!(sanitize_upload_budget(0), 1);
+        assert_eq!(sanitize_upload_budget(1), 1);
+        assert_eq!(sanitize_upload_budget(32 << 20), 32 << 20);
+    }
+
+    #[test]
+    fn transition_snapshot_dimensions_preserve_aspect_within_cap() {
+        // Already within the cap: unchanged.
+        assert_eq!(snapshot_dimensions([640, 400], 4096), [640, 400]);
+        assert_eq!(snapshot_dimensions([4096, 4096], 4096), [4096, 4096]);
+        // Landscape 10000x5000 -> 4096x2048.
+        assert_eq!(snapshot_dimensions([10000, 5000], 4096), [4096, 2048]);
+        // Portrait 5000x10000 -> 2048x4096.
+        assert_eq!(snapshot_dimensions([5000, 10000], 4096), [2048, 4096]);
+        // Extreme strip keeps at least one pixel on the short side.
+        assert_eq!(snapshot_dimensions([100000, 1], 4096), [4096, 1]);
+        // Degenerate input never yields a zero dimension.
+        assert_eq!(snapshot_dimensions([0, 0], 4096), [1, 1]);
+        assert_eq!(snapshot_dimensions([10, 10], 0), [1, 1]);
+        // Aspect ratio is preserved within rounding.
+        let [sw, sh] = snapshot_dimensions([8001, 4500], 2048);
+        assert!(sw <= 2048 && sh <= 2048 && sw == 2048);
+        assert!((sw as f64 / sh as f64 - 8001.0 / 4500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn snapshot_quad_maps_logical_pixels_to_ndc() {
+        // Full extent: the whole snapshot.
+        let full = snapshot_quad([0, 0, 800, 600], [800, 600]).unwrap();
+        assert_eq!(full[0], [-1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(full[1], [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(full[2], [1.0, -1.0, 1.0, 1.0]);
+        assert_eq!(full[3], [-1.0, -1.0, 0.0, 1.0]);
+        // Top-right quadrant.
+        let q = snapshot_quad([400, 0, 800, 300], [800, 600]).unwrap();
+        assert_eq!(q[0], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(q[2], [1.0, 0.0, 1.0, 1.0]);
+        // Degenerate rectangles are skipped.
+        assert!(snapshot_quad([0, 0, 0, 10], [800, 600]).is_none());
+        assert!(snapshot_quad([0, 0, 10, 10], [0, 600]).is_none());
+    }
+
+    #[test]
+    fn tiles_extent_and_tile_rects_use_tile_metadata() {
+        let key = |col, row| TileKey { id: 5, tile_size: 512, col, row };
+        // 6x4 grid of 512 tiles over 2600x1800: last column 40 px wide, last row 264 px tall.
+        let extent = tiles_extent([
+            (512, 0, 0, 512, 512),
+            (512, 5, 0, 40, 512),
+            (512, 0, 3, 512, 264),
+            (512, 5, 3, 40, 264),
+        ]);
+        assert_eq!(extent, Some([5 * 512 + 40, 3 * 512 + 264]));
+        assert_eq!(tiles_extent(std::iter::empty()), None);
+        // Overflowing coordinates are rejected rather than wrapping.
+        assert_eq!(tiles_extent([(u32::MAX, 2, 0, 256, 256)]), None);
+
+        // Tile rects clamp to the logical extent and the tile's own size.
+        assert_eq!(tile_rect_in_logical([2600, 1800], &key(0, 0), 512, 512), Some([0, 0, 512, 512]));
+        assert_eq!(tile_rect_in_logical([2600, 1800], &key(5, 0), 40, 512), Some([2560, 0, 2600, 512]));
+        assert_eq!(tile_rect_in_logical([2600, 1800], &key(5, 3), 40, 264), Some([2560, 1536, 2600, 1800]));
+        // A tile larger than the remaining extent is clipped.
+        assert_eq!(tile_rect_in_logical([1000, 600], &key(1, 1), 512, 512), Some([512, 512, 1000, 600]));
+        assert_eq!(tile_rect_in_logical([1000, 600], &key(2, 0), 512, 512), None);
+        assert_eq!(tile_rect_in_logical([1000, 600], &key(0, 2), 512, 512), None);
+    }}
