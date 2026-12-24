@@ -21,7 +21,6 @@ pub mod viewing;
 
 use nsh_core::prelude::*;
 use siv_ui::prelude::*;
-use siv_ui::theme::tokens;
 
 use crate::i18n::tr;
 use crate::state::AppState;
@@ -125,13 +124,15 @@ impl AppState {
     }
 }
 
-/// A small inline "this control is not wired to a backend yet" note, used by
-/// the music / wallpaper / association / metadata seams.
-pub(crate) fn seam_note(key: &'static str, state: AppState) -> impl IntoElement + 'static {
-    let s = state.clone();
-    view()
-        .p_2()
-        .rounded(px(tokens().radius_sm))
-        .bg(move || tokens().muted)
-        .child(caption(move || tr(&s.locale, key)))
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finished_tabs_do_not_show_the_stale_seam_note() {
+        // Metadata, audio, wallpaper, print, file ops and associations are wired
+        // to siv-extras; the Language / About tabs must not claim they are seams.
+        for source in [include_str!("language.rs"), include_str!("about.rs")] {
+            assert!(!source.contains("seam_note"));
+            assert!(!source.contains("meta.seam_generic"));
+        }
+    }
 }

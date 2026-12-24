@@ -1001,6 +1001,29 @@ mod tests {
     }
 
     #[test]
+    fn live_runtime_map_covers_every_default_binding() {
+        // The key handler uses the map built from the persisted hotkey model
+        // (plus the music chords), not DEFAULT_BINDINGS directly: every default
+        // README chord must survive that bridge with the same action.
+        let map = default_runtime_map();
+        let ctrl_q = KeyChord::key(MOD_CTRL, Key::Char('q'));
+        for (chord, action) in DEFAULT_BINDINGS {
+            // On Windows the upstream hotkey model omits Quit (Alt+F4 closes the
+            // window); on_key_event keeps an explicit Ctrl+Q fallback instead.
+            if cfg!(target_os = "windows") && *chord == ctrl_q && *action == AppAction::Quit {
+                assert_eq!(map.get(chord), None);
+                continue;
+            }
+            assert_eq!(
+                map.get(chord),
+                Some(action),
+                "live hotkey map lost the default binding {chord} -> {}",
+                action.name()
+            );
+        }
+    }
+
+    #[test]
     fn runtime_map_maps_shift_delete_to_permanent_delete() {
         let map = default_runtime_map();
         assert_eq!(map.get(&KeyChord::key(MOD_NONE, Key::Delete)), Some(&AppAction::Delete));

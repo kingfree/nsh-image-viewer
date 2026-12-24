@@ -49,7 +49,7 @@ pub fn hud_overlay(state: &AppState) -> impl IntoElement + 'static {
                         move || dur_ms.get() as f64 / 1000.0,
                         move || playing.get(),
                         move |seconds| s_seek.send_audio(AudioCommand::Seek(seconds)),
-                        move || s_prev.send_audio(AudioCommand::PrevFile),
+                        move || s_prev.send_audio(AudioCommand::PrevSmart),
                         move || s_rewind.audio_step(-STEP_SECONDS),
                         move || s_toggle.send_audio(AudioCommand::TogglePlayPause),
                         move || s_forward.audio_step(STEP_SECONDS),

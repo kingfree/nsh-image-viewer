@@ -339,6 +339,18 @@ impl AppState {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
         let path_changed = set_changed(&self.file_path, path_str.clone());
+        if path_changed && self.settings.with_untracked(|doc| doc.resume_last_image) {
+            // "Resume viewing": remember the image now on screen so a later
+            // quit / crash resumes from it (upstream saves on exit; here the
+            // debounced saver already writes it while browsing).
+            let changed = {
+                let mut last = self.last_viewed_image.borrow_mut();
+                remember_viewed_image(true, path_str.as_deref(), &mut last)
+            };
+            if changed {
+                self.queue_save_settings();
+            }
+        }
         if let Some(size) = snap.file_size {
             set_changed(&self.file_size, Some(size));
         } else if path_changed {
@@ -682,6 +694,26 @@ impl AppState {
     }
 }
 
+/// Keeps `last_viewed_image` on the image currently shown when resume-on-startup
+/// is enabled. Returns true when the stored path changed.
+pub fn remember_viewed_image(
+    resume_enabled: bool,
+    current: Option<&str>,
+    stored: &mut Option<PathBuf>,
+) -> bool {
+    if !resume_enabled {
+        return false;
+    }
+    let Some(current) = current.map(Path::new) else {
+        return false;
+    };
+    if stored.as_deref() == Some(current) {
+        return false;
+    }
+    *stored = Some(current.to_path_buf());
+    true
+}
+
 /// Writes a signal only when its value differs (keeps reactive re-renders
 /// down while the viewer pumps).
 fn set_changed<T: Clone + PartialEq + 'static>(signal: &nsh_core::element::Signal<T>, value: T) -> bool {
@@ -709,5 +741,22 @@ mod tests {
     fn viewer_scale_mode_maps_to_osd_scale_mode() {
         assert_eq!(osd_scale_mode(ViewerScaleMode::FitToWindow), ScaleMode::Fit);
         assert_eq!(osd_scale_mode(ViewerScaleMode::OriginalSize), ScaleMode::OneToOne);
+    }
+
+    #[test]
+    fn remember_viewed_image_tracks_the_current_file_only_when_resume_is_on() {
+        let mut stored = None;
+        // Off: nothing is recorded.
+        assert!(!remember_viewed_image(false, Some("C:/photos/1.png"), &mut stored));
+        assert_eq!(stored, None);
+        // On: the viewed image is recorded, unchanged values are not rewritten.
+        assert!(remember_viewed_image(true, Some("C:/photos/1.png"), &mut stored));
+        assert_eq!(stored.as_deref(), Some(Path::new("C:/photos/1.png")));
+        assert!(!remember_viewed_image(true, Some("C:/photos/1.png"), &mut stored));
+        // Navigation to another image updates it; no image keeps the last one.
+        assert!(remember_viewed_image(true, Some("C:/photos/2.jpg"), &mut stored));
+        assert_eq!(stored.as_deref(), Some(Path::new("C:/photos/2.jpg")));
+        assert!(!remember_viewed_image(true, None, &mut stored));
+        assert_eq!(stored.as_deref(), Some(Path::new("C:/photos/2.jpg")));
     }
 }

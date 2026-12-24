@@ -8,7 +8,6 @@ use siv_ui::prelude::*;
 use siv_ui::theme::tokens;
 
 use crate::i18n::tr;
-use crate::settings_ui::seam_note;
 use crate::state::AppState;
 
 /// Upstream project page.
@@ -99,5 +98,4 @@ pub fn about_tab(state: AppState) -> impl IntoElement + 'static {
                 .child(muted(move || tr(&s_upstream.locale, "about.upstream")).text_sm())
                 .child(caption(move || tr(&s_upstream.locale, "about.nsh_note"))),
         ))
-        .child(seam_note("meta.seam_generic", state))
 }

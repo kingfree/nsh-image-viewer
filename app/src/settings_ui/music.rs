@@ -133,7 +133,7 @@ pub fn music_tab(state: AppState) -> impl IntoElement + 'static {
                             move || tr(&s_prev.locale, "music.prev_file"),
                             ButtonVariant::Ghost,
                             ControlSize::Small,
-                            move || s_prev.send_audio(AudioCommand::PrevFile),
+                            move || s_prev.send_audio(AudioCommand::PrevSmart),
                         ))
                         .child(icon_button(
                             "◀◀",
