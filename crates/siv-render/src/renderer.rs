@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The canvas `GpuRenderer`: drains [`RenderCmd`]s, uploads SDR textures on
-//! the render thread, and draws the image quad into `GpuFrame::target()`.
+//! The canvas `GpuRenderer`: drains [`RenderCmd`]s, uploads SDR textures and
+//! tiles on the render thread, and draws the image (or its visible tiles)
+//! into `GpuFrame::target()`.
 //!
 //! Everything wgpu-side lives in [`GpuState`], rebuilt in `prepare` whenever
 //! NSH opens a device (each window has its own device, and a surface's device
@@ -17,8 +18,10 @@ use nsh_core::JsonValue;
 use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, wgpu};
 use serde_json::json;
 
-use crate::bridge::{CanvasBridge, FilterMode, ImageId, ImageUpload, RenderCmd, Scene};
-use crate::geometry::{self, QUAD_INDICES, Vec2};
+use crate::bridge::{
+    CanvasBridge, FilterMode, ImageId, ImageUpload, RenderCmd, Scene, TileUpload,
+};
+use crate::geometry::{self, PlaneLayout, QUAD_INDICES, Vec2};
 
 /// Per-frame `queue.write_texture` budgets, mirroring upstream's 16/32/64 MiB
 /// upload tiers (see `src/tile_cache.rs` / `src/hdr/renderer/upload.rs`). The
@@ -29,10 +32,38 @@ pub const SDR_UPLOAD_BUDGET_TIERS: [usize; 3] = [16 << 20, 32 << 20, 64 << 20];
 /// Default per-frame upload budget (16 MiB).
 pub const DEFAULT_UPLOAD_BUDGET: usize = SDR_UPLOAD_BUDGET_TIERS[0];
 
+/// Default GPU memory budget for resident tiles (least-recently-used tiles
+/// are evicted above it, never tiles used by the current frame).
+pub const DEFAULT_TILE_BUDGET_BYTES: usize = 256 << 20;
+
 /// Default canvas clear colour (sRGB-encoded), a neutral dark grey.
 pub const DEFAULT_BACKGROUND: [f32; 4] = [0.09, 0.09, 0.11, 1.0];
 
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Which texture an upload job fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadTarget {
+    Image { id: ImageId },
+    Tile { key: TileKey },
+}
+
+/// A tile in the GPU tile cache. `tile_size` is the grid pitch in image
+/// pixels, `(col, row)` the tile's place in that grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TileKey {
+    id: ImageId,
+    tile_size: u32,
+    col: u32,
+    row: u32,
+}
+
+/// An upload the renderer refused.
+struct RejectedUpload {
+    id: ImageId,
+    reason: &'static str,
+    tile: Option<[u32; 2]>,
+}
 
 /// The image canvas renderer (one per GPU view; rebuilt whenever NSH opens a
 /// new device, so every GPU resource is created in `prepare`).
@@ -44,10 +75,12 @@ pub struct CanvasRenderer {
     // ---- CPU-side state (device independent) ----
     background: [f32; 4],
     scene: Scene,
-    /// Images waiting to be uploaded (or partially uploaded) in row bands.
+    /// Images / tiles waiting to be uploaded (or partially uploaded) in row bands.
     pending_uploads: VecDeque<UploadJob>,
     /// Per-frame upload byte budget.
     upload_budget: usize,
+    /// GPU memory budget for resident tiles.
+    tile_budget_bytes: usize,
     /// Counts rendered frames (including the first).
     frame_index: u64,
     /// `renderer_ready` has been emitted for the current device.
@@ -68,6 +101,7 @@ impl CanvasRenderer {
             scene: Scene::default(),
             pending_uploads: VecDeque::new(),
             upload_budget: DEFAULT_UPLOAD_BUDGET,
+            tile_budget_bytes: DEFAULT_TILE_BUDGET_BYTES,
             frame_index: 0,
             ready: false,
             warned_format: None,
@@ -82,6 +116,12 @@ impl CanvasRenderer {
         self
     }
 
+    /// Override the GPU memory budget for resident tiles.
+    pub fn with_tile_budget(mut self, bytes: usize) -> Self {
+        self.tile_budget_bytes = bytes;
+        self
+    }
+
     /// The bridge this renderer drains.
     pub fn bridge(&self) -> &CanvasBridge {
         &self.bridge
@@ -91,7 +131,6 @@ impl CanvasRenderer {
     pub fn request_redraw(&self) {
         self.bridge.wake();
     }
-
 }
 
 /// Process drained commands against the CPU state and the GPU registry;
@@ -103,7 +142,7 @@ fn apply_commands(
     scene: &mut Scene,
     pending_uploads: &mut VecDeque<UploadJob>,
     gpu: &mut GpuState,
-    rejected: &mut Vec<(ImageId, &'static str)>,
+    rejected: &mut Vec<RejectedUpload>,
 ) {
     for cmd in cmds {
         match cmd {
@@ -120,22 +159,72 @@ fn apply_commands(
             RenderCmd::UploadImage(upload) => {
                 match validate_upload(&upload, gpu.max_texture_side) {
                     Ok(()) => {
+                        let target = UploadTarget::Image { id: upload.id };
                         // A newer upload for the same id supersedes any
                         // queued one; the old GPU texture (if any) stays
                         // drawn until the new upload completes.
-                        pending_uploads.retain(|job| job.id != upload.id);
-                        pending_uploads.push_back(UploadJob::new(upload));
+                        pending_uploads.retain(|job| job.target != target);
+                        pending_uploads.push_back(UploadJob::new(
+                            target,
+                            upload.width,
+                            upload.height,
+                            upload.pixels,
+                        ));
                     }
-                    Err(reason) => rejected.push((upload.id, reason)),
+                    Err(reason) => rejected.push(RejectedUpload {
+                        id: upload.id,
+                        reason,
+                        tile: None,
+                    }),
+                }
+            }
+            RenderCmd::UploadTile(tile) => {
+                match validate_tile(&tile, gpu.max_texture_side) {
+                    Ok(()) => {
+                        let key = TileKey {
+                            id: tile.id,
+                            tile_size: tile.tile_size,
+                            col: tile.col,
+                            row: tile.row,
+                        };
+                        let target = UploadTarget::Tile { key };
+                        // A new grid pitch for an image invalidates tiles of
+                        // other pitches (resident and queued).
+                        gpu.retain_tiles(|k| !(k.id == tile.id && k.tile_size != tile.tile_size));
+                        pending_uploads.retain(|job| match job.target {
+                            UploadTarget::Tile { key: queued } => {
+                                queued != key
+                                    && !(queued.id == tile.id
+                                        && queued.tile_size != tile.tile_size)
+                            }
+                            UploadTarget::Image { .. } => true,
+                        });
+                        pending_uploads.push_back(UploadJob::new(
+                            target,
+                            tile.width,
+                            tile.height,
+                            tile.pixels,
+                        ));
+                    }
+                    Err(reason) => rejected.push(RejectedUpload {
+                        id: tile.id,
+                        reason,
+                        tile: Some([tile.col, tile.row]),
+                    }),
                 }
             }
             RenderCmd::DropImage(id) => {
-                pending_uploads.retain(|job| job.id != id);
+                pending_uploads.retain(|job| match job.target {
+                    UploadTarget::Image { id: queued } => queued != id,
+                    UploadTarget::Tile { key } => key.id != id,
+                });
                 gpu.images.remove(&id);
+                gpu.retain_tiles(|k| k.id != id);
             }
             RenderCmd::ClearImages => {
                 pending_uploads.clear();
                 gpu.images.clear();
+                gpu.retain_tiles(|_| false);
             }
         }
     }
@@ -143,7 +232,7 @@ fn apply_commands(
 
 impl GpuRenderer for CanvasRenderer {
     fn prepare(&mut self, cx: &GpuContext<'_>) {
-        self.gpu = Some(GpuState::new(cx.device()));
+        self.gpu = Some(GpuState::new(cx.device(), self.tile_budget_bytes));
         // Whatever was uploaded before belonged to the previous device (or
         // this is a fresh renderer): the engine must resend its state.
         self.ready = false;
@@ -168,17 +257,18 @@ impl GpuRenderer for CanvasRenderer {
         let scale = frame.scale();
         let format = frame.format();
         self.frame_index = self.frame_index.wrapping_add(1);
+        let frame_index = self.frame_index;
 
         // Lazily build GPU state if `prepare` never ran (defensive only:
         // NSH always calls `prepare` before the first frame).
         if self.gpu.is_none() {
-            self.gpu = Some(GpuState::new(frame.device()));
+            self.gpu = Some(GpuState::new(frame.device(), self.tile_budget_bytes));
             self.ready = false;
         }
 
         // ---- 1. Drain commands ----
         let cmds = self.bridge.take_pending();
-        let mut rejected: Vec<(ImageId, &'static str)> = Vec::new();
+        let mut rejected: Vec<RejectedUpload> = Vec::new();
         let gpu = self.gpu.as_mut().expect("GPU state initialised above");
         gpu.ensure_pipeline(frame.device(), format);
         apply_commands(
@@ -190,7 +280,7 @@ impl GpuRenderer for CanvasRenderer {
             &mut rejected,
         );
 
-        // ---- 2. Upload pending images within this frame's byte budget ----
+        // ---- 2. Upload pending images / tiles within this frame's budget ----
         let budget = self.upload_budget.max(1);
         let upload_stats = drain_uploads(
             gpu,
@@ -198,6 +288,7 @@ impl GpuRenderer for CanvasRenderer {
             frame.device(),
             frame.queue(),
             budget,
+            frame_index,
         );
         let pending_uploads = self.pending_uploads.len();
         let pending_upload_bytes: usize = self
@@ -206,46 +297,54 @@ impl GpuRenderer for CanvasRenderer {
             .map(|job| (job.height - job.next_row) as usize * job.width as usize * 4)
             .sum();
 
-        // ---- 3. Compute the image quad ----
+        // ---- 3. Plan the quads (full texture and/or visible tiles) ----
         let canvas_px = Vec2::new(width as f32, height as f32);
-        let filter_index = filter_index(self.scene.filter);
-        let scene_image = self.scene.image;
-        let mut drawn = false;
-        {
-            let gpu = self.gpu.as_ref().expect("GPU state present");
-            if let Some(id) = scene_image
-                && let Some(image) = gpu.images.get(&id)
-                && let Some(layout) = geometry::compute_plane_layout(
-                    Vec2::new(image.width as f32, image.height as f32),
-                    self.scene.rotation,
-                    self.scene.scale_mode,
-                    self.scene.zoom,
-                    self.scene.pan,
-                    canvas_px,
-                    scale,
-                )
-                && let Some(verts) = geometry::quad_vertices(&layout, canvas_px)
+        let planned = plan_quads(
+            self.gpu.as_ref().expect("GPU state present"),
+            &self.scene,
+            canvas_px,
+            scale,
+        );
+
+        // ---- 4. Mark used tiles, evict stale ones, write vertices ----
+        let drawn = !planned.is_empty();
+        let tiles_drawn = planned
+            .iter()
+            .filter(|q| matches!(q.bind, BindRef::Tile(_)))
+            .count();
+        if drawn {
             {
-                // Queue write lands before the frame's command buffer.
+                let gpu = self.gpu.as_mut().expect("GPU state present");
+                for quad in &planned {
+                    if let BindRef::Tile(key) = quad.bind
+                        && let Some(tile) = gpu.tiles.get_mut(&key)
+                    {
+                        tile.last_used_frame = frame_index;
+                    }
+                }
+                gpu.evict_tiles(frame_index);
+                gpu.ensure_vertex_capacity(frame.device(), planned.len() as u32);
+                let mut verts: Vec<[f32; 4]> = Vec::with_capacity(planned.len() * 4);
+                for quad in &planned {
+                    verts.extend_from_slice(&quad.verts);
+                }
                 frame
                     .queue()
-                    .write_buffer(&gpu.vertex_buf, 0, bytemuck::bytes_of(&verts));
-                drawn = true;
+                    .write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&verts));
             }
         }
 
-        // ---- 4. Clear + draw into the frame target ----
+        // ---- 5. Clear + draw into the frame target ----
         let target = frame.target().clone();
         let bg = self.background;
+        let filter_index = filter_index(self.scene.filter);
         let pipeline_ready = self
             .gpu
             .as_ref()
             .is_some_and(|gpu| gpu.pipelines.contains_key(&format));
         if !pipeline_ready && self.warned_format != Some(format) {
             self.warned_format = Some(format);
-            log::warn!(
-                "siv-render: unsupported target format {format:?}; clearing only"
-            );
+            log::warn!("siv-render: unsupported target format {format:?}; clearing only");
         }
         {
             let gpu = self.gpu.as_ref().expect("GPU state present");
@@ -270,20 +369,27 @@ impl GpuRenderer for CanvasRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if drawn
-                && let Some(pipeline) = gpu.pipelines.get(&format)
-                && let Some(id) = scene_image
-                && let Some(image) = gpu.images.get(&id)
-            {
+            if drawn && let Some(pipeline) = gpu.pipelines.get(&format) {
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &image.bind_groups[filter_index], &[]);
                 pass.set_vertex_buffer(0, gpu.vertex_buf.slice(..));
                 pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..QUAD_INDICES.len() as u32, 0, 0..1);
+                for (i, quad) in planned.iter().enumerate() {
+                    let bind = match quad.bind {
+                        BindRef::Full(id) => gpu.images.get(&id).map(|img| &img.bind_groups[filter_index]),
+                        BindRef::Tile(key) => gpu
+                            .tiles
+                            .get(&key)
+                            .map(|tile| &tile.image.bind_groups[filter_index]),
+                    };
+                    if let Some(bind) = bind {
+                        pass.set_bind_group(0, bind, &[]);
+                        pass.draw_indexed(0..QUAD_INDICES.len() as u32, (i as i32) * 4, 0..1);
+                    }
+                }
             }
         }
 
-        // ---- 5. Events ----
+        // ---- 6. Events ----
         let format_label = format!("{format:?}");
         if !self.ready {
             self.ready = true;
@@ -299,34 +405,59 @@ impl GpuRenderer for CanvasRenderer {
                 }),
             );
         }
-        for &(id, reason) in &rejected {
-            frame.emit("upload_rejected", json!({ "image": id, "reason": reason }));
+        for rejected_upload in &rejected {
+            let mut data = json!({
+                "image": rejected_upload.id,
+                "reason": rejected_upload.reason,
+            });
+            if let Some(tile) = rejected_upload.tile {
+                data["tile"] = json!([tile[0], tile[1]]);
+            }
+            frame.emit("upload_rejected", data);
         }
         {
             let gpu = self.gpu.as_ref().expect("GPU state present");
-            for &id in &upload_stats.completed {
-                if let Some(image) = gpu.images.get(&id) {
-                    frame.emit(
-                        "image_uploaded",
-                        json!({ "image": id, "width": image.width, "height": image.height }),
-                    );
+            for completed in &upload_stats.completed {
+                match *completed {
+                    UploadTarget::Image { id } => {
+                        if let Some(image) = gpu.images.get(&id) {
+                            frame.emit(
+                                "image_uploaded",
+                                json!({ "image": id, "width": image.width, "height": image.height }),
+                            );
+                        }
+                    }
+                    UploadTarget::Tile { key } => {
+                        if let Some(tile) = gpu.tiles.get(&key) {
+                            frame.emit(
+                                "tile_uploaded",
+                                json!({
+                                    "image": key.id,
+                                    "tile_size": key.tile_size,
+                                    "col": key.col,
+                                    "row": key.row,
+                                    "width": tile.image.width,
+                                    "height": tile.image.height,
+                                }),
+                            );
+                        }
+                    }
                 }
             }
         }
-        let image_json = match scene_image {
+        let image_json = match self.scene.image {
             Some(id) => json!(id),
             None => JsonValue::Null,
         };
-        let drawn_image = drawn
-            && scene_image.is_some_and(|id| {
-                self.gpu
-                    .as_ref()
-                    .is_some_and(|gpu| gpu.images.contains_key(&id))
-            });
+        let drawn_image = drawn && pipeline_ready;
+        let (tiles_resident, tile_bytes) = {
+            let gpu = self.gpu.as_ref().expect("GPU state present");
+            (gpu.tiles.len(), gpu.tile_bytes)
+        };
         frame.emit(
             "frame_stats",
             json!({
-                "frame": self.frame_index,
+                "frame": frame_index,
                 "renderer": self.instance_id,
                 "width": width,
                 "height": height,
@@ -334,18 +465,22 @@ impl GpuRenderer for CanvasRenderer {
                 "format": format_label,
                 "image": image_json,
                 "drawn": drawn_image,
-                "uploads": upload_stats.completed.len(),
+                "uploads": upload_stats.images_completed,
+                "tiles_uploaded": upload_stats.tiles_completed,
                 "upload_chunks": upload_stats.chunks,
                 "upload_bytes": upload_stats.bytes as u64,
                 "pending_uploads": pending_uploads,
                 "pending_upload_bytes": pending_upload_bytes as u64,
+                "tiles_drawn": tiles_drawn,
+                "tiles_resident": tiles_resident,
+                "tile_bytes": tile_bytes as u64,
                 "zoom": self.scene.zoom,
                 "rotation": self.scene.rotation,
                 "animating": false,
             }),
         );
 
-        // ---- 6. More bands to upload: ask for another frame ----
+        // ---- 7. More bands to upload: ask for another frame ----
         if pending_uploads > 0 {
             self.bridge.wake();
         }
@@ -364,6 +499,9 @@ fn sanitize_scene(scene: Scene) -> Scene {
     let scale_mode = scene.scale_mode;
     let image = scene.image;
     let filter = scene.filter;
+    let source_size = scene
+        .source_size
+        .filter(|size| size[0] > 0 && size[1] > 0);
     Scene {
         image,
         scale_mode,
@@ -378,6 +516,7 @@ fn sanitize_scene(scene: Scene) -> Scene {
         ],
         rotation: scene.rotation % 4,
         filter,
+        source_size,
     }
 }
 
@@ -397,11 +536,152 @@ fn validate_upload(upload: &ImageUpload, max_texture_side: u32) -> Result<(), &'
     Ok(())
 }
 
+fn validate_tile(tile: &TileUpload, max_texture_side: u32) -> Result<(), &'static str> {
+    if tile.width == 0 || tile.height == 0 || tile.tile_size == 0 {
+        return Err("empty");
+    }
+    let expected = (tile.width as usize)
+        .checked_mul(tile.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(tile.pixels.len()) {
+        return Err("size_mismatch");
+    }
+    if tile.width > tile.tile_size || tile.height > tile.tile_size {
+        return Err("size_mismatch");
+    }
+    if tile.width > max_texture_side || tile.height > max_texture_side {
+        return Err("too_large");
+    }
+    if tile.col.checked_mul(tile.tile_size).is_none()
+        || tile.row.checked_mul(tile.tile_size).is_none()
+    {
+        return Err("too_large");
+    }
+    Ok(())
+}
+
 fn filter_index(filter: FilterMode) -> usize {
     match filter {
         FilterMode::Linear => 0,
         FilterMode::Nearest => 1,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Quad planning (full texture + visible tiles)
+// ---------------------------------------------------------------------------
+
+enum BindRef {
+    Full(ImageId),
+    Tile(TileKey),
+}
+
+struct PlannedQuad {
+    bind: BindRef,
+    verts: [[f32; 4]; 4],
+}
+
+/// Full source size for layout: the scene's `source_size` override, else the
+/// full texture's dimensions, else the extent covered by resident tiles.
+fn source_size_for(gpu: &GpuState, scene: &Scene, id: ImageId) -> Option<[u32; 2]> {
+    if let Some(size) = scene.source_size {
+        return Some(size);
+    }
+    if let Some(image) = gpu.images.get(&id) {
+        return Some([image.width, image.height]);
+    }
+    let mut acc: Option<[u32; 2]> = None;
+    for key in gpu.tiles.keys().filter(|k| k.id == id) {
+        let Some(tile) = gpu.tiles.get(key) else {
+            continue;
+        };
+        let x = key.col.saturating_mul(key.tile_size).saturating_add(tile.image.width);
+        let y = key.row.saturating_mul(key.tile_size).saturating_add(tile.image.height);
+        acc = Some(match acc {
+            Some(prev) => [prev[0].max(x), prev[1].max(y)],
+            None => [x, y],
+        });
+    }
+    acc
+}
+
+/// Plan every quad to draw for `scene`: the full texture (if resident) as the
+/// base, then the visible tiles of the image (if any) on top, in grid order.
+fn plan_quads(
+    gpu: &GpuState,
+    scene: &Scene,
+    canvas_px: Vec2,
+    scale: f32,
+) -> Vec<PlannedQuad> {
+    let mut planned = Vec::new();
+    let Some(id) = scene.image else {
+        return planned;
+    };
+    let Some([iw, ih]) = source_size_for(gpu, scene, id) else {
+        return planned;
+    };
+    let Some(layout): Option<PlaneLayout> = geometry::compute_plane_layout(
+        Vec2::new(iw as f32, ih as f32),
+        scene.rotation,
+        scene.scale_mode,
+        scene.zoom,
+        scene.pan,
+        canvas_px,
+        scale,
+    ) else {
+        return planned;
+    };
+
+    let full = gpu.images.get(&id);
+    if let Some(image) = full
+        && let Some(verts) = geometry::quad_vertices(&layout, canvas_px)
+    {
+        let _ = image;
+        planned.push(PlannedQuad {
+            bind: BindRef::Full(id),
+            verts,
+        });
+    }
+
+    // Tiles are used when the scene declares a source size (tiled images,
+    // optionally with a full preview underneath) or when there is no full
+    // texture at all.
+    let use_tiles = scene.source_size.is_some() || full.is_none();
+    if use_tiles {
+        let mut keys: Vec<TileKey> = gpu.tiles.keys().copied().filter(|k| k.id == id).collect();
+        keys.sort_unstable_by_key(|k| (k.row, k.col, k.tile_size));
+        for key in keys {
+            let Some(tile) = gpu.tiles.get(&key) else {
+                continue;
+            };
+            let Some(grid_rect) = geometry::tile_pixel_rect([iw, ih], key.tile_size, key.col, key.row)
+            else {
+                continue;
+            };
+            // Anchor the tile at its grid cell, clipped to the image bounds
+            // and to what was actually uploaded.
+            let x0 = grid_rect[0];
+            let y0 = grid_rect[1];
+            let x1 = x0.saturating_add(tile.image.width).min(iw);
+            let y1 = y0.saturating_add(tile.image.height).min(ih);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let Some((verts, aabb)) =
+                geometry::tile_quad_vertices(&layout, [x0, y0, x1, y1], canvas_px)
+            else {
+                continue;
+            };
+            if aabb[2] <= 0.0 || aabb[0] >= canvas_px.x || aabb[3] <= 0.0 || aabb[1] >= canvas_px.y {
+                continue;
+            }
+            planned.push(PlannedQuad {
+                bind: BindRef::Tile(key),
+                verts,
+            });
+        }
+    }
+    planned
 }
 
 // ---------------------------------------------------------------------------
@@ -417,8 +697,15 @@ struct GpuState {
     /// `[0]` = linear, `[1]` = nearest.
     samplers: [wgpu::Sampler; 2],
     vertex_buf: wgpu::Buffer,
+    /// Quad capacity of `vertex_buf` (4 vertices per quad).
+    vertex_capacity_quads: u32,
     index_buf: wgpu::Buffer,
+    /// Full textures (non-tiled images, and previews for tiled ones).
     images: HashMap<ImageId, GpuImage>,
+    /// Tiles of tiled images.
+    tiles: HashMap<TileKey, GpuTile>,
+    tile_bytes: usize,
+    tile_budget_bytes: usize,
     max_texture_side: u32,
 }
 
@@ -431,34 +718,44 @@ struct GpuImage {
     bind_groups: [wgpu::BindGroup; 2],
 }
 
+impl GpuImage {
+    fn bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+}
+
+struct GpuTile {
+    image: GpuImage,
+    last_used_frame: u64,
+}
+
 impl GpuState {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, tile_budget_bytes: usize) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("siv-canvas-sdr"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("sdr.wgsl"))),
         });
-        let bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("siv-canvas-sdr"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("siv-canvas-sdr"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("siv-canvas-sdr"),
             bind_group_layouts: &[Some(&bind_group_layout)],
@@ -491,9 +788,12 @@ impl GpuState {
             sampler("siv-canvas-nearest", wgpu::FilterMode::Nearest),
         ];
 
+        const INITIAL_QUAD_CAPACITY: u32 = 16;
         let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("siv-canvas-quad-vertices"),
-            size: (4 * std::mem::size_of::<[f32; 4]>()) as u64,
+            size: u64::from(INITIAL_QUAD_CAPACITY)
+                * 4
+                * std::mem::size_of::<[f32; 4]>() as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -519,9 +819,60 @@ impl GpuState {
             pipelines,
             samplers,
             vertex_buf,
+            vertex_capacity_quads: INITIAL_QUAD_CAPACITY,
             index_buf,
             images: HashMap::new(),
+            tiles: HashMap::new(),
+            tile_bytes: 0,
+            tile_budget_bytes,
             max_texture_side: device.limits().max_texture_dimension_2d,
+        }
+    }
+
+    fn ensure_vertex_capacity(&mut self, device: &wgpu::Device, quads: u32) {
+        if quads <= self.vertex_capacity_quads {
+            return;
+        }
+        let mut capacity = self.vertex_capacity_quads.max(16);
+        while capacity < quads {
+            capacity = capacity.saturating_mul(2);
+        }
+        self.vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("siv-canvas-quad-vertices"),
+            size: u64::from(capacity) * 4 * std::mem::size_of::<[f32; 4]>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.vertex_capacity_quads = capacity;
+    }
+
+    /// Keep only tiles matching `keep`, updating the byte count.
+    fn retain_tiles(&mut self, keep: impl Fn(&TileKey) -> bool) {
+        let before = self.tiles.len();
+        self.tiles.retain(|key, _| keep(key));
+        if self.tiles.len() != before {
+            self.tile_bytes = self.tiles.values().map(|tile| tile.image.bytes()).sum();
+        }
+    }
+
+    /// Evict least-recently-used tiles above the memory budget. Tiles used by
+    /// the frame being built (`last_used_frame == current_frame`) are never
+    /// evicted, so a frame's draw set is stable even when it alone exceeds
+    /// the budget.
+    fn evict_tiles(&mut self, current_frame: u64) {
+        while self.tile_bytes > self.tile_budget_bytes {
+            let Some(oldest) = self
+                .tiles
+                .iter()
+                .filter(|(_, tile)| tile.last_used_frame < current_frame)
+                .min_by_key(|(_, tile)| tile.last_used_frame)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            if let Some(removed) = self.tiles.remove(&oldest) {
+                self.tile_bytes = self.tile_bytes.saturating_sub(removed.image.bytes());
+            }
         }
     }
 
@@ -541,7 +892,12 @@ impl GpuState {
         }
     }
 
-    fn make_bind_group(&self, device: &wgpu::Device, view: &wgpu::TextureView, sampler_index: usize) -> wgpu::BindGroup {
+    fn make_bind_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler_index: usize,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("siv-canvas-sdr"),
             layout: &self.bind_group_layout,
@@ -625,27 +981,27 @@ fn create_pipeline(
 }
 
 // ---------------------------------------------------------------------------
-// Banded SDR upload
+// Banded SDR upload (full images and tiles)
 // ---------------------------------------------------------------------------
 
 struct UploadJob {
-    id: ImageId,
+    target: UploadTarget,
     width: u32,
     height: u32,
     pixels: Arc<[u8]>,
     /// Next row to upload.
     next_row: u32,
-    /// Created on the first band; turned into a [`GpuImage`] on completion.
+    /// Created on the first band; turned into a GPU image/tile on completion.
     texture: Option<wgpu::Texture>,
 }
 
 impl UploadJob {
-    fn new(upload: ImageUpload) -> Self {
+    fn new(target: UploadTarget, width: u32, height: u32, pixels: Arc<[u8]>) -> Self {
         Self {
-            id: upload.id,
-            width: upload.width,
-            height: upload.height,
-            pixels: upload.pixels,
+            target,
+            width,
+            height,
+            pixels,
             next_row: 0,
             texture: None,
         }
@@ -654,20 +1010,24 @@ impl UploadJob {
 
 #[derive(Default)]
 struct UploadStats {
-    completed: Vec<ImageId>,
+    completed: Vec<UploadTarget>,
+    images_completed: usize,
+    tiles_completed: usize,
     chunks: u32,
     bytes: usize,
 }
 
-/// Upload queued images row-band by row-band until `budget` bytes were
-/// written (always at least one band per frame so progress is guaranteed).
-/// Completed images replace any previous GPU image with the same id.
+/// Upload queued images / tiles row-band by row-band until `budget` bytes
+/// were written (always at least one band per frame so progress is
+/// guaranteed). Completed uploads replace any previous GPU image or tile
+/// with the same key.
 fn drain_uploads(
     gpu: &mut GpuState,
     jobs: &mut VecDeque<UploadJob>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     budget: usize,
+    frame_index: u64,
 ) -> UploadStats {
     let mut stats = UploadStats::default();
     let mut remaining = budget;
@@ -733,16 +1093,33 @@ fn drain_uploads(
             let view = texture.create_view(&Default::default());
             let linear = gpu.make_bind_group(device, &view, 0);
             let nearest = gpu.make_bind_group(device, &view, 1);
-            gpu.images.insert(
-                job.id,
-                GpuImage {
-                    width: job.width,
-                    height: job.height,
-                    _texture: texture,
-                    bind_groups: [linear, nearest],
-                },
-            );
-            stats.completed.push(job.id);
+            let image = GpuImage {
+                width: job.width,
+                height: job.height,
+                _texture: texture,
+                bind_groups: [linear, nearest],
+            };
+            match job.target {
+                UploadTarget::Image { id } => {
+                    gpu.images.insert(id, image);
+                    stats.images_completed += 1;
+                }
+                UploadTarget::Tile { key } => {
+                    let bytes = image.bytes();
+                    if let Some(old) = gpu.tiles.insert(
+                        key,
+                        GpuTile {
+                            image,
+                            last_used_frame: frame_index,
+                        },
+                    ) {
+                        gpu.tile_bytes = gpu.tile_bytes.saturating_sub(old.image.bytes());
+                    }
+                    gpu.tile_bytes += bytes;
+                    stats.tiles_completed += 1;
+                }
+            }
+            stats.completed.push(job.target);
         }
     }
     stats
@@ -765,19 +1142,50 @@ mod tests {
     }
 
     #[test]
+    fn tile_validation_rejects_bad_tiles() {
+        let tile = |w, h, ts, col, row, len| {
+            TileUpload::new(1, ts, col, row, w, h, Arc::from(vec![0u8; len]))
+        };
+        assert_eq!(validate_tile(&tile(256, 256, 256, 0, 0, 256 * 256 * 4), 8192), Ok(()));
+        // Edge tiles may be smaller than the grid pitch.
+        assert_eq!(validate_tile(&tile(16, 8, 256, 3, 2, 16 * 8 * 4), 8192), Ok(()));
+        assert_eq!(validate_tile(&tile(0, 8, 256, 0, 0, 0), 8192), Err("empty"));
+        assert_eq!(validate_tile(&tile(8, 8, 0, 0, 0, 8 * 8 * 4), 8192), Err("empty"));
+        assert_eq!(validate_tile(&tile(8, 8, 256, 0, 0, 8 * 8 * 4 - 1), 8192), Err("size_mismatch"));
+        // Larger than the grid pitch.
+        assert_eq!(validate_tile(&tile(257, 8, 256, 0, 0, 257 * 8 * 4), 8192), Err("size_mismatch"));
+        // Grid coordinate overflow.
+        assert_eq!(
+            validate_tile(&tile(8, 8, 256, u32::MAX, 0, 8 * 8 * 4), 8192),
+            Err("too_large")
+        );
+        assert_eq!(validate_tile(&tile(8, 8, 8193, 0, 0, 8 * 8 * 4), 8192), Ok(()));
+        assert_eq!(
+            validate_tile(&tile(8193, 1, 8193, 0, 0, 8193 * 4), 8192),
+            Err("too_large")
+        );
+    }
+
+    #[test]
     fn scene_sanitising_clamps_bad_values() {
         let scene = sanitize_scene(
             Scene::new(Some(9))
                 .with_zoom(f32::NAN)
                 .with_pan([f32::INFINITY, 2.0])
-                .with_rotation(6),
+                .with_rotation(6)
+                .with_source_size(100, 50),
         );
         assert_eq!(scene.zoom, 1.0);
         assert_eq!(scene.pan, [0.0, 2.0]);
         assert_eq!(scene.rotation, 2);
         assert_eq!(scene.image, Some(9));
+        assert_eq!(scene.source_size, Some([100, 50]));
         assert_eq!(sanitize_scene(Scene::new(None).with_zoom(-3.0)).zoom, 1.0);
         assert_eq!(sanitize_scene(Scene::new(None).with_rotation(200)).rotation, 0);
+        assert_eq!(
+            sanitize_scene(Scene::new(None).with_source_size(0, 10)).source_size,
+            None
+        );
     }
 
     #[test]

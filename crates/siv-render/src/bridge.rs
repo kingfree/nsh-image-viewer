@@ -62,6 +62,11 @@ pub struct Scene {
     pub rotation: u8,
     /// Texture sampling for the quad.
     pub filter: FilterMode,
+    /// Full source size in image pixels when it differs from the uploaded
+    /// texture (tiled images, or a downscaled preview texture shown at the
+    /// original resolution). `None` = the full texture's own dimensions.
+    /// Required for tiled images that have no full texture.
+    pub source_size: Option<[u32; 2]>,
 }
 
 impl Default for Scene {
@@ -73,6 +78,7 @@ impl Default for Scene {
             pan: [0.0, 0.0],
             rotation: 0,
             filter: FilterMode::Linear,
+            source_size: None,
         }
     }
 }
@@ -108,6 +114,13 @@ impl Scene {
 
     pub fn with_filter(mut self, filter: FilterMode) -> Self {
         self.filter = filter;
+        self
+    }
+
+    /// Full source size in image pixels (tiled images / previews at original
+    /// resolution); `None` uses the full texture's dimensions.
+    pub fn with_source_size(mut self, width: u32, height: u32) -> Self {
+        self.source_size = Some([width, height]);
         self
     }
 }
@@ -151,6 +164,67 @@ impl ImageUpload {
     }
 }
 
+/// A tile upload for a tiled image (see [`Scene::source_size`]). Tiles share
+/// the image's [`ImageId`]; `(col, row)` index a grid of `tile_size`-pixel
+/// tiles starting at the image's top-left. Only tiles that intersect the
+/// canvas are drawn, on top of any full texture uploaded for the same id
+/// (useful as a low-resolution preview).
+#[derive(Clone)]
+pub struct TileUpload {
+    /// Image key ([`ImageId`]).
+    pub id: ImageId,
+    /// Tile grid pitch in image pixels (e.g. 256, 512 or 1024).
+    pub tile_size: u32,
+    /// Column in the tile grid.
+    pub col: u32,
+    /// Row in the tile grid.
+    pub row: u32,
+    /// Pixel width of this tile (≤ `tile_size`; edge tiles are clipped).
+    pub width: u32,
+    /// Pixel height of this tile (≤ `tile_size`; edge tiles are clipped).
+    pub height: u32,
+    /// RGBA8 premultiplied sRGB bytes (`width * height * 4`).
+    pub pixels: Arc<[u8]>,
+}
+
+impl fmt::Debug for TileUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TileUpload")
+            .field("id", &self.id)
+            .field("tile_size", &self.tile_size)
+            .field("col", &self.col)
+            .field("row", &self.row)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.pixels.len())
+            .finish()
+    }
+}
+
+impl TileUpload {
+    /// Tile `(col, row)` of a `tile_size` grid from premultiplied sRGB RGBA8
+    /// bytes; `pixels.len()` must be `width * height * 4`.
+    pub fn new(
+        id: ImageId,
+        tile_size: u32,
+        col: u32,
+        row: u32,
+        width: u32,
+        height: u32,
+        pixels: Arc<[u8]>,
+    ) -> Self {
+        Self {
+            id,
+            tile_size,
+            col,
+            row,
+            width,
+            height,
+            pixels,
+        }
+    }
+}
+
 /// A command from the engine thread to the render thread.
 ///
 /// Variants are processed in order inside `CanvasRenderer::render`. All of
@@ -164,7 +238,12 @@ pub enum RenderCmd {
     /// Upload (or replace) an SDR image. If an image with the same id is
     /// already shown, it stays visible until the new upload finishes.
     UploadImage(ImageUpload),
-    /// Drop a GPU image and cancel any queued upload for it.
+    /// Upload or replace one tile of a tiled image (drawn on top of any full
+    /// texture with the same id). Tiles with another `tile_size` for the same
+    /// id are dropped when the first tile of a new grid arrives.
+    UploadTile(TileUpload),
+    /// Drop a GPU image (its full texture and its tiles) and cancel any
+    /// queued uploads for it.
     DropImage(ImageId),
     /// Drop every GPU image and cancel every queued upload.
     ClearImages,
@@ -239,6 +318,11 @@ impl CanvasBridge {
     /// Queue [`RenderCmd::UploadImage`].
     pub fn upload_image(&self, upload: ImageUpload) {
         self.push(RenderCmd::UploadImage(upload));
+    }
+
+    /// Queue [`RenderCmd::UploadTile`].
+    pub fn upload_tile(&self, tile: TileUpload) {
+        self.push(RenderCmd::UploadTile(tile));
     }
 
     /// Queue [`RenderCmd::DropImage`].
@@ -319,6 +403,9 @@ mod tests {
         assert_eq!(scene.scale_mode, ScaleMode::OriginalSize);
         assert_eq!(scene.pan, [3.0, -4.0]);
         assert_eq!(scene.filter, FilterMode::Nearest);
+        assert_eq!(scene.source_size, None);
+        let tiled = scene.with_source_size(12000, 9000);
+        assert_eq!(tiled.source_size, Some([12000, 9000]));
     }
 
     #[test]

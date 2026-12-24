@@ -1,6 +1,6 @@
 # Canvas renderer contract (`siv-render` ↔ engine)
 
-Status: milestone 1–2 (SDR static image). GPL-3.0-only.
+Status: milestones 1–4 (SDR static image + tiling). GPL-3.0-only.
 
 `CanvasRenderer` is a `nsh_gpu::GpuRenderer` running on NSH's GPU render
 thread. The engine thread and worker threads never touch wgpu: they push
@@ -31,8 +31,9 @@ Commands are processed in order at the start of the next `render()`.
 |---|---|---|
 | `SetBackground([f32; 4])` | sRGB-encoded RGBA, 0..=1 | Clear colour (written as-is into the 8-bit UNORM target; alpha is premultiplied as usual — use alpha 1.0). |
 | `UploadImage(ImageUpload)` | `id: ImageId` (`u64`), `width: u32`, `height: u32`, `pixels: Arc<[u8]>` | Upload or replace an SDR image. `pixels` is RGBA8, row-major, tightly packed, `width * height * 4` bytes, **sRGB-encoded with premultiplied alpha** (the bytes egui's `ColorImage::from_rgba_unmultiplied` produces: `c' = round(c * a / 255)` per RGB channel; opaque images are unchanged). `width`/`height` are also the image's source size for layout. |
-| `DropImage(ImageId)` | id | Drop the GPU texture and cancel any queued upload for that id. |
-| `ClearImages` | — | Drop every GPU texture and cancel every queued upload. |
+| `UploadTile(TileUpload)` | `id`, `tile_size`, `col`, `row`, `width`, `height`, `pixels: Arc<[u8]>` | Upload or replace one tile of a tiled image (same RGBA8 premultiplied sRGB bytes as `UploadImage`). `col`/`row` index a grid of `tile_size`-pixel tiles from the image's top-left; `width`/`height` are the tile's pixel size (≤ `tile_size`; edge tiles are clipped). The first tile of a new `tile_size` for an id drops older-grid tiles of that id. |
+| `DropImage(ImageId)` | id | Drop the GPU image (full texture **and** tiles) and cancel any queued uploads for that id. |
+| `ClearImages` | — | Drop every GPU image/tile and cancel every queued upload. |
 | `SetScene(Scene)` | see below | Replace the static scene. |
 | `Redraw` | — | Render one frame although nothing changed. |
 
@@ -57,6 +58,11 @@ window, zoom 1.0, pan 0, rotation 0, linear filter). Fields:
 - `rotation: u8` — clockwise quarter turns, reduced mod 4.
 - `filter: FilterMode::Linear | Nearest` — bilinear (upstream always uses
   linear for SDR textures) or nearest-neighbour.
+- `source_size: Option<[u32; 2]>` (`with_source_size(w, h)`) — full source
+  size in image pixels when it differs from the uploaded texture: tiled
+  images, or a downscaled preview shown at the original resolution. `None`
+  uses the full texture's dimensions. Required for tiled images that have no
+  full texture (the renderer falls back to the extent covered by tiles).
 
 Geometry matches upstream `compute_display_rect` / `compute_plane_layout`:
 the canvas is the GPU view's whole box (`(0,0)`–`frame.size()` in points,
@@ -86,9 +92,10 @@ Parsed from `on_native_event` (`event.name`, `event.data` as JSON):
 | Name | When | Data |
 |---|---|---|
 | `renderer_ready` | Once per renderer/device, on its first rendered frame (also after the device was rebuilt and `prepare` ran again). | `{ renderer, width, height, scale, format, upload_budget }` |
-| `image_uploaded` | An image's last row band was written and its texture is drawable. | `{ image, width, height }` |
-| `upload_rejected` | An `UploadImage` was refused. | `{ image, reason }`, reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
-| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, uploads, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, zoom, rotation, animating }` |
+| `image_uploaded` | A full image's last row band was written and its texture is drawable. | `{ image, width, height }` |
+| `tile_uploaded` | A tile's last row band was written and the tile is drawable. | `{ image, tile_size, col, row, width, height }` |
+| `upload_rejected` | An `UploadImage` or `UploadTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
+| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, zoom, rotation, animating }` |
 
 `renderer_ready` is the resync point: GPU textures belong to the device they
 were made on, and NSH closes a surface's device after it has had no GPU views
@@ -138,11 +145,36 @@ or new device) works the same way.
 - **Device / view remount**: on `renderer_ready`, resend background, scene and
   resident uploads. Use one `CanvasBridge` per GPU view.
 
+## Tiling
+
+Images too large for one texture (upstream tiles above
+`TILED_THRESHOLD` = 64 MP) are uploaded as tiles and drawn tile by tile:
+
+1. Engine sets `Scene::new(Some(id)).with_source_size(full_w, full_h)`.
+2. Engine uploads the tiles that intersect the canvas with
+   `UploadTile` (optionally also `UploadImage` for the same id as a
+   low-resolution preview; it is drawn underneath the tiles). Tile geometry
+   matches upstream `tile_cache.rs`: `cols = ceil(w / tile_size)`,
+   `rows = ceil(h / tile_size)`, edge tiles clipped.
+3. Renderer keeps a GPU tile cache per tile key `(id, tile_size, col, row)`
+   with an LRU byte budget (`DEFAULT_TILE_BUDGET_BYTES` = 256 MiB; override
+   with `CanvasRenderer::with_tile_budget`). Tiles used by a frame are never
+   evicted by that frame.
+4. Every frame the renderer draws only tiles whose rotated bounds intersect
+   the canvas (culling), rotated/panned/zoomed with the same layout as the
+   full image.
+
+For requesting the right tiles, the engine can reuse the renderer's own math:
+`siv_render::compute_plane_layout(...)` + `siv_render::visible_tile_coords(
+&layout, [w, h], tile_size, canvas_px)` (canvas size in physical pixels, e.g.
+from the layout/chrome size × scale, or simply request all tiles around the
+visible rect). `siv_render::tile_pixel_rect` gives a tile's pixel size for
+clipped edge tiles. Tiles larger than the device's
+`max_texture_dimension_2d` are rejected; 256/512/1024 px tiles are safe
+everywhere.
+
 ## Planned extension points (not implemented yet)
 
-- **Tiling**: `RenderCmd::UploadTile { id, level, x, y, w, h, pixels }` and a
-  tiled scene flag; visible-tile selection and GPU tile cache per image id.
-  Images above upstream's 64 MP threshold will use it.
 - **HDR**: `RenderCmd::UploadHdrPlane` with `Arc<[f32]>`/`Arc<[u16]>` linear
   planes + tone-map settings; tone-map shader outputs SDR sRGB into the same
   target.
