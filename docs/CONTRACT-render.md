@@ -100,7 +100,7 @@ Parsed from `on_native_event` (`event.name`, `event.data` as JSON):
 | `upload_rejected` | An `UploadImage` or `UploadTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
 | `transition_start` | A `StartTransition` was accepted (style already resolved if it was `Random`). | `{ style, from, to, forward, duration_ms }` |
 | `transition_end` | The transition's final frame was drawn (the static scene path draws it); emitted on the next rendered frame for `style: None` / `duration_ms: 0`. | `{ style, from, to, forward, duration_ms }` |
-| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
+| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, transition_progress, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
 
 `renderer_ready` is the resync point: GPU textures belong to the device they
 were made on, and NSH closes a surface's device after it has had no GPU views
@@ -242,11 +242,58 @@ the same sRGB-encoded UNORM output as the SDR pass; shadow/ring alpha and
 sizes scale with `frame.scale()`. A new `StartTransition` replaces a running
 one silently. Keep `from` resident until `transition_end`.
 
-## Planned extension points (not implemented yet)
+Implementation notes: the transition pipeline is a fullscreen-triangle
+pipeline with **no vertex buffer layout** (wgpu rejects a draw into a pipeline
+that declares vertex buffers that are not bound — an early version shared the
+quad pipeline and every transition draw failed validation silently while the
+view kept its previous frame). Style/has-from/has-to/forward travel in the
+uniform as an integer-valued float (not `f32::from_bits` bit tricks, whose
+small bit patterns are denormals and may be flushed to zero on the GPU).
+`frame_stats.transition_progress` reports the progress used for that frame.
 
-- **HDR tiles / gain map**: HDR tiles (`Rgba32Float` tiles), gain-map
-  compose (ISO 21496, Apple HEIC, JPEG_R), RAW demosaic and PSD layer blend
-  compute jobs (`RenderCmd::GpuJob`) on the GPU.
+## Remaining work (not implemented in this round)
+
+- **Compute jobs** (`GpuJob` host API is not defined yet). Ports to do in
+  `crates/siv-render`:
+  - RAW demosaic (PPG + RGB compute pipelines, uniform/param layout, buffer
+    readback or direct HDR-plane upload): upstream `src/hdr/raw_demosaic_gpu.rs`
+    (`RAW_DEMOSAIC_COMPUTE_SHADER`, lines ~24-780) and its callers in
+    `src/app` / `src/loader`. Result would be an `HdrImageUpload` produced on
+    the render thread or read back by the engine.
+  - PSD/PSB layer blend (16 blend-mode pipelines + scratch storage):
+    upstream `src/psb_layer_blend_gpu.rs` (~1.9k lines, WGSL inline,
+    `BlendParamsUniform` at line ~105).
+  - Gain-map compose: `src/hdr/jpeg_compose_gpu.rs`,
+    `src/hdr/avif_gain_map_deferred.rs`, `src/hdr/heif_apple_gain_map_gpu.rs`,
+    `src/hdr/iso_gain_map_compose_simd*.rs` (CPU fallbacks exist), and the
+    pipeline cache `src/wgpu_pipeline_cache.rs`.
+  - Shared helper: a `wgpu::ComputePipeline` created in `prepare` (owned by
+    `GpuState`), storage buffers created in `render`, dispatched into
+    `frame.encoder()`; completion reported with `frame.on_gpu_done` or a
+    map-async readback followed by an `image_uploaded`-style event.
+- **HDR tiles** (`Rgba32Float` `UploadTile` variant) and drawing HDR planes in
+  transitions (currently transitions sample SDR full textures only; upload an
+  SDR fallback texture for the same id to animate HDR images).
+- **Tiled images in transitions**: the outgoing/incoming layers are full SDR
+  textures; upload a full preview texture (`UploadImage` + `Scene::source_size`)
+  to animate a tiled image.
+- **Adaptive upload budget**: the renderer uses 16 MiB/frame
+  (`DEFAULT_UPLOAD_BUDGET`); the 32/64 MiB tiers of `SDR_UPLOAD_BUDGET_TIERS`
+  exist but are not switched to adaptively.
+- **Pipeline cache**: shaders/pipelines are compiled in `prepare` per device
+  (no wgpu on-disk pipeline cache yet); first frame after a device rebuild
+  pays the compile cost.
 
 New variants will be added to `RenderCmd` without changing the existing
 ones; `Scene` gains fields with `with_*` builders and `Default`.
+
+## Verification harness
+
+An out-of-tree harness lives at
+`C:\Users\mei\AppData\Local\Temp\opencode\harness-render` (NSH Rust app
+depending on this crate by path). It loads `assets/screenshot.jpg` and
+procedural pattern/big/tiled/HDR images, waits for `renderer_ready`, then
+drives the bridge from keys and mouse (zoom, pan, filter, rotation,
+fit/1:1, background, banded big upload, `UploadTile` grid, HDR plane + EV,
+the eight transition styles, redraw, view unmount/remount) and logs every
+emitted event to `harness.log` / stdout.
