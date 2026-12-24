@@ -124,12 +124,11 @@ struct LoadWorkerInput {
     hdr_target_capacity: f32,
     hdr_tone_map: HdrToneMapSettings,
     raw_open_prefetch: Arc<super::raw_prefetch::RawOpenPrefetch>,
-    wgpu_device: Option<wgpu::Device>,
-    wgpu_queue: Option<wgpu::Queue>,
+    // nsh-image-viewer: GPU path ported to siv-render — wgpu handles removed; pure
+    // device-id/backend bookkeeping stays for profile epochs and PSD CPU fallback.
     wgpu_device_id_at_spawn: u64,
     wgpu_is_opengl: bool,
     wgpu_device_id_live: Arc<AtomicU64>,
-    wgpu_pipeline_cache: Option<std::sync::Arc<wgpu::PipelineCache>>,
     hdr_callback_upload_active_live: Arc<std::sync::atomic::AtomicBool>,
     embedded_iso_gain_map_sdr_master_live: Arc<std::sync::atomic::AtomicBool>,
     hdr_pending_gpu_writes: Option<Arc<crate::hdr::renderer::HdrPendingWorkQueues>>,
@@ -306,12 +305,9 @@ impl ImageLoader {
                             hdr_tone_map: job.hdr_tone_map,
                             raw_open_prefetch: Arc::clone(&job.raw_open_prefetch),
                             hdr_pending_gpu_writes: job.hdr_pending_gpu_writes.clone(),
-                            wgpu_device: job.wgpu_device.clone(),
-                            wgpu_queue: job.wgpu_queue.clone(),
                             wgpu_device_id_at_spawn: job.wgpu_device_id_at_spawn,
                             wgpu_is_opengl: job.wgpu_is_opengl,
                             wgpu_device_id_live: Arc::clone(&job.wgpu_device_id_live),
-                            wgpu_pipeline_cache: job.wgpu_pipeline_cache.clone(),
                             hdr_callback_upload_active_live: Arc::clone(
                                 &job.hdr_callback_upload_active_live,
                             ),
@@ -842,57 +838,30 @@ impl ImageLoader {
             hdr_callback_upload_active,
             embedded_iso_gain_map_sdr_master,
             hdr_pending_gpu_writes: None,
-            wgpu_device: None,
-            wgpu_queue: None,
+            // nsh-image-viewer: GPU handles live in siv-render; core keeps only the id.
             wgpu_device_id: Arc::new(AtomicU64::new(1)),
             wgpu_is_opengl: false,
-            wgpu_pipeline_cache: None,
             output_mode_bits,
             current_image_os_threads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             capacity_requeue_counts: std::collections::HashMap::new(),
         }
     }
 
-    fn apply_wgpu_context(
-        &mut self,
-        device: Option<wgpu::Device>,
-        queue: Option<wgpu::Queue>,
-        device_id: u64,
-        pipeline_cache: Option<std::sync::Arc<wgpu::PipelineCache>>,
-    ) {
-        self.wgpu_is_opengl = device
-            .as_ref()
-            .is_some_and(|d| d.adapter_info().backend == wgpu::Backend::Gl);
-        if let (Some(dev), Some(cache)) = (device.as_ref(), pipeline_cache.as_ref()) {
-            crate::psb_layer_blend_gpu::prewarm_psd_normal_blend_pipeline(
-                dev,
-                device_id,
-                self.wgpu_is_opengl,
-                Some(cache.as_ref()),
-            );
-        } else if let Some(dev) = device.as_ref() {
-            crate::psb_layer_blend_gpu::prewarm_psd_normal_blend_pipeline(
-                dev,
-                device_id,
-                self.wgpu_is_opengl,
-                None,
-            );
-        }
-        self.wgpu_device = device;
-        self.wgpu_queue = queue;
-        self.wgpu_pipeline_cache = pipeline_cache;
+    // nsh-image-viewer: GPU path ported to siv-render — core has no wgpu device/queue/
+    // pipeline-cache handles. `apply_wgpu_context` keeps only the device-id/backend
+    // bookkeeping so profile epochs still reset when the renderer device changes. The
+    // PSD blend pipeline prewarm lives in siv-render's device setup.
+    fn apply_wgpu_context(&mut self, device_id: u64, is_opengl: bool) {
+        self.wgpu_is_opengl = is_opengl;
         self.wgpu_device_id
             .store(device_id, std::sync::atomic::Ordering::Release);
         self.bump_profile_epoch();
     }
 
-    pub fn with_wgpu(
-        mut self,
-        device: Option<wgpu::Device>,
-        queue: Option<wgpu::Queue>,
-        device_id: u64,
-    ) -> Self {
-        self.apply_wgpu_context(device, queue, device_id, None);
+    /// nsh-image-viewer: signature adapted from upstream `with_wgpu(device, queue, id)`;
+    /// the renderer passes the device id and whether the backend is OpenGL/GLES.
+    pub fn with_wgpu(mut self, device_id: u64, is_opengl: bool) -> Self {
+        self.apply_wgpu_context(device_id, is_opengl);
         self
     }
 
@@ -904,30 +873,20 @@ impl ImageLoader {
         self
     }
 
-    /// Updates worker GPU handles after a live `wgpu::Device` instance replacement.
-    pub fn set_wgpu_context(
-        &mut self,
-        device: Option<wgpu::Device>,
-        queue: Option<wgpu::Queue>,
-        device_id: u64,
-        pipeline_cache: Option<std::sync::Arc<wgpu::PipelineCache>>,
-    ) {
-        self.apply_wgpu_context(device, queue, device_id, pipeline_cache);
+    /// Updates worker GPU bookkeeping after a live device instance replacement.
+    ///
+    /// nsh-image-viewer: upstream took `(device, queue, device_id, pipeline_cache)`;
+    /// wgpu handles are owned by siv-render now.
+    pub fn set_wgpu_context(&mut self, device_id: u64, is_opengl: bool) {
+        self.apply_wgpu_context(device_id, is_opengl);
     }
 
-    pub(crate) fn wgpu_device_handle(&self) -> Option<&wgpu::Device> {
-        self.wgpu_device.as_ref()
-    }
-
-    pub(crate) fn preview_tone_map_wgpu_context(
-        &self,
-    ) -> (Option<wgpu::Device>, Option<wgpu::Queue>, u64) {
-        (
-            self.wgpu_device.clone(),
-            self.wgpu_queue.clone(),
-            self.wgpu_device_id
-                .load(std::sync::atomic::Ordering::Acquire),
-        )
+    /// nsh-image-viewer: upstream `wgpu_device_handle()` / `preview_tone_map_wgpu_context()`
+    /// handed wgpu handles to app code; the renderer owns them in NSH, so core only exposes
+    /// the device epoch.
+    pub fn wgpu_device_id(&self) -> u64 {
+        self.wgpu_device_id
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn prefetch_raw_open(&self, path: PathBuf) {
@@ -1206,14 +1165,11 @@ impl ImageLoader {
         let hdr_tone_map = self.hdr_tone_map_settings_snapshot();
         let raw_open_prefetch = Arc::clone(&self.raw_open_prefetch);
         let hdr_pending_gpu_writes = self.hdr_pending_gpu_writes.clone();
-        let wgpu_device = self.wgpu_device.clone();
-        let wgpu_queue = self.wgpu_queue.clone();
         let wgpu_device_id_at_spawn = self
             .wgpu_device_id
             .load(std::sync::atomic::Ordering::Relaxed);
         let wgpu_is_opengl = self.wgpu_is_opengl;
         let wgpu_device_id_live = Arc::clone(&self.wgpu_device_id);
-        let wgpu_pipeline_cache = self.wgpu_pipeline_cache.clone();
         let hdr_callback_upload_active_live = Arc::clone(&self.hdr_callback_upload_active);
         let embedded_iso_gain_map_sdr_master_live =
             Arc::clone(&self.embedded_iso_gain_map_sdr_master);
@@ -1230,10 +1186,7 @@ impl ImageLoader {
 
         let raw_open_prefetch_spawn = Arc::clone(&raw_open_prefetch);
         let hdr_pending_gpu_writes_spawn = hdr_pending_gpu_writes.clone();
-        let wgpu_device_spawn = wgpu_device.clone();
-        let wgpu_queue_spawn = wgpu_queue.clone();
         let wgpu_device_id_live_spawn = Arc::clone(&wgpu_device_id_live);
-        let wgpu_pipeline_cache_spawn = wgpu_pipeline_cache.clone();
         let hdr_callback_upload_active_live_spawn = Arc::clone(&hdr_callback_upload_active_live);
         let embedded_iso_gain_map_sdr_master_live_spawn =
             Arc::clone(&embedded_iso_gain_map_sdr_master_live);
@@ -1269,12 +1222,9 @@ impl ImageLoader {
                 hdr_tone_map,
                 raw_open_prefetch: raw_open_prefetch_spawn,
                 hdr_pending_gpu_writes: hdr_pending_gpu_writes_spawn,
-                wgpu_device: wgpu_device_spawn,
-                wgpu_queue: wgpu_queue_spawn,
                 wgpu_device_id_at_spawn,
                 wgpu_is_opengl,
                 wgpu_device_id_live: wgpu_device_id_live_spawn,
-                wgpu_pipeline_cache: wgpu_pipeline_cache_spawn,
                 hdr_callback_upload_active_live: hdr_callback_upload_active_live_spawn,
                 embedded_iso_gain_map_sdr_master_live: embedded_iso_gain_map_sdr_master_live_spawn,
             });
@@ -1383,12 +1333,9 @@ impl ImageLoader {
             hdr_tone_map,
             raw_open_prefetch,
             hdr_pending_gpu_writes,
-            wgpu_device,
-            wgpu_queue,
             wgpu_device_id_at_spawn,
             wgpu_is_opengl,
             wgpu_device_id_live,
-            wgpu_pipeline_cache,
             hdr_callback_upload_active_live,
             embedded_iso_gain_map_sdr_master_live,
         };
@@ -1442,12 +1389,9 @@ impl ImageLoader {
             hdr_target_capacity,
             hdr_tone_map,
             raw_open_prefetch,
-            wgpu_device,
-            wgpu_queue,
             wgpu_device_id_at_spawn,
             wgpu_is_opengl,
             wgpu_device_id_live,
-            wgpu_pipeline_cache,
             hdr_callback_upload_active_live,
             embedded_iso_gain_map_sdr_master_live,
             hdr_pending_gpu_writes,
@@ -1465,44 +1409,27 @@ impl ImageLoader {
         }
 
         let decode_profile_for_load = decode_profile.clone();
-        let wgpu_device_for_preview = wgpu_device.clone();
-        let wgpu_queue_for_preview = wgpu_queue.clone();
         let mut load_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::hdr::renderer::with_preview_tone_map_gpu(
-                wgpu_device_for_preview,
-                wgpu_queue_for_preview,
-                wgpu_device_id_at_spawn,
-                || {
-                    load_image_file(ImageLoadRequest {
-                        index,
-                        path: &path,
-                        tx: tx.clone(),
-                        refine_tx: refine_tx.clone(),
-                        decode_profile: decode_profile_for_load,
-                        cancel: cancel.clone(),
-                        high_quality,
-                        raw_demosaic_mode,
-                        hdr_target_capacity,
-                        hdr_tone_map,
-                        raw_open_prefetch: Some(raw_open_prefetch.as_ref()),
-                        prefer_embedded_sdr_master: embedded_iso_gain_map_sdr_master_live
-                            .load(std::sync::atomic::Ordering::Acquire),
-                        psd_gpu: match (wgpu_device.clone(), wgpu_queue.clone()) {
-                            (Some(device), Some(queue)) => {
-                                Some(crate::psb_layer_blend_gpu::PsdGpuContext {
-                                    device,
-                                    queue,
-                                    pipeline_cache: wgpu_pipeline_cache.clone(),
-                                    device_id: wgpu_device_id_at_spawn,
-                                    device_id_live: Arc::clone(&wgpu_device_id_live),
-                                    is_opengl: wgpu_is_opengl,
-                                })
-                            }
-                            _ => None,
-                        },
-                    })
-                },
-            )
+            // nsh-image-viewer: GPU preview tone-map / PSD blend GPU context are ported
+            // to siv-render; core decodes on CPU (`psd_gpu: None` -> CPU compositor).
+            crate::hdr::renderer::with_preview_tone_map_gpu(|| {
+                load_image_file(ImageLoadRequest {
+                    index,
+                    path: &path,
+                    tx: tx.clone(),
+                    refine_tx: refine_tx.clone(),
+                    decode_profile: decode_profile_for_load,
+                    cancel: cancel.clone(),
+                    high_quality,
+                    raw_demosaic_mode,
+                    hdr_target_capacity,
+                    hdr_tone_map,
+                    raw_open_prefetch: Some(raw_open_prefetch.as_ref()),
+                    prefer_embedded_sdr_master: embedded_iso_gain_map_sdr_master_live
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    psd_gpu: None,
+                })
+            })
         }))
         .unwrap_or_else(|e| {
             let msg = if let Some(s) = e.downcast_ref::<&str>() {
@@ -1586,42 +1513,18 @@ impl ImageLoader {
             }
         }
 
-        if !wgpu_is_opengl
-            && wgpu_device_id_at_spawn
-                == wgpu_device_id_live.load(std::sync::atomic::Ordering::Acquire)
-            && let Some(device) = &wgpu_device
-            && let Some(pending_work) = hdr_pending_gpu_writes.as_ref()
-            && let Ok(ImageData::Hdr { ref hdr, .. }) = load_result.result
-            && static_hdr_background_plane_upload_eligible(
-                hdr,
-                hdr_target_capacity,
-                hdr_callback_upload_active_live.load(std::sync::atomic::Ordering::Acquire),
-                embedded_iso_gain_map_sdr_master_live.load(std::sync::atomic::Ordering::Acquire),
-            )
-        {
-            match crate::hdr::renderer::loader_background_upload_image_plane(
-                device,
-                pending_work.as_ref(),
-                hdr,
-            ) {
-                Ok(Some(uploaded)) => {
-                    load_result.uploaded_planes = Some(uploaded);
-                    load_result.staged_gpu_plane_upload = true;
-                    load_result.device_id = Some(wgpu_device_id_at_spawn);
-                }
-                Ok(None) => {
-                    log::debug!(
-                        "[Loader] Background HDR plane upload deferred (in-flight cap) for index={index}"
-                    );
-                }
-                Err(err) => {
-                    log::debug!(
-                        "[Loader] Background HDR plane upload skipped for index={}: {err}",
-                        index
-                    );
-                }
-            }
-        }
+        // nsh-image-viewer: GPU path ported to siv-render — upstream staged a background
+        // HDR plane upload here (`loader_background_upload_image_plane` with the live
+        // wgpu device into `load_result.uploaded_planes`). Core has no device, so HDR
+        // planes stay CPU-side (`uploaded_planes: None`) and are uploaded by siv-render
+        // through CanvasBridge when installed.
+        let _ = (
+            wgpu_is_opengl,
+            wgpu_device_id_at_spawn,
+            &wgpu_device_id_live,
+            &hdr_pending_gpu_writes,
+            &hdr_callback_upload_active_live,
+        );
 
         // Tiled HQ preview: only `Arc::clone` the source; `load_result` moves to the channel once
         // (avoids cloning full Static/Animated pixel buffers).
@@ -1644,8 +1547,6 @@ impl ImageLoader {
                             .and_then(|n| n.to_str())
                             .unwrap_or("unknown")
                             .to_string();
-                        let wgpu_device_hq = wgpu_device.clone();
-                        let wgpu_queue_hq = wgpu_queue.clone();
                         let refine_limit = hq_preview_max_side();
                         let _refine_epoch = result_profile.profile_epoch;
                         let _refine_source_w = source.width();
@@ -1689,11 +1590,8 @@ impl ImageLoader {
                         #[cfg(target_os = "windows")]
                         let _com = crate::wic::ComGuard::new();
 
-                        crate::hdr::renderer::with_preview_tone_map_gpu(
-                            wgpu_device_hq,
-                            wgpu_queue_hq,
-                            wgpu_device_id_at_spawn,
-                            || {
+                        // nsh-image-viewer: GPU preview tone-map context ported to siv-render.
+                        crate::hdr::renderer::with_preview_tone_map_gpu(|| {
                         let limit = refine_limit;
                         let started_at = std::time::Instant::now();
                         let is_hdr_mode = refine_hdr_mode;
@@ -2102,11 +2000,6 @@ impl ImageLoader {
         }
         let tx = self.tx.clone();
         let refine_limit = hq_preview_max_side();
-        let wgpu_device = self.wgpu_device.clone();
-        let wgpu_queue = self.wgpu_queue.clone();
-        let wgpu_device_id_at_spawn = self
-            .wgpu_device_id
-            .load(std::sync::atomic::Ordering::Acquire);
         crate::preload_debug!(
             "[PreloadDebug][Refine] on_demand_hdr_spawn idx={} epoch={} limit={} source={}x{}",
             index,
@@ -2127,12 +2020,10 @@ impl ImageLoader {
                 limit,
             );
             let r_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::hdr::renderer::with_preview_tone_map_gpu(
-                    wgpu_device,
-                    wgpu_queue,
-                    wgpu_device_id_at_spawn,
-                    || source.generate_hdr_preview(limit, limit),
-                )
+                // nsh-image-viewer: GPU preview tone-map context ported to siv-render.
+                crate::hdr::renderer::with_preview_tone_map_gpu(|| {
+                    source.generate_hdr_preview(limit, limit)
+                })
             }));
 
             match r_result {

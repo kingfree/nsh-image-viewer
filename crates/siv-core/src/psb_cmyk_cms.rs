@@ -21,7 +21,10 @@
 //! (IR 1039), and otherwise uses the bundled CGATS001-compatible default.
 
 /// Bundled default when the PSD has no embedded ICC (see `assets/icc/README.txt`).
-pub const DEFAULT_CMYK_ICC: &[u8] = include_bytes!("../assets/icc/CGATS001Compat-v2-micro.icc");
+// nsh-image-viewer: repo assets/ stays at the workspace root; path adjusted from
+// upstream `../assets/icc/...` (crate lives at crates/siv-core).
+pub const DEFAULT_CMYK_ICC: &[u8] =
+    include_bytes!("../../../assets/icc/CGATS001Compat-v2-micro.icc");
 
 /// Planar Adobe-polarity CMYK (+ optional alpha) for one CMS convert.
 pub struct AdobeCmykSpan<'a> {

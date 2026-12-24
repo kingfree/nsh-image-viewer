@@ -15,6 +15,8 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 pub mod io;
+// nsh-image-viewer: own logical Key/Modifiers/PointerButton (replaces egui types).
+pub mod key;
 pub mod model;
 pub mod validate;
 

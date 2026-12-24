@@ -41,32 +41,25 @@ pub static GPU_DEMOSAIC_SUPPORTED: std::sync::atomic::AtomicBool =
 pub static MONITOR_PREVIEW_CAP: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(MAX_QUALITY_PREVIEW_SIZE);
 
-/// Recompute [`MONITOR_PREVIEW_CAP`] from egui viewport info (physical pixels). Call each frame
-/// from the UI thread (cheap). If monitor size is unknown, the atomic is left unchanged.
-pub fn refresh_hq_preview_monitor_cap(ctx: &eframe::egui::Context) {
-    let cap = ctx.viewport_for(eframe::egui::ViewportId::ROOT, |viewport| {
-        let vp = viewport.input.viewport();
-        let (Some(ms), Some(npp)) = (vp.monitor_size, vp.native_pixels_per_point) else {
-            return None;
-        };
-        if ms.x < 1.0 || ms.y < 1.0 || !npp.is_finite() || npp <= 0.0 {
-            return None;
-        }
-        // `monitor_size` is in UI points; scale by OS native pixels-per-point → physical pixels.
-        let phys_w = (ms.x * npp).round().clamp(1.0, u32::MAX as f32) as u32;
-        let phys_h = (ms.y * npp).round().clamp(1.0, u32::MAX as f32) as u32;
-        let long = phys_w.max(phys_h);
-        let scaled = (long as f32) * crate::constants::HQ_PREVIEW_MONITOR_HEADROOM;
-        let cap = scaled.ceil().max(256.0) as u32;
-        Some(cap.min(MAX_QUALITY_PREVIEW_SIZE))
-    });
-    if let Some(c) = cap {
-        let prev = MONITOR_PREVIEW_CAP.load(std::sync::atomic::Ordering::Relaxed);
-        if c != prev {
-            crate::system_memory::refresh_if_stale();
-        }
-        MONITOR_PREVIEW_CAP.store(c, std::sync::atomic::Ordering::Relaxed);
+/// Recompute [`MONITOR_PREVIEW_CAP`] from the current monitor's physical pixel size. Call each
+/// frame from the UI/engine thread (cheap). If the monitor size is unknown, leave the atomic
+/// unchanged.
+///
+/// nsh-image-viewer: upstream took `&eframe::egui::Context` and read `ViewportInfo` here;
+/// NSH has no egui viewport, so the caller passes physical pixels (monitor points x native
+/// pixels-per-point) obtained from the NSH window/monitor API.
+pub fn refresh_hq_preview_monitor_cap_from_physical_pixels(phys_w: u32, phys_h: u32) {
+    if phys_w == 0 || phys_h == 0 {
+        return;
     }
+    let long = phys_w.max(phys_h);
+    let scaled = (long as f32) * crate::constants::HQ_PREVIEW_MONITOR_HEADROOM;
+    let c = (scaled.ceil().max(256.0) as u32).min(MAX_QUALITY_PREVIEW_SIZE);
+    let prev = MONITOR_PREVIEW_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if c != prev {
+        crate::system_memory::refresh_if_stale();
+    }
+    MONITOR_PREVIEW_CAP.store(c, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Skip [`finalize_raw_hq_developed_image`] Lanczos align when develop output is within this

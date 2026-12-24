@@ -1,0 +1,111 @@
+# nsh-image-viewer — upstream egui-free core of SimpleImageViewer.
+# GPL-3.0-only (see LICENSE). Upstream: https://github.com/z16166/SimpleImageViewer
+[package]
+name = "siv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Keep the upstream library crate name so moved modules' `simple_image_viewer::simd_*`
+# and integration-test paths stay unchanged (nsh-image-viewer adaptation).
+[lib]
+name = "simple_image_viewer"
+path = "src/lib.rs"
+
+[dependencies]
+rust-i18n = "4"
+# nsh-image-viewer: "jpeg" added — upstream got it transitively (rfd/printpdf/eframe)
+# and moved tests use image::codecs::jpeg::JpegEncoder.
+image = { version = "0.25", default-features = false, features = [
+    "png", "gif", "bmp", "tga", "webp", "ico", "pnm", "hdr", "qoi", "jpeg",
+] }
+parking_lot = "0.13"
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "flac", "wav", "vorbis", "symphonia-mp3", "symphonia-flac", "symphonia-wav", "symphonia-vorbis", "symphonia-aac"] }
+symphonia = { version = "0.5", features = ["all"] }
+lofty = "0.25"
+encoding_rs = "0.8"
+walkdir = "2"
+jwalk = "0.9"
+crossbeam-channel = "0.5"
+rayon = "1.12"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+kamadak-exif = "0.6.1"
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+memmap2 = "0.9"
+moka = { version = "0.12.15", features = ["sync"] }
+libraw-sys = { path = "../../libraries/libraw-sys" }
+monkey-sdk-sys = { path = "../../libraries/monkey-sdk-sys" }
+libjpeg-turbo = { path = "../../libraries/libjpeg-turbo" }
+libtiff-viewer = { path = "../../libraries/libtiff" }
+openexr-core-sys = { path = "../../libraries/openexr-core-sys" }
+libavif-sys = { path = "../../libraries/libavif-sys", optional = true }
+libheif-sys = { path = "../../libraries/libheif-sys", optional = true }
+libjxl-sys = { path = "../../libraries/libjxl-sys", optional = true }
+bytemuck = "1.25.0"
+half = { version = "2.7", default-features = false }
+miniz_oxide = "0.9"
+memchr = "2.8"
+
+[features]
+# Same default set as upstream minus the global allocator (the NSH app owns its allocator).
+default = ["openexr-core", "hdr-modern-formats"]
+# Official OpenEXRCore C backend for EXR decoding.
+openexr-core = []
+avif-native = ["dep:libavif-sys"]
+heif-native = ["dep:libheif-sys"]
+jpegxl = ["dep:libjxl-sys"]
+hdr-modern-formats = ["avif-native", "heif-native", "jpegxl"]
+# Diagnostic tools for tiled rendering (green borders and OSD stats)
+tile-debug = []
+# Detailed preload/upload scheduling and RAW load-path diagnostics.
+preload-debug = []
+# Upstream allocator tuning lives in allocator_tuning.rs behind this feature.
+mimalloc-allocator = []
+
+[dev-dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["winuser", "shellapi", "wingdi", "libloaderapi", "fileapi", "winbase"] }
+# nsh-image-viewer: winreg is only used by src/windows_utils.rs (stays in src/ with the app).
+windows = { version = "0.62", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+    "Win32_System_Time",
+    "Win32_Globalization",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+core-foundation = "0.10"
+foreign-types = "0.5"
+tiff = "0.11"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+printpdf = { version = "0.12", features = ["images"] }
+dirs = "7"
+
+[build-dependencies]
+cc = "1.2.60"

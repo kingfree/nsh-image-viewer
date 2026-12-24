@@ -462,7 +462,8 @@ mod tests {
     #[test]
     fn custom_digit_and_letter_hotkeys_parse_through_egui_keys() {
         use crate::hotkeys::model::{HotkeyLogicalKey, KeyChord, MOD_ALT, MOD_SHIFT};
-        use eframe::egui::Key;
+        // nsh-image-viewer: egui Key replaced by siv-core's own logical Key enum.
+        use crate::hotkeys::key::Key;
 
         let ctrl_one = KeyChord::parse("Ctrl+1").expect("Ctrl+1 parses");
         let alt_nine = KeyChord::parse("Alt+9").expect("Alt+9 parses");
