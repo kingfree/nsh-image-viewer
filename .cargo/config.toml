@@ -1,47 +1,7 @@
-# macOS Deployment Target Configuration
-# Sets the minimum supported version to macOS 11.0 (Big Sur)
-
-[target.x86_64-apple-darwin]
-rustflags = [
-    "-C", "link-arg=-mmacosx-version-min=11.0"
-]
-
-[target.aarch64-apple-darwin]
-rustflags = [
-    "-C", "link-arg=-mmacosx-version-min=11.0"
-]
-
-# Linux Compatibility Note:
-# CI Linux releases are built in AlmaLinux 8 (glibc 2.28) with gcc-toolset-15; matching that environment
-# locally avoids pulling in newer glibc symbols.
-#
-# `g++` + LLVM lld via `.cargo/g++-lld-wrap.sh` (invokes `g++ -fuse-ld=lld` before rustc's argv).
-# Rust's `cargo:rustc-link-arg=-fuse-ld=lld` is not always honored as a GCC driver flag; the wrapper is reliable.
-# Install `lld` so `ld.lld` is on PATH. For bfd ld only: `export SIV_NO_LLD=1` (see wrapper script).
-# Do not set `CARGO_TARGET_*_LINKER` to plain `gcc`.
-#
-# Static libstdc++/libgcc: vcpkg C++ archives + `cc` bridges. Linux `-sys` crates use `cpp_link_stdlib(None)`.
-# The workspace build.rs passes `libstdc++.a` by absolute path. Do not `rustc-link-lib=static=stdc++`
-# from a library crate: rustc then bundles that archive and fails if it is not on an `-L` path.
-#
-# Alma CI strips bare "-lstdc++" from vcpkg *.pc where helpful and filters system pkg-config --libs.
-# Patched vcpkg-rs emits `static:-bundle=` on Linux so `.a` members are not packed into upstream rlibs.
-
-[target.x86_64-unknown-linux-gnu]
-linker = ".cargo/g++-lld-wrap.sh"
-rustflags = [
-    "-C", "link-arg=-static-libstdc++",
-    "-C", "link-arg=-static-libgcc",
-]
+# nsh-image-viewer — Cargo configuration (Windows x64 / MSVC first).
 
 # ── Windows MSVC: static-link the CRT (no VCRUNTIME*.dll dependency) ──────────
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
-
-[target.i686-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
-
-[target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
 # cl.exe writes /Z7 debug records under TMP. If that directory rejects the
@@ -54,15 +14,3 @@ TEMP = { value = "build/msvc-tmp", relative = true, force = true }
 # repository root). `force = false` keeps an explicit environment overriding.
 VCPKG_ROOT = { value = "C:/Users/mei/vcpkg", force = false }
 VCPKG_VISUAL_STUDIO_PATH = { value = "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community", force = false }
-
-# Linux aarch64: avoid SVE/SME and optional extensions that SIGILL older ARMv8.0 hardware (e.g. UOS VMs).
-# Triplet `arm64-linux-v8a` adds matching -march/-mcpu for vcpkg C/C++ builds.
-[target.aarch64-unknown-linux-gnu]
-linker = ".cargo/g++-lld-wrap.sh"
-rustflags = [
-    "-C", "link-arg=-static-libstdc++",
-    "-C", "link-arg=-static-libgcc",
-    "-C", "target-cpu=cortex-a53",
-    "-C", "target-feature=-crc,-lse,-sve,-sve2,-sve2p1,-sve2p2,-sve2p3",
-    "-C", "target-feature=-sme,-sme2,-sme2p1,-sme2p2,-sme2p3,-sme-f64f64,-sme-i16i64,-sme-b16b16",
-]

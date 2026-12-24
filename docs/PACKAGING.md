@@ -65,7 +65,7 @@ Run `nsh package` from the repository root. Verified on the generated runner bui
 - `[env] VCPKG_ROOT`, `VCPKG_VISUAL_STUDIO_PATH` (`force = false`, so shell/CI overrides win).
 - `[env] TMP`, `TEMP` = `build/msvc-tmp` (`relative = true, force = true`); keep the
   `build/msvc-tmp` directory present.
-- `patched-crates/vcpkg` is wired into the generated workspace automatically by NSH.
+- `patched-crates/vcpkg` is wired by the root `Cargo.toml` `[patch.crates-io]` (NSH carries it into the generated runner workspace).
 
 If the build is launched from outside the repository (or with a custom `--manifest-path`),
 Cargo will not see this config: pass the flags through the environment instead:
