@@ -19,6 +19,11 @@ siv-ui = { path = "../crates/siv-ui" }
 siv-extras = { path = "../crates/siv-extras" }
 siv-tree = { path = "../crates/siv-tree" }
 tokio = { version = "1", features = ["sync"] }
+# Directory-tree image-list thumbnails (thumbs.rs): same feature set as siv-core's `image`
+# dependency (unified by cargo, no extra crates); decodes common raster formats on workers.
+image = { version = "0.25", default-features = false, features = [
+    "png", "jpeg", "gif", "bmp", "webp", "tga", "ico", "pnm", "qoi",
+] }
 
 # GPU views (nsh-gpu / wgpu 30) live behind the platform's `shader` feature;
 # the generated template leaves it off by default.
@@ -33,9 +38,11 @@ nsh-platform-windows = { version = "0.11.0", default-features = false, features 
 # CF_HDROP clipboard (copy file) and the crash dialog / crash report paths.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

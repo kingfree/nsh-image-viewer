@@ -9,12 +9,18 @@
 //! the flattened snapshot into `tree_snapshot` and forwards `OpenRequest::fs_path` to
 //! `ViewerCommand::OpenFolder`.
 //!
-//! Out of scope this wave (TODO): thumbnails / image-list pane next to the tree
-//! (upstream `src/app/directory_tree_strip_cache.rs`, `directory_tree/strip_previews/*`,
-//! `DirectoryTreeListState`); a suggested approach is an `image()` strip fed by RGBA PNG
-//! data URIs from a worker, or a GPU strip like the main canvas.
+//! Image list pane: the selected folder's images with thumbnail previews live in
+//! `tree_list.rs` (model, sorting, rows, keyboard) and `thumbs.rs` (worker decode pool +
+//! LRU cache). The embedded sidebar stacks it below the folder tree; the detached window
+//! shows it in a column beside the tree (resizable split). `publish_tree` feeds the tree's
+//! `selected_fs` into `tree_list::sync_image_list_with_selection`.
+//!
+//! TODO(thumbnails): non-raster formats (TIFF/AVIF/HEIF/JXL/EXR/HDR/PSD/RAW) show a neutral
+//! format badge this wave instead of upstream's `directory_tree_strip_cache` GPU previews.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use nsh_core::element::desktop::{current_window, open_window, window};
@@ -247,10 +253,13 @@ impl AppState {
         }
         if selection_changed {
             self.update_settings(|settings| {
-                settings.tree_nav_selected_dir = selected_fs;
+                settings.tree_nav_selected_dir = selected_fs.clone();
                 settings.tree_nav_selected_namespace_path = selected_namespace;
             });
         }
+        // Image list pane follows the tree's selected folder (lists it on a worker when the
+        // selection moved to another folder).
+        self.sync_image_list_with_selection(selected_fs.as_deref());
     }
 
     /// Hands a `TreeCommand` to the model and republishes the snapshot at once, so
@@ -287,6 +296,7 @@ impl AppState {
         self.tree_open.set(next);
         if !next && self.tree_focused.get_untracked() {
             self.tree_focused.set(false);
+            self.image_list_focused.set(false);
             self.root_ref.focus();
         }
         self.update_settings(|settings| settings.show_directory_tree_nav = next);
@@ -303,26 +313,34 @@ impl AppState {
         self.update_settings(|settings| settings.directory_tree_embedded_panel_width = Some(width));
     }
 
-    /// Takes keyboard focus for a tree panel (click on a row / the list).
+    /// Takes keyboard focus for the folder tree (click on a row / the tree list).
     pub fn focus_tree(&self) {
         if !self.tree_focused.get_untracked() {
             self.tree_focused.set(true);
+        }
+        if self.image_list_focused.get_untracked() {
+            self.image_list_focused.set(false);
         }
         if self.tree_open.get_untracked() {
             self.tree_list_ref.focus();
         }
     }
 
-    /// Leaves the tree's keyboard focus back to the image canvas root.
+    /// Leaves the tree panel's keyboard focus (folder tree and image list) back to the
+    /// image canvas root.
     pub fn leave_tree_focus(&self) {
+        if self.image_list_focused.get_untracked() {
+            self.image_list_focused.set(false);
+        }
         if self.tree_focused.get_untracked() {
             self.tree_focused.set(false);
             self.root_ref.focus();
         }
     }
 
-    /// Key handling while the tree has focus: arrows / F5 → `TreeCommand::Key`,
-    /// Esc → leave the tree. Returns true when the key was consumed by the tree.
+    /// Key handling while the tree panel has focus: when the image list has focus its own
+    /// keys run first (↑/↓/Home/End/Enter/F5, see `tree_list.rs`); otherwise arrows / F5 →
+    /// `TreeCommand::Key`, Esc → leave the tree. Returns true when the key was consumed.
     pub fn on_tree_key_event(&self, event: &KeyEvent) -> bool {
         if event.modifiers.ctrl || event.modifiers.alt || event.modifiers.cmd {
             return false;
@@ -331,6 +349,11 @@ impl AppState {
         if name == "Escape" {
             self.leave_tree_focus();
             return true;
+        }
+        if self.image_list_focused.get_untracked() {
+            // Unhandled keys (e.g. Left/Right) fall through to the root hotkeys instead of
+            // moving the folder tree selection while the image list owns the keyboard.
+            return self.on_image_list_key_event(event);
         }
         if let Some(key) = tree_key_for(name) {
             self.handle_tree_command(TreeCommand::Key(key));
@@ -373,7 +396,7 @@ impl AppState {
                 .id("directory-tree")
                 .kind(nsh_core::desktop::WindowKind::Normal)
                 .title(title)
-                .default_size(size(px(340.0), px(600.0)))
+                .default_size(size(px(720.0), px(500.0)))
                 .restore_bounds(true)
                 .content(move || detached_tree_window(state.clone())),
         );
@@ -395,6 +418,10 @@ impl AppState {
 /// row gives it `h_full`; the canvas beside it takes the remaining width.
 pub fn embedded_sidebar(state: AppState) -> impl IntoElement + 'static {
     let width_state = state.clone();
+    let tree_state = state.clone();
+    let list_state = state.clone();
+    let tree_ref = state.tree_list_ref;
+    let list_ref = state.image_list_ref;
     view()
         .flex_row()
         .h_full()
@@ -409,7 +436,30 @@ pub fn embedded_sidebar(state: AppState) -> impl IntoElement + 'static {
                 .border_r_1()
                 .border_color(move || tokens().border)
                 .overflow_hidden()
-                .child(tree_panel(state.clone(), true, state.tree_list_ref)),
+                // Folder tree on top; the selected folder's image list with thumbnails
+                // below (its own header + sort row, compact rows for the narrow sidebar).
+                .child(
+                    view()
+                        .flex_col()
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(tree_panel(tree_state, true, tree_ref)),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .border_t_1()
+                        .border_color(move || tokens().border)
+                        .child(crate::tree_list::image_list_panel(
+                            list_state,
+                            crate::tree_list::ImageListMode::Compact,
+                            list_ref,
+                        )),
+                ),
         )
         .child(resize_divider(state))
 }
@@ -750,10 +800,18 @@ fn tree_row_view(state: AppState, row: TreeRow) -> impl IntoElement + 'static {
 /// for tree navigation (arrows / F5) and F1 for settings.
 pub fn detached_tree_window(state: AppState) -> impl IntoElement + 'static {
     let root_ref = element_ref();
+    let tree_ref = element_ref();
+    let list_ref = element_ref();
     let s_focus = state.clone();
     let s_key = state.clone();
     let s_f1 = state.clone();
     let focus_state = state.clone();
+    // Folder-tree column width of the detached split (points, drag-resizable, local to this
+    // window like upstream's splitter; the embedded sidebar width stays persisted separately).
+    let split_width: Signal<f32> = signal(crate::tree_list::DETACHED_TREE_WIDTH_DEFAULT);
+    let split_drag: Rc<Cell<Option<(f32, f32)>>> = Rc::new(Cell::new(None));
+    let tree_state = state.clone();
+    let list_state = state.clone();
     spawn(async move {
         nsh_core::element::next_frame().await;
         root_ref.focus();
@@ -773,6 +831,7 @@ pub fn detached_tree_window(state: AppState) -> impl IntoElement + 'static {
         .on_key_down(move |event: &KeyEvent| {
             if event.key.as_str() == "Escape" {
                 s_key.tree_focused.set(false);
+                s_key.image_list_focused.set(false);
                 return;
             }
             if s_key.on_tree_key_event(event) {
@@ -784,7 +843,78 @@ pub fn detached_tree_window(state: AppState) -> impl IntoElement + 'static {
                 s_f1.dispatch(AppAction::ToggleSettings);
             }
         })
-        .child(tree_panel(state.clone(), false, element_ref()))
+        // Tree column on the left, image list (columns layout) on the right, drag divider
+        // between them (upstream detached window: folder tree + image file list side by side).
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .h_full()
+                        .flex_shrink_0()
+                        .w(move || px(split_width.get()))
+                        .border_r_1()
+                        .border_color(move || tokens().border)
+                        .overflow_hidden()
+                        .child(tree_panel(tree_state, false, tree_ref)),
+                )
+                .child(detached_split_divider(split_width, split_drag))
+                .child(
+                    view()
+                        .flex_col()
+                        .h_full()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(crate::tree_list::image_list_panel(
+                            list_state,
+                            crate::tree_list::ImageListMode::Columns,
+                            list_ref,
+                        )),
+                ),
+        )
+}
+
+/// Drag-to-resize divider of the detached window's tree / list split (local width signal; not
+/// persisted, mirroring the embedded sidebar's `resize_divider` interaction).
+fn detached_split_divider(
+    width: Signal<f32>,
+    drag: Rc<Cell<Option<(f32, f32)>>>,
+) -> impl IntoElement + 'static {
+    let d_down = drag.clone();
+    let d_move = drag.clone();
+    let d_up = drag;
+    view()
+        .w(px(DIVIDER_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .cursor(Cursor::ColResize)
+        .hover(|style| style.bg(move || tokens().accent))
+        .on_press_down(move |event: &PressEvent| {
+            d_down.set(Some((width.get_untracked(), event.position.x.0)));
+        })
+        .on_mouse_move(move |event: &MouseEvent| {
+            let Some((start_width, start_x)) = d_move.get() else {
+                return;
+            };
+            if event.pressed_button != Some(MouseButton::Left) {
+                d_move.set(None);
+                return;
+            }
+            let next = (start_width + (event.position.x.0 - start_x)).clamp(
+                crate::tree_list::DETACHED_TREE_WIDTH_MIN,
+                crate::tree_list::DETACHED_TREE_WIDTH_MAX,
+            );
+            if (next - width.get_untracked()).abs() > 0.01 {
+                width.set(next);
+            }
+        })
+        .on_press_up(move |_: &PressEvent| {
+            d_up.set(None);
+        })
 }
 
 /// The status-bar button that toggles the embedded directory tree (same action
