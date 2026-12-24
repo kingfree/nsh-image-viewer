@@ -161,7 +161,9 @@ fn init_logging_once() {
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
     if !enabled {
-        env_logger::init();
+        // The NSH dev runner (and `cargo test`) may already have installed a
+        // global logger; `env_logger::init()` would panic there.
+        let _ = env_logger::try_init();
         return;
     }
     let level = std::env::var("SIV_LOG_LEVEL")
@@ -174,7 +176,7 @@ fn init_logging_once() {
         let _ = log::set_boxed_logger(Box::new(logger));
         log::set_max_level(filter);
     } else {
-        env_logger::init();
+        let _ = env_logger::try_init();
     }
 }
 
