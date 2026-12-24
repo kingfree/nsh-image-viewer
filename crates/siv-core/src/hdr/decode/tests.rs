@@ -203,7 +203,10 @@ fn tone_map_preserves_alpha_and_maps_rgb_with_exposure() {
 
     let sdr = hdr_to_sdr_rgba8(&buffer, 0.0).expect("tone map valid buffer");
 
-    assert_eq!(sdr, vec![0, 0, 186, 128, 230, 123, 155, 255,]);
+    // `from_color_space` leaves `reference: Unknown` with Linear transfer, which is
+    // display-referred content: the IEC 61966-2-1 sRGB OETF path applies (no Reinhard,
+    // linear >1 clamps to white; 0.25 -> 137, 0.5 -> 188).
+    assert_eq!(sdr, vec![0, 0, 255, 128, 255, 137, 188, 255,]);
 }
 
 #[test]
@@ -219,7 +222,9 @@ fn tone_map_uses_exposure_ev_scale() {
 
     let sdr = hdr_to_sdr_rgba8(&buffer, 1.0).expect("tone map valid buffer");
 
-    assert_eq!(sdr, vec![155, 155, 155, 255]);
+    // Display-referred Linear (Unknown reference) uses the IEC sRGB OETF path:
+    // 0.25 * 2^1 = 0.5 linear -> sRGB code 188 (Reinhard would give 155).
+    assert_eq!(sdr, vec![188, 188, 188, 255]);
 }
 
 #[test]
@@ -244,7 +249,8 @@ fn tone_map_sanitizes_non_finite_rgb_values() {
 
     let sdr = hdr_to_sdr_rgba8(&buffer, 0.0).expect("tone map non-finite buffer");
 
-    assert_eq!(sdr, vec![0, 0, 255, 255, 155, 0, 255, 0]);
+    // Same display-referred Linear IEC path as above: 0.5 linear -> 188 sRGB code.
+    assert_eq!(sdr, vec![0, 0, 255, 255, 188, 0, 255, 0]);
 }
 
 #[test]

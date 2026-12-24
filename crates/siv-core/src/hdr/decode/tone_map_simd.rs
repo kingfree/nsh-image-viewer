@@ -200,6 +200,13 @@ pub(crate) fn hdr_to_sdr_rgba8_strip_preview(
 
 fn classify_strip_simd_path(buffer: &HdrImageBuffer, tf: HdrTransferFunction) -> StripSimdPath {
     if should_use_iec61966_tone_map_fallback(buffer, tf) {
+        // The IEC fast path only runs the OETF encode and assumes display-referred
+        // *linear* input. sRGB-transfer code values need the sRGB EOTF first (as the
+        // scalar reference does); otherwise 0.5 is re-encoded as linear 0.5 -> 188
+        // instead of decoded to 0.214 -> 128. Keep sRGB on the scalar path.
+        if tf == HdrTransferFunction::Srgb {
+            return StripSimdPath::Scalar;
+        }
         return match buffer.color_space {
             HdrColorSpace::LinearSrgb | HdrColorSpace::LinearScRgb => {
                 StripSimdPath::Iec61966SrgbLinearSrgb

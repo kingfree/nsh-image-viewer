@@ -307,8 +307,11 @@ fn sdr_preview_is_exposure_neutral_for_hdr_source_tiles() {
         .generate_sdr_preview(1, 1)
         .expect("generate SDR preview");
 
+    // Display-referred Linear (Unknown reference) uses the IEC 61966-2-1 sRGB OETF
+    // path, which clamps linear > 1 to white (4.0 -> 255; Reinhard would give 230).
+    // Exposure is still neutral (0 EV); user exposure is applied by HDR rendering uniforms.
     assert_eq!(
-        pixels[0], 230,
+        pixels[0], 255,
         "fallback previews intentionally use neutral exposure; user exposure is applied by HDR rendering uniforms"
     );
 }
