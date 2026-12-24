@@ -5,6 +5,7 @@
   "build": 1,
   "rust": "app",
   "root": "App",
+  "icon": "assets/icon.png",
   "singleInstance": true,
   "window": {
     "title": "nsh-image-viewer",

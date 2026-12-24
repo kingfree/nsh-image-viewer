@@ -1,0 +1,185 @@
+<#
+.SYNOPSIS
+  Builds the Windows x64 release package of nsh-image-viewer.
+
+.DESCRIPTION
+  Runs `nsh package --target windows`, then fixes up what the generic NSH
+  packager cannot know about this app:
+
+    1. Stages the MSVC OpenMP runtime (vcomp140.dll) next to the executable.
+       LibRaw is built with OpenMP and imports VCOMP140.DLL; the static CRT
+       (+crt-static) removes VCRUNTIME140.dll / MSVCP140.dll but not OpenMP.
+    2. Optionally signs <Name>.exe with signtool (before it is zipped and
+       installed, so the distributed copies carry the signature).
+    3. Rebuilds <Name>.zip from the fixed-up directory.
+    4. Recompiles <Name>-setup.exe from the generated Inno Setup script when
+       ISCC.exe (Inno Setup 6) is installed, so the installer ships
+       vcomp140.dll and the signed executable too.
+    5. Optionally signs the installer and prints the output files and hashes.
+
+  Run it from anywhere; it works on the repository root that contains this
+  script. Keep this file ASCII-only: Windows PowerShell 5.1 reads un-BOM'd
+  .ps1 files with the system ANSI code page.
+
+.PARAMETER SkipPackage
+  Reuse the existing .nsh\out directory (skip `nsh package`).
+
+.PARAMETER SkipInstaller
+  Do not recompile the Inno Setup installer.
+
+.PARAMETER SkipZip
+  Do not rebuild the .zip archive.
+
+.PARAMETER OutDir
+  Output directory (default: <repo>\.nsh\out).
+
+.PARAMETER CertSubject
+  Subject of a code signing certificate in the current user's certificate
+  store (signtool /n). Example: "Example Inc".
+
+.PARAMETER PfxPath
+  Path to a .pfx code signing certificate instead of CertSubject. Its password
+  is read from NSH_WINDOWS_CERT_PASSWORD.
+
+.PARAMETER TimestampUrl
+  RFC 3161 timestamp server (default: http://timestamp.digicert.com).
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\release-windows.ps1
+
+.EXAMPLE
+  # Signed release (certificate in the store)
+  powershell -ExecutionPolicy Bypass -File scripts\release-windows.ps1 -CertSubject "Example Inc"
+#>
+param(
+  [switch]$SkipPackage,
+  [switch]$SkipInstaller,
+  [switch]$SkipZip,
+  [string]$OutDir = "",
+  [string]$CertSubject = "",
+  [string]$PfxPath = "",
+  [string]$TimestampUrl = "http://timestamp.digicert.com"
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $Root
+
+$Meta = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "nsh.json") | ConvertFrom-Json
+$Name = $Meta.name
+if (-not $OutDir) { $OutDir = Join-Path $Root ".nsh\out" }
+
+Write-Host "== nsh-image-viewer Windows release ($Name $($Meta.version) build $($Meta.build))"
+
+if (-not $SkipPackage) {
+  & nsh package --target windows
+  if ($LASTEXITCODE -ne 0) { throw "nsh package failed with exit code $LASTEXITCODE" }
+}
+
+$AppDir = Join-Path $OutDir $Name
+$Exe = Join-Path $AppDir "$Name.exe"
+if (-not (Test-Path -LiteralPath $Exe)) { throw "Packaged executable not found: $Exe" }
+
+# A user's settings file must never ship (it is written next to the exe).
+$StaleSettings = Join-Path $AppDir "siv_settings.yaml"
+if (Test-Path -LiteralPath $StaleSettings) { Remove-Item -LiteralPath $StaleSettings -Force }
+
+# 1. MSVC OpenMP runtime imported by LibRaw.
+& (Join-Path $PSScriptRoot "ci\copy-vcomp140.ps1") -StagingDir $AppDir -Arch x64
+if (-not (Test-Path -LiteralPath (Join-Path $AppDir "vcomp140.dll"))) {
+  throw "vcomp140.dll was not staged (install Visual Studio 2022 C++ x64 redistributable files)"
+}
+
+function Find-SignTool {
+  $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  $kits = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+  if (Test-Path -LiteralPath $kits) {
+    $found = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+      Sort-Object Name -Descending |
+      ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" } |
+      Where-Object { Test-Path -LiteralPath $_ } |
+      Select-Object -First 1
+    if ($found) { return $found }
+  }
+  return $null
+}
+
+$WantSign = [bool]$CertSubject -or [bool]$PfxPath
+function Invoke-Sign([string]$File) {
+  $signtool = Find-SignTool
+  if (-not $signtool) { throw "signtool.exe not found (install the Windows SDK or run from a Developer PowerShell)" }
+  $signArgs = @("sign", "/fd", "SHA256", "/tr", $TimestampUrl, "/td", "SHA256")
+  if ($PfxPath) {
+    $signArgs += @("/f", $PfxPath)
+    if ($env:NSH_WINDOWS_CERT_PASSWORD) { $signArgs += @("/p", $env:NSH_WINDOWS_CERT_PASSWORD) }
+  } else {
+    $signArgs += @("/n", $CertSubject)
+  }
+  $signArgs += $File
+  Write-Host "   signtool sign $File"
+  & $signtool @signArgs
+  if ($LASTEXITCODE -ne 0) { throw "signtool failed for $File (exit $LASTEXITCODE)" }
+}
+
+# 2. Sign the app executable before it is archived or put into the installer.
+if ($WantSign) {
+  Invoke-Sign $Exe
+} else {
+  Write-Host "   (unsigned: pass -CertSubject or -PfxPath to sign)"
+}
+
+# 3. Rebuild the zip so it matches the directory (vcomp140.dll, signature).
+if (-not $SkipZip) {
+  $Zip = Join-Path $OutDir "$Name.zip"
+  if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
+  $Tar = Join-Path $env:SystemRoot "System32\tar.exe"
+  if (Test-Path -LiteralPath $Tar) {
+    # bsdtar writes standard forward-slash zip entries (Compress-Archive writes backslashes on .NET Framework).
+    & $Tar -a -c -f $Zip -C $OutDir $Name
+    if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to create $Zip (exit $LASTEXITCODE)" }
+  } else {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($AppDir, $Zip, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+  }
+  Write-Host "   zip: $Zip"
+}
+
+# 4. Rebuild the Inno Setup installer from the generated .iss.
+$Iss = Join-Path $OutDir "$Name.iss"
+$Setup = Join-Path $OutDir "$Name-setup.exe"
+if (-not $SkipInstaller -and (Test-Path -LiteralPath $Iss)) {
+  $Iscc = @(
+    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+    (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+    (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+  ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+  if ($Iscc) {
+    Write-Host "   Inno Setup: $Iscc"
+    & $Iscc /Q "/O$OutDir" $Iss
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+    if ($WantSign -and (Test-Path -LiteralPath $Setup)) { Invoke-Sign $Setup }
+  } else {
+    Write-Warning "Inno Setup 6 (ISCC.exe) not found; skipping $Name-setup.exe. Install it with: winget install JRSoftware.InnoSetup"
+  }
+}
+
+# 5. Summary.
+Write-Host ""
+Write-Host "Release artifacts in ${OutDir}:"
+$targets = @($AppDir, (Join-Path $OutDir "$Name.zip"), $Setup)
+foreach ($t in $targets) {
+  if (Test-Path -LiteralPath $t) {
+    $item = Get-Item -LiteralPath $t
+    if ($item.PSIsContainer) {
+      $bytes = (Get-ChildItem -LiteralPath $t -Recurse -File | Measure-Object Length -Sum).Sum
+      Write-Host ("  {0,-32} {1,12:N0} bytes (directory)" -f $item.Name, $bytes)
+    } else {
+      $hash = (Get-FileHash -LiteralPath $t -Algorithm SHA256).Hash
+      Write-Host ("  {0,-32} {1,12:N0} bytes  sha256 {2}" -f $item.Name, $item.Length, $hash)
+      if ($item.Name -eq "$Name.zip") {
+        Write-Host ("  {0,-32} {1,12:N0} bytes" -f "$Name.exe (in package)", (Get-Item -LiteralPath $Exe).Length)
+      }
+    }
+  }
+}
