@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nsh_core::element::{blocking, file_dialog, spawn};
+use nsh_core::element::{blocking, file_dialog};
 use nsh_core::prelude::*;
 use siv_extras::ops::{
     DeleteMode, FileOpError, FileOpOutcome, copy_file_to_dir, delete_with, move_file_to_dir,
@@ -220,7 +220,7 @@ impl AppState {
         let state = self.clone();
         let title = tr(&self.locale, "file_copy_cut.prompt");
         let start = self.copy_cut_dir.get_untracked();
-        spawn(async move {
+        self.spawn_task(async move {
             let mut dialog = file_dialog().title(title);
             if !start.trim().is_empty() && Path::new(start.trim()).is_dir() {
                 dialog = dialog.directory(PathBuf::from(start.trim()));
@@ -281,7 +281,7 @@ impl AppState {
         let worker_request = request.clone();
         let label = if request.cut { "Cutting" } else { "Copying" };
         self.note(format!("{label}: {}…", request.src.display()));
-        spawn(async move {
+        self.spawn_task(async move {
             let req = worker_request.clone();
             let result = blocking(move || {
                 let delay = if req.cut { CUT_FLUSH_DELAY } else { Duration::ZERO };
@@ -335,7 +335,7 @@ impl AppState {
             path.display()
         ));
         let state = self.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let target = path.clone();
             let mode = if permanent { DeleteMode::Permanent } else { DeleteMode::RecycleBin };
             let result = blocking(move || {

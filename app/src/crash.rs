@@ -152,6 +152,11 @@ fn copy_report_to_clipboard(text: &str) {
 /// truthy (`SIV_LOG_LEVEL`, default `info`; upstream `logging.rs` essentials),
 /// otherwise `env_logger` as before.
 pub fn init_logging() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(init_logging_once);
+}
+
+fn init_logging_once() {
     let enabled = std::env::var("SIV_LOG_FILE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);

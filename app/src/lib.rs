@@ -57,6 +57,9 @@ pub fn App() -> impl IntoElement {
     // Crash diagnostics first: Windows SEH capture + panic hook that writes a report
     // next to the executable (upstream src/startup/panic.rs essentials).
     crash::install();
+    // Logging: file logger next to the exe (SIV_LOG_FILE=1) or env_logger (RUST_LOG).
+    // Idempotent (Once), so both this and `main.rs` can call it.
+    crash::init_logging();
     // siv-ui design system: tokens + scrollbars are installed before the
     // first view is built (nsh.json also names theme.json so geometry is
     // right on the first frame); the persisted scheme is applied by the

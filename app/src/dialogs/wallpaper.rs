@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use nsh_core::element::{blocking, spawn};
+use nsh_core::element::blocking;
 use nsh_core::prelude::*;
 use siv_extras::wallpaper::{
     MonitorInfo, WallpaperMode, WallpaperTarget, current_wallpaper, execute_plan, plan_with_target,
@@ -96,7 +96,7 @@ impl AppState {
         self.wallpaper_busy.set(false);
         self.open_dialog(DialogId::Wallpaper);
         let state = self.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let probed = blocking(|| (probe_monitors(), current_wallpaper())).await;
             if state.dialog.get_untracked() != Some(DialogId::Wallpaper) {
                 // The dialog was closed meanwhile: keep the monitors for the next open.
@@ -133,7 +133,7 @@ impl AppState {
         self.wallpaper_busy.set(true);
         self.note(tr(&self.locale, "wallpaper.applying"));
         let state = self.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let (mode, target) = resolve_choice(&mode, &target);
             let worker_path = path.clone();
             let result = blocking(move || -> Result<Vec<String>, String> {
@@ -369,4 +369,5 @@ mod tests {
         assert_eq!(view.height, 2160);
         assert_eq!(view.index, 0);
     }
+
 }

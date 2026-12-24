@@ -8,7 +8,7 @@
 //! only when the user presses Apply / confirms Remove (never from tests).
 
 use siv_core::formats::{FormatGroup, get_registry};
-use nsh_core::element::{blocking, spawn};
+use nsh_core::element::blocking;
 use nsh_core::prelude::*;
 use siv_ui::prelude::*;
 use siv_ui::theme::tokens;
@@ -188,7 +188,7 @@ impl AppState {
             return;
         }
         let state = self.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let exts = extensions.clone();
             let rows = blocking(move || status_rows(&exts)).await.ok();
             if let Some(rows) = rows {
@@ -210,7 +210,7 @@ impl AppState {
         self.assoc_busy.set(true);
         self.note("Registering file associations…");
         let state = self.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let exts = extensions.clone();
             let result = blocking(move || register_associations_worker(&exts)).await;
             state.assoc_busy.set(false);
@@ -254,7 +254,7 @@ impl AppState {
         self.assoc_busy.set(true);
         self.note("Removing file associations…");
         let state = self.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let exts = extensions.clone();
             let result = blocking(move || unregister_associations_worker(&exts)).await;
             state.assoc_busy.set(false);

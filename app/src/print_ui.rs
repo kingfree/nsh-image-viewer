@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nsh_core::element::set_timeout;
 use siv_extras::print::{self, PrintMode};
 use siv_render::{Rect as RenderRect, Vec2};
 use siv_viewer::CanvasMetrics;
@@ -120,7 +119,7 @@ impl AppState {
 
     fn schedule_print_poll(&self) {
         let state = self.clone();
-        set_timeout(Duration::from_millis(PRINT_POLL_MS), move || state.poll_print());
+        self.set_bg_timeout(Duration::from_millis(PRINT_POLL_MS), move || state.poll_print());
     }
 
     /// Non-blocking poll of the print worker's `PrintHandle` (timer + pump). While the

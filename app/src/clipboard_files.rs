@@ -23,10 +23,16 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("File not found: {}", path.display()));
     }
-    // Absolute path so Explorer pastes into the folder the user is looking at.
-    let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Absolute path so Explorer pastes into the folder the user is looking at. Use
+    // std::path::absolute (not canonicalize): no \\?\ prefix, which some drop targets reject.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let absolute = absolute.to_string_lossy();
-    let wide: Vec<u16> = absolute.encode_utf16().chain(std::iter::once(0)).collect();
+    // CF_HDROP / fWide lists are terminated by a double NUL (path, NUL, NUL).
+    let wide: Vec<u16> = absolute
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .chain(std::iter::once(0))
+        .collect();
     let header_size = std::mem::size_of::<DROPFILES>();
     let payload_bytes = wide.len() * std::mem::size_of::<u16>();
     let total = header_size + payload_bytes;

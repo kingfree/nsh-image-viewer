@@ -14,7 +14,7 @@ pub mod wallpaper;
 
 use std::path::{Path, PathBuf};
 
-use nsh_core::element::{blocking, set_clipboard_text, spawn};
+use nsh_core::element::{blocking, set_clipboard_text};
 use nsh_core::prelude::*;
 use siv_extras::metadata::{self, MetadataError, TagRow};
 use siv_ui::prelude::*;
@@ -165,6 +165,10 @@ impl AppState {
     pub fn open_dialog(&self, id: DialogId) {
         self.alert.set(None);
         self.dialog.set(Some(id));
+        // A modal takes the keyboard: the tree no longer owns arrows/F5.
+        if self.tree_focused.get_untracked() {
+            self.tree_focused.set(false);
+        }
     }
 
     /// Closes the current modal dialog.
@@ -187,6 +191,9 @@ impl AppState {
     pub fn show_alert(&self, alert: AlertState) {
         self.dialog.set(None);
         self.alert.set(Some(alert));
+        if self.tree_focused.get_untracked() {
+            self.tree_focused.set(false);
+        }
     }
 
     /// Dismisses the alert without running its action.
@@ -251,7 +258,7 @@ impl AppState {
         self.exif_status.set(MetaStatus::Loading);
         let state = self.clone();
         let expected = path.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let result = blocking(move || metadata::read_exif_rows(&path)).await;
             if state.dialog.get_untracked() != Some(DialogId::Exif)
                 || state.file_path.get_untracked().as_deref() != Some(expected.to_string_lossy().as_ref())
@@ -292,7 +299,7 @@ impl AppState {
         self.xmp_status.set(MetaStatus::Loading);
         let state = self.clone();
         let expected = path.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let result = blocking(move || metadata::read_xmp(&path)).await;
             if state.dialog.get_untracked() != Some(DialogId::Xmp)
                 || state.file_path.get_untracked().as_deref() != Some(expected.to_string_lossy().as_ref())
@@ -327,11 +334,6 @@ impl AppState {
     }
 }
 
-/// Whether the active dialog still shows `path` (guards stale workers).
-pub(crate) fn dialog_shows_path(state: &AppState, dialog: DialogId, path: &Path) -> bool {
-    state.dialog.get_untracked() == Some(dialog)
-        && state.file_path.get_untracked().as_deref() == Some(path.to_string_lossy().as_ref())
-}
 
 /// A fixed-height scroll region for modal bodies. `siv_ui::scroll_area` is
 /// `flex: 1` (flex-basis 0), which collapses to zero height inside an

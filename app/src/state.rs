@@ -16,8 +16,8 @@ use std::sync::mpsc::Sender;
 use nsh_core::desktop::WindowMode;
 use nsh_core::element::desktop::{WindowRef, popup_menu_at, quit};
 use nsh_core::element::{
-    Appearance, ContextMenuEvent, ElementRef, KeyEvent, MouseButton, MouseEvent, PressEvent,
-    Signal, SignalEquals, WheelEvent, file_dialog, signal, signal_with, spawn,
+    Appearance, ContextMenuEvent, ElementRef, KeyEvent, MouseButton, MouseEvent, Owner,
+    PressEvent, Signal, SignalEquals, WheelEvent, file_dialog, signal, signal_with, spawn,
 };
 use siv_core::context_menu::model::{
     ContextMenuConfigFile, default_context_menu_config_file,
@@ -143,6 +143,11 @@ pub struct AppState {
     /// The focusable tree list (embedded sidebar or detached window), focused
     /// when the user clicks in the tree so arrow keys drive it.
     pub tree_list_ref: ElementRef,
+    /// Long-lived task owner for workers started from dialog / row listeners.
+    /// Plain `spawn` tasks end with the listener's owner (a dialog's `when`
+    /// branch is disposed as soon as the dialog closes), so file ops, print
+    /// polling and association / wallpaper workers are spawned under this root.
+    pub bg_owner: Owner,
     /// Latest GPU-view layout size (physical pixels + pixels per point).
     pub canvas_metrics: Rc<Cell<Option<CanvasMetrics>>>,
     /// The headless viewer controller (created once settings finished
@@ -318,11 +323,13 @@ impl AppState {
         saver: Option<Sender<Settings>>,
     ) -> Self {
         let status = tr(&locale, "status.open_dir_hint");
+        let (bg_owner, ()) = nsh_core::element::create_root(|| {});
         Self {
             bridge,
             window,
             root_ref,
             tree_list_ref,
+            bg_owner,
             canvas_metrics: Rc::new(Cell::new(None)),
             viewer: Rc::new(RefCell::new(None)),
             wake_tx,
@@ -421,6 +428,29 @@ impl AppState {
             tree_error: signal(None),
             tree_drag: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Spawns an engine-thread background task under the app's long-lived owner,
+    /// so it keeps running after the dialog / row that started it unmounts.
+    /// Use this for every worker started from a dialog button, menu item or row
+    /// listener (file ops, drain loops, registry / wallpaper / metadata reads).
+    pub fn spawn_task<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        let owner = self.bg_owner;
+        owner.run(|| {
+            let _ = spawn(future);
+        });
+    }
+
+    /// Schedules `action` after `delay` under the long-lived task owner (so a
+    /// timer armed from a dialog / row listener survives its unmount).
+    pub fn set_bg_timeout(&self, delay: std::time::Duration, action: impl FnOnce() + 'static) {
+        let owner = self.bg_owner;
+        owner.run(|| {
+            nsh_core::element::set_timeout(delay, action);
+        });
     }
 
     // ------------------------------------------------------------------
@@ -788,6 +818,7 @@ impl AppState {
                 } else {
                     self.dialog.set(None);
                     self.alert.set(None);
+                    self.tree_focused.set(false);
                     self.settings_open.set(true);
                     self.note("Settings panel opened");
                 }

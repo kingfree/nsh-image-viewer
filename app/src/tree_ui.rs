@@ -459,7 +459,6 @@ fn resize_divider(state: AppState) -> impl IntoElement + 'static {
 /// row list. Used by the embedded sidebar and the detached window.
 pub fn tree_panel(state: AppState, embedded: bool, list_ref: ElementRef) -> impl IntoElement + 'static {
     let s_focus = state.clone();
-    let s_blur = state.clone();
     let s_empty = state.clone();
     let s_count = state.clone();
     let s_keys = state.clone();
@@ -537,11 +536,6 @@ pub fn tree_panel(state: AppState, embedded: bool, list_ref: ElementRef) -> impl
                 .on_focus(move || {
                     if !s_focus.tree_focused.get_untracked() {
                         s_focus.tree_focused.set(true);
-                    }
-                })
-                .on_blur(move || {
-                    if s_blur.tree_focused.get_untracked() {
-                        s_blur.tree_focused.set(false);
                     }
                 })
                 .child(rows_list),

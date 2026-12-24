@@ -440,3 +440,48 @@ mapping (3 tests pass).
 - **Testing scope.** Visual verification was done on Windows desktop at 200 % display scale
   in dark and light; macOS/Linux and the web, a real screen-reader pass, and the
   reduced-motion toggle were not run in this round (NSH handles those at the platform layer).
+
+## 8. Wire wave — directory tree, pixel inspector, metadata and backend dialogs
+
+New surfaces added when the real backends were wired in (round 3); all compose `siv_ui`
+controls and read `tokens()` only.
+
+| Surface | Composition | States |
+|---|---|---|
+| Directory tree sidebar | `view()` column on `card` with a 1 pt `border` right hairline, 32 pt title strip (`strong` title + `caption` busy text + Ghost icon buttons ⧉ / ✕), sort header (three Ghost Small buttons Name/Size/Modified, active column `.selected` = accent fill, plus a ▴/▾ Ghost icon button), virtualized `nsh_core::element::list` (`content_padding` 4, rows recycled via `dynamic` from snapshot data, `key_at` row identity) | loading caption in the title strip, error line in `danger` under the header, empty state (`label` muted + `caption` hint), row second line "Loading…" (`caption`) or scan error (`error_text`) indented under the row; rows: twisty `icon_button` (▸ / ▾ / … while loading, or a 24 pt spacer), kind glyph in `icon_muted`, label `list_row` (hover `accent`, selected fill, inset focus ring); chevron/placeholder glyphs are plain Unicode symbols |
+| Sidebar resize divider | 5 pt `view` with `cursor(ColResize)`; `hover` wash uses `accent` (shared motion preset); drag clamps 180–520 pt, width persisted in `Settings::directory_tree_embedded_panel_width` | hover wash; no animation during drag (like canvas pan) |
+| Status bar | existing 24 pt `status_bar`; right slot now shows the pixel hover readout (`x, y  #RRGGBB  RGBA(r, g, b, a)`, tabular, `muted_foreground`, falls back to pointer coords) and the directory-tree toggle `icon_button` (▤, `.selected` when the sidebar is open) | readout "—, —" without a pointer, "x, y  …" while a tiled pixel is not resident |
+| Pixel inspector overlay | `canvas(move || Painter::new()…)` absolute over the GPU view with `pointer_events(None)`: hover pixel cell outline (1 pt `foreground` inside a 2.5 pt `canvas` halo) and the Shift+click selection rectangle (1.5 pt / 4 pt halo) — high-contrast double stroke like upstream | no motion (follows the pointer); drawn only while hovering the image or while a selection is in progress |
+| EXIF / XMP dialogs | 560 pt `modal_dialog` with fixed-height scroll body; rows = `caption` group (48 pt) + `caption` label (150 pt, truncate) + Ghost Small `button` value (click copies the value, hover wash); footer Secondary "Copy EXIF/XMP" + Primary Close | loading placeholder (muted surface, label + caption), empty placeholder + format hint, error placeholder with `error_text`, caption "Click a value to copy…" |
+| Pixel-region dialog | 640 pt `modal_dialog`: summary line (`label`), format caption + large-region warning (`error_text`), scrolling swatch grid (data colours, black/white text by luminance), footer Secondary "Copy Text" (disabled until loaded) + Primary OK | loading placeholder (muted surface, label "Loading pixel data…" + hint), empty-region caption, warning line while ≥ 64 px per side |
+| Copy/Cut, Wallpaper, File-association dialogs | existing `modal_dialog` layouts; seam hint boxes removed; wallpaper shows the current system wallpaper (`caption` label + 2-line `text_xs` muted path, "Querying system wallpaper…" while loading), target select rebuilt through `dynamic` when monitors arrive; associations show a status summary caption ("Registered for N of M listed formats"), per-format ✓ in `success`, Apply `.busy` + `.disabled` while a worker runs | loading captions, busy buttons, failure `modal_dialog().alert(true)` alerts (title + message + Primary OK) |
+
+**Motion inventory additions:** rows reuse `hover_colors` 120 ms and the base button press states; the
+divider hover wash uses the same 120 ms preset; the overlay, hover readout and metadata rows have no
+motion (state changes are immediate, like the OSD). Dialogs keep the shared `modal_dialog` entrance.
+
+**Finishing checklist (wire surfaces, checked on `docs/screenshots/app-wire-*.png`, dark; light via the
+same `tokens()` roles):**
+
+- **Radius / nesting — passed.** Sidebar is a flat panel (no card radius); rows 4 pt (`radius-sm`),
+  dialogs 12 pt with 6 pt controls; overlay rectangles are intentionally square (pixel-accurate cells).
+- **Typography — passed.** Tree title `strong` (text-sm medium), busy/empty/status `caption` (xs),
+  row label text-sm, second line xs; dialogs use the existing label/caption/error roles.
+- **Spacing — passed.** Tree: 4 pt list padding, 8 pt title inset, 12 pt header fix, 16 pt per depth
+  level (TREE_INDENT), 4 pt gap between twisty / glyph / label; rows 28 pt.
+- **Colour — passed.** Only `tokens()`: `card`, `border`, `accent`, `foreground`, `muted_foreground`,
+  `icon_muted`, `danger`, `success`, `canvas`; the overlay resolves `foreground`/`canvas` for the
+  active scheme; no raw colours in the new feature code except the pixel-swatch data grid (pixel data).
+- **Hover / pressed / focus — passed.** Rows: accent hover wash, muted active, selected accent fill,
+  inset −2 pt ring; twisty and icon buttons: Ghost variant with shared states + focus-visible ring;
+  divider hover wash; tag values are Ghost buttons with hover wash; all disabled/busy controls dim.
+- **Content states — passed.** Loading (busy captions, placeholders, busy button), empty (tree, EXIF,
+  XMP, pixel region), error (places error / scan error second line / metadata error / file-op and
+  wallpaper alerts), success notes in the status bar.
+- **Accessibility — partial.** Rows/buttons carry accessible names (`list_row` label, icon-button
+  labels "Expand"/"Collapse", "Hide directory tree", "Open in new window", "Toggle directory tree");
+  the overlay is decorative (pointer-events none) and the status readout carries the same values as
+  text. Nothing relies on colour alone (✓ mark, captions, error text).
+- **Limits.** The sidebar divider is pointer-drag only (no keyboard resize); the tree list's row
+  recycle uses `dynamic` per cell (visible cells rebuilt on snapshot change — fine for dozens of rows,
+  revisit if the tree grows to thousands of visible rows); icon glyphs are Unicode (no SVG icon set).

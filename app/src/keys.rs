@@ -969,4 +969,15 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn runtime_map_maps_shift_delete_to_permanent_delete() {
+        let map = default_runtime_map();
+        assert_eq!(map.get(&KeyChord::key(MOD_NONE, Key::Delete)), Some(&AppAction::Delete));
+        assert_eq!(map.get(&KeyChord::key(MOD_SHIFT, Key::Delete)), Some(&AppAction::PermanentDelete));
+        let config = siv_core::hotkeys::model::default_hotkey_config_file();
+        let validation = siv_core::hotkeys::validate::validate_hotkey_config(&config);
+        let perm = validation.runtime_bindings.iter().find(|b| b.action_id == siv_core::hotkeys::model::HotkeyActionId::PermanentDelete);
+        assert!(perm.is_some(), "no runtime binding for PermanentDelete: {:?}", validation.runtime_bindings.iter().map(|b| (b.action_id, b.chord.display_string())).collect::<Vec<_>>());
+    }
 }

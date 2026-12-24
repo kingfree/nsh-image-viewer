@@ -9,7 +9,7 @@
 //! may have smaller dimensions than the logical image (RAW bootstrap preview, HDR SDR
 //! fallback): the normalized coordinates map into the source's own grid.
 
-use nsh_core::element::{blocking, set_clipboard_text, spawn};
+use nsh_core::element::{blocking, set_clipboard_text};
 use nsh_core::prelude::*;
 use siv_core::constants::PIXEL_REGION_MAX_DIM;
 use siv_core::geom::{Pos2, Rect as CoreRect};
@@ -343,7 +343,7 @@ impl AppState {
         }));
         self.open_dialog(DialogId::PixelRegion);
         let state = self.clone();
-        spawn(async move {
+        self.spawn_task(async move {
             let grid = blocking(move || source.extract_region(rect.x0, rect.y0, rect.x1, rect.y1)).await;
             if state.pixel_region_gen.get() != generation {
                 return;
