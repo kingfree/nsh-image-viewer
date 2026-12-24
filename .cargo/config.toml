@@ -1,3 +1,9 @@
+# nsh-image-viewer: native decode libraries come from vcpkg (manifest at the
+# repository root). `force = false` keeps an explicit environment overriding.
+[env]
+VCPKG_ROOT = { value = "C:/Users/mei/vcpkg", force = false }
+VCPKG_VISUAL_STUDIO_PATH = { value = "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community", force = false }
+
 # macOS Deployment Target Configuration
 # Sets the minimum supported version to macOS 11.0 (Big Sur)
 
