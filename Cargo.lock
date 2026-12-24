@@ -4437,6 +4437,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "siv-tree"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "log",
+ "parking_lot 0.13.0",
+ "siv-core",
+]
+
+[[package]]
 name = "siv-ui"
 version = "0.1.0"
 dependencies = [
