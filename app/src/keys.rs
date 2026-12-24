@@ -485,10 +485,7 @@ pub const DEFAULT_BINDINGS: &[(KeyChord, AppAction)] = &[
         AppAction::ToggleTray,
     ),
     (KeyChord::key(MOD_CTRL, Key::Char('o')), AppAction::PickDirectory),
-    (
-        KeyChord::key(MOD_CTRL, Key::Char('t')),
-        AppAction::ToggleDirectoryTreeNav,
-    ),
+    (KeyChord::key(MOD_CTRL, Key::Char('t')), AppAction::ToggleDirectoryTree),
 ];
 
 /// The action a chord is bound to by default, if any.
@@ -544,7 +541,7 @@ pub fn app_action_for_hotkey(id: HotkeyActionId) -> Option<AppAction> {
         CutTo => AppAction::CutTo,
         ToggleTray => AppAction::ToggleTray,
         PickDirectory => AppAction::PickDirectory,
-        ToggleDirectoryTreeNav => AppAction::ToggleDirectoryTreeNav,
+        ToggleDirectoryTreeNav => AppAction::ToggleDirectoryTree,
     })
 }
 
@@ -950,7 +947,7 @@ mod tests {
         assert_eq!(action("ctrl+shift+x"), Some(AppAction::CutTo));
         assert_eq!(action("ctrl+shift+t"), Some(AppAction::ToggleTray));
         assert_eq!(action("ctrl+o"), Some(AppAction::PickDirectory));
-        assert_eq!(action("ctrl+t"), Some(AppAction::ToggleDirectoryTreeNav));
+        assert_eq!(action("ctrl+t"), Some(AppAction::ToggleDirectoryTree));
         assert_eq!(action("ctrl+right"), Some(AppAction::RotateCW));
         assert_eq!(action("alt+wheeldown"), Some(AppAction::RotateCW));
         assert_eq!(action("ctrl+left"), Some(AppAction::RotateCCW));

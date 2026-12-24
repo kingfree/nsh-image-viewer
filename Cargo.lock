@@ -2699,10 +2699,13 @@ dependencies = [
  "nsh-platform-windows",
  "rust-i18n",
  "siv-core",
+ "siv-extras",
  "siv-render",
+ "siv-tree",
  "siv-ui",
  "siv-viewer",
  "tokio",
+ "windows",
 ]
 
 [[package]]

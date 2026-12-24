@@ -173,6 +173,8 @@ impl AppState {
             settings.font_family.clone()
         });
         self.settings.set(settings.clone());
+        // Directory-tree model (Places loader thread) + persisted sidebar state.
+        self.init_tree();
 
         // Hotkeys and the context menu config.
         self.hotkey_config.set(hotkeys.clone());
@@ -233,6 +235,9 @@ impl AppState {
     /// Drains viewer work (non-blocking), mirrors a changed snapshot into the
     /// signals, persists viewer-side setting changes, and re-arms timers.
     pub fn pump_and_sync(&self) {
+        // Directory-tree workers share this wake channel: drain their results and
+        // forward open requests before the viewer's own pump.
+        self.pump_tree();
         let cycle = {
             let mut slot = self.viewer.borrow_mut();
             let Some(core) = slot.as_mut() else {
@@ -322,15 +327,19 @@ impl AppState {
     /// Copies the viewer's snapshot into the shell's fine-grained signals,
     /// only writing signals whose value changed.
     pub fn apply_snapshot(&self, snap: &ViewerSnapshot) {
+        let previous_index = self.index.get_untracked();
         set_changed(&self.file_name, snap.file_name.clone());
 
-        // File size is not in the snapshot: fetch it off the engine thread
-        // when the current path changes.
+        // File size comes from the scanner's snapshot; right after OpenFile (before the
+        // parent scan finishes) it is None, so fall back to an off-thread metadata read.
         let path_str = snap
             .file_path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
-        if set_changed(&self.file_path, path_str.clone()) {
+        let path_changed = set_changed(&self.file_path, path_str.clone());
+        if let Some(size) = snap.file_size {
+            set_changed(&self.file_size, Some(size));
+        } else if path_changed {
             set_changed(&self.file_size, None);
             if let Some(path) = snap.file_path.clone() {
                 let state = self.clone();
@@ -362,10 +371,36 @@ impl AppState {
         set_changed(&self.resolution, snap.dimensions.map(|[w, h]| (w, h)));
         set_changed(&self.zoom_percent, snap.zoom_percent);
         set_changed(&self.zoom_factor, snap.zoom_factor);
+        set_changed(&self.pan, snap.pan);
         set_changed(&self.scale_mode, osd_scale_mode(snap.scale_mode));
         set_changed(&self.rotation_deg, snap.rotation as i32 * 90);
         set_changed(&self.exposure_ev, snap.hdr.exposure_ev);
         set_changed(&self.hdr, Some(snap.hdr.clone()));
+        set_changed(&self.image_mode, snap.image_mode.unwrap_or(siv_viewer::ImageMode::Static));
+        set_changed(&self.raw_info, snap.raw_info.clone());
+        set_changed(&self.psd_info, snap.psd_info.clone());
+        // Pixel-inspector source dimensions (may differ from the logical dimensions for
+        // RAW bootstrap previews / HDR SDR fallbacks); cheap Arc clone on the engine thread.
+        let pixel_dims = {
+            let slot = self.viewer.borrow();
+            slot.as_ref()
+                .and_then(|core| core.pixel_source())
+                .map(|source| {
+                    let (w, h) = source.dimensions();
+                    (w, h)
+                })
+        };
+        set_changed(&self.pixel_source_dims, pixel_dims);
+        // The current image changed: the hover readout belongs to the old one.
+        if path_changed || snap.index != previous_index {
+            self.pixel_first.set(None);
+            if self.hover_pixel.get_untracked().is_some() {
+                self.hover_pixel.set(None);
+            }
+            if let Some(pos) = self.pointer.get_untracked() {
+                self.update_hover_pixel(pos);
+            }
+        }
         set_changed(&self.stage, snap.loading.stage);
         set_changed(&self.error, snap.error.clone());
         set_changed(&self.scanning, snap.scanning);
@@ -397,6 +432,10 @@ impl AppState {
         let metrics = CanvasMetrics::new(width, height, scale);
         if self.canvas_metrics.replace(Some(metrics)) == Some(metrics) {
             return;
+        }
+        // Reactive copy for the pixel-inspector overlay painter.
+        if self.canvas_layout.get_untracked() != Some(metrics) {
+            self.canvas_layout.set(Some(metrics));
         }
         log::debug!(
             target: "app.viewer",

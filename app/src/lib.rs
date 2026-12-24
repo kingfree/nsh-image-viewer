@@ -25,15 +25,20 @@ rust_i18n::i18n!("../locales", fallback = "en");
 pub mod actions;
 pub mod audio;
 mod canvas;
+pub mod clipboard_files;
 pub mod context_menu;
+pub mod crash;
 pub mod dialogs;
 pub mod i18n;
 pub mod keys;
 pub mod osd;
 mod persist;
+pub mod pixel_inspector;
 mod platform;
+pub mod print_ui;
 pub mod settings_ui;
 mod state;
+pub mod tree_ui;
 mod ui;
 mod viewer;
 
@@ -49,6 +54,9 @@ fn native(registry: &mut Registry) {
 /// the desktops, the app's screen off them.
 #[component]
 pub fn App() -> impl IntoElement {
+    // Crash diagnostics first: Windows SEH capture + panic hook that writes a report
+    // next to the executable (upstream src/startup/panic.rs essentials).
+    crash::install();
     // siv-ui design system: tokens + scrollbars are installed before the
     // first view is built (nsh.json also names theme.json so geometry is
     // right on the first frame); the persisted scheme is applied by the
@@ -86,6 +94,8 @@ pub fn App() -> impl IntoElement {
 fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoElement {
     let window = nsh_core::element::desktop::current_window();
     let root_ref = element_ref();
+    // Focusable directory-tree list ref (embedded sidebar; see tree_ui.rs).
+    let tree_ref = element_ref();
 
     // Engine-thread wake channel: the viewer's `wake` callback (worker
     // threads) and every handler send on the unbounded side; the pump task
@@ -94,7 +104,7 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
     // Debounced YAML saver thread (settings are loaded on a blocking worker
     // in `start_viewer`; never on the engine thread).
     let saver = persist::spawn_saver();
-    let state = AppState::new(window, bridge, root_ref, locale, wake_tx, saver);
+    let state = AppState::new(window, bridge, root_ref, tree_ref, locale, wake_tx, saver);
 
     // Startup language (system -> shipped locale) and appearance.
     state.apply_initial_preferences();

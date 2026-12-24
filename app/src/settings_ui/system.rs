@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! System settings tab (upstream `src/ui/settings/system.rs`): minimize to
-//! tray on close and the Windows file-association section. The association
-//! backend (registry writes) lands with `siv-extras`; the buttons open the
-//! checklist dialog and the confirm alert, which call the seam.
+//! tray on close and the Windows file-association section. The buttons open the
+//! checklist dialog and the confirm alert; the real HKCU writes run on a worker
+//! (siv_extras::assoc) only after the user confirms.
 
 use nsh_core::prelude::*;
 use siv_ui::prelude::*;
 
 use crate::dialogs::{AlertAction, AlertState};
 use crate::i18n::tr;
-use crate::settings_ui::{clean, seam_note};
+use crate::settings_ui::clean;
 use crate::state::AppState;
 
 pub fn system_tab(state: AppState) -> impl IntoElement + 'static {
@@ -63,8 +63,7 @@ pub fn system_tab(state: AppState) -> impl IntoElement + 'static {
                             ControlSize::Small,
                             move || remove_assoc_confirm(&s_remove),
                         )),
-                )
-                .child(seam_note("win.assoc_seam_hint", state)),
+                ),
         ))
 }
 
