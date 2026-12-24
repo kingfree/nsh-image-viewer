@@ -90,6 +90,17 @@ if (-not (Test-Path -LiteralPath (Join-Path $AppDir "vcomp140.dll"))) {
   throw "vcomp140.dll was not staged (install Visual Studio 2022 C++ x64 redistributable files)"
 }
 
+# 1b. GPL-3.0 distribution texts next to the exe (the generated .iss installs
+#     everything in the staged directory).
+foreach ($doc in @("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "README_CN.md")) {
+  $srcDoc = Join-Path $Root $doc
+  if (Test-Path -LiteralPath $srcDoc) {
+    Copy-Item -LiteralPath $srcDoc -Destination (Join-Path $AppDir $doc) -Force
+  } else {
+    Write-Warning "release doc not found: $doc"
+  }
+}
+
 function Find-SignTool {
   $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
@@ -156,6 +167,13 @@ if (-not $SkipInstaller -and (Test-Path -LiteralPath $Iss)) {
   ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
   if ($Iscc) {
     Write-Host "   Inno Setup: $Iscc"
+    # Show the GPL-3.0 license page in the installer.
+    $issText = Get-Content -Raw -Encoding UTF8 $Iss
+    $licenseFile = Join-Path $AppDir "LICENSE"
+    if (($issText -notmatch '(?m)^LicenseFile=') -and (Test-Path -LiteralPath $licenseFile)) {
+      $issText = $issText -replace '(?m)^(WizardStyle=modern)\r?$', ("$1" + "`r`nLicenseFile=" + $licenseFile)
+      Set-Content -LiteralPath $Iss -Value $issText -Encoding UTF8
+    }
     & $Iscc /Q "/O$OutDir" $Iss
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
     if ($WantSign -and (Test-Path -LiteralPath $Setup)) { Invoke-Sign $Setup }
