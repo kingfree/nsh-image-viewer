@@ -136,6 +136,8 @@ pub enum WallpaperMode { Fill, Fit, Stretch, Tile, Center, Span, PerMonitor } //
 pub enum WallpaperCrateMode { Crop, Fit, Stretch, Tile, Center, Span }        // to_wallpaper_crate(), as_str()
 pub enum WindowsPosition { Center, Fill, Fit, Span, Stretch, Tile }           // from_mode(), as_str()
 pub struct MonitorInfo { pub id, pub label, pub description: String, pub width: u32, pub height: u32 }
+impl MonitorInfo { pub fn supports_per_monitor(&self) -> bool }               // == is_desktop_wallpaper_id(&self.id)
+pub fn is_desktop_wallpaper_id(id: &str) -> bool;                             // \\?\DISPLAY#… device path vs \\.\DISPLAYn / pseudo ids
 pub enum WallpaperTarget { AllMonitors, Monitor(String) }
 pub enum WallpaperCall { Global { mode: WallpaperCrateMode }, PerMonitor { position: WindowsPosition, monitor_ids: Vec<String> } }
 pub struct WallpaperPlan { pub requested_mode, pub call, pub degraded: bool, pub upscaled: bool, pub image_size: (u32,u32) } // describe(&Path) -> Vec<String>
@@ -143,25 +145,79 @@ pub enum WallpaperError { NotFound(PathBuf), GlobalFailed(String), PerMonitorFai
 
 pub fn plan(mode: WallpaperMode, monitors: &[MonitorInfo], image_size: (u32, u32)) -> WallpaperPlan;  // PURE
 pub fn plan_with_target(mode, target: &WallpaperTarget, monitors, image_size) -> WallpaperPlan;       // PURE
-pub fn probe_monitors() -> Vec<MonitorInfo>;          // IDesktopWallpaper; empty on failure/non-Windows
-pub fn current_wallpaper() -> Option<String>;         // wallpaper::get()
+pub fn probe_monitors() -> Vec<MonitorInfo>;          // IDesktopWallpaper, EnumDisplayMonitors fallback; empty on non-Windows
+pub fn current_wallpaper() -> Option<String>;         // wallpaper::get() (read-only; needs no COM)
 pub fn apply(path: &Path, mode: WallpaperMode) -> Result<WallpaperPlan, WallpaperError>; // probes + plan + executes (blocking)
 pub fn execute_plan(path: &Path, plan: &WallpaperPlan) -> Result<(), WallpaperError>;
 ```
 
-Plan rules: `Fill/Fit/Stretch/Tile/Center` → global `wallpaper` call (`Fill` maps to `wallpaper::Mode::Crop`
-= `DWPOS_FILL`, same as upstream `str_to_mode`; `parse` also accepts upstream `"Crop"`). `Span` → global
-`Span` only when 2+ monitors; with 0–1 monitors it degrades to global `Fill` (`degraded = true`).
-`PerMonitor` → `IDesktopWallpaper::SetPosition(Fill)` + `SetWallpaper` for every monitor id; with no monitor
-list it degrades to global `Fill`. A `Monitor(id)` target → `PerMonitor` call with that position (for
-`Span` on one monitor: position `Fill`, `degraded = true`). `upscaled` = image smaller than a target monitor
-in either dimension (unknown 0×0 size never upscales).
+### Monitor probe (Windows; fixed in round 2)
 
-Execution: global = `wallpaper::set_mode` then `set_from_path`; per-monitor = COM `IDesktopWallpaper` with
-`siv_core::wic::ComGuard` (MTA), and if the per-monitor call fails the plan's global fallback runs
-(`Fill`), like upstream; only if both fail → `PerMonitorFailed`. `apply` checks the path exists before any
-OS call.
+* COM is initialised on the **calling thread** by a local `ComInit` guard: `CoInitializeEx(None,
+  COINIT_APARTMENTTHREADED)` first; `RPC_E_CHANGED_MODE` is accepted (thread already has an apartment, e.g. an
+  MTA NSH worker or an initialised UI thread); MTA is retried if STA cannot be initialised. `CoUninitialize`
+  runs only when this guard actually initialised the apartment, and the guard stays alive for the whole COM
+  session (the first version dropped it before `CoCreateInstance`).
+* `IDesktopWallpaper` is queried through `CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)`,
+  `GetMonitorDevicePathCount`, `GetMonitorDevicePathAt` (COM string freed with `CoTaskMemFree`) and
+  `GetMonitorRECT`. **Windows 11 lists pseudo entries next to real monitors** on this machine:
+  `legacy_monitor_001` and an empty-id entry, both with a failing `GetMonitorRECT` (E_FAIL). The old
+  all-or-nothing probe treated the first failure as a total probe failure → 0 monitors. Entries are now
+  filtered one by one (`idw_entry_to_monitor`): usable device-path id, rect present, positive width/height;
+  empty / pseudo / zero-size entries are skipped, real monitors kept.
+* If no real `IDesktopWallpaper` monitor is available (COM failure or zero usable entries), the probe falls
+  back to `EnumDisplayMonitors` + `GetMonitorInfoW` + `EnumDisplayDevicesW`: `id` = GDI device name
+  (`\\.\DISPLAYn`), rect = `rcMonitor`, description = GDI device string, primary monitor label gets a
+  ` (Primary)` suffix. These ids have `supports_per_monitor() == false` (`is_desktop_wallpaper_id` rejects
+  `\\.\…` names and `legacy_monitor_001`; it accepts `\\?\DISPLAY#…` device paths and fixture-style ids such
+  as `DISPLAY1`).
+* `label` format: `Monitor <n> (<w>×<h>) — <description>` (n is 1-based among returned real monitors).
+  Description falls back to the device-path tail without the `{interface-guid}`.
+* The probe gives the same result on a plain test thread, a `std::thread::spawn` worker and a pre-initialised
+  MTA worker (tests assert equality). On this Windows 11 machine (`SM_CMONITORS = 1`): one
+  `IDesktopWallpaper` monitor — id
+  `\\?\DISPLAY#XMD00EA#5&174d2491&0&UID284#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}`, rect 0,0–3840,2160
+  (3840×2160), description `Generic PnP Monitor`, `supports_per_monitor() == true`.
+* `current_wallpaper()` (`wallpaper::get()`, registry + `SystemParametersInfo`) was verified after the fix:
+  it returned the active Bing wallpaper path; it never needed COM.
 
+### Plan rules
+
+* `Fill/Fit/Stretch/Tile/Center` → global `wallpaper` call (`Fill` maps to `wallpaper::Mode::Crop` =
+  `DWPOS_FILL`, same as upstream `str_to_mode`; `parse` also accepts upstream `"Crop"`).
+* `Span` → global `Span` only when 2+ monitors; with 0–1 monitors it degrades to global `Fill`
+  (`degraded = true`).
+* `PerMonitor` → `IDesktopWallpaper::SetPosition(Fill)` + `SetWallpaper` for every monitor whose id is a
+  usable device path. With no usable monitor (empty list or GDI-only `EnumDisplayMonitors` fallback) it
+  degrades to global `Fill`. If only some monitors are usable, only the usable ids are planned and
+  `degraded = true`.
+* A `Monitor(id)` target with a usable device path → `PerMonitor` call with that position (`Span` on one
+  monitor → position `Fill`, `degraded = true`). A `Monitor(id)` target with a GDI fallback id
+  (`\\.\DISPLAYn`) cannot be passed to `SetWallpaper`: it degrades to the all-monitors global call with the
+  requested layout (`Span` → `Fill` when fewer than 2 monitors) and `degraded = true`.
+* `upscaled` = image smaller than a target monitor in either dimension (unknown 0×0 size never upscales).
+* `WallpaperPlan::describe(path)` lists the planned system calls and, when `degraded`, appends one final
+  `degraded: …` line explaining the fallback (`span needs two or more monitors…`, `no IDesktopWallpaper
+  monitor device paths (EnumDisplayMonitors fallback only)…`, `monitor device path unavailable…`, or
+  `span is not available on a single monitor…`). The app's `submit_wallpaper` joins `describe` into its
+  status note, so the fallback is visible to the user.
+
+### Execution
+
+Global = `wallpaper::set_mode` then `set_from_path`. Per-monitor = local `ComInit` (STA preferred) + COM
+`IDesktopWallpaper`: ids are filtered again (empty ids, entries whose rect fails, GDI ids dropped); if none
+remain the call fails so `execute_plan`'s global fallback runs (`Fill`), like upstream; only if both fail →
+`PerMonitorFailed`. `apply` checks the path exists before any OS call.
+
+### App compatibility (`app/src/dialogs/wallpaper.rs`, read-only check)
+
+The app imports `MonitorInfo`, `WallpaperMode`, `WallpaperTarget`, `current_wallpaper`, `execute_plan`,
+`plan_with_target`, `probe_monitors`; it reads `MonitorInfo::{id,label,description,width,height}` (fields
+are copied into `MonitorView`), builds `MonitorInfo` only in a test fixture (`id: "DISPLAY1"` →
+treated as usable), and calls `plan_with_target(mode, &target, &monitors, image_size)`, `plan.describe(&path)`
+and `execute_plan(&path, &plan)`. `resolve_choice` relies on `WallpaperMode::parse` / `WallpaperTarget`.
+No struct field was added or removed; additions are `is_desktop_wallpaper_id`,
+`MonitorInfo::supports_per_monitor` and the `degraded:` line in `describe` for degraded plans.
 ## 5. `siv_extras::print`
 
 ```rust
@@ -240,7 +296,7 @@ serializes the two scratch tests.
 
 ## Verification status (Windows 11, VS 2022)
 
-Commands: `cargo check -p siv-extras` and `cargo test -p siv-extras` (57 tests, all pass).
+Commands: `cargo check -p siv-extras` and `cargo test -p siv-extras` (63 tests, all pass).
 `siv-core` is built with default features (its `hdr` modules need the native bindings even though extras only
 uses print/pixel/format helpers); the worktree has `vcpkg_installed` + `3rdparty/monkey-sdk` installed per
 `AGENTS.md`.
@@ -250,7 +306,7 @@ uses print/pixel/format helpers); the worktree has `vcpkg_installed` + `3rdparty
 | metadata | Real hand-built JPEG (EXIF APP1 + XMP APP1) and PNG (eXIf + iTXt XMP) files: friendly labels/order, GPS composites, PNG EXIF, missing file, no-EXIF, no-XMP, XMP row wrapper, raw-packet fallback, label mapping | HEIF/TIFF/WebP/PSD/GIF containers (xmpkit/exif paths), unusual EXIF types |
 | pixel | Synthetic 4×3 RGBA buffer: constructor validation, sample in/out of bounds, `Arc<dyn PixelSource>`, half-open extraction, clipping/zero fill, empty/inverted, hex/dec/normalized/hover/region formatting, upstream `validate_region` cases, core screen mapping | Tiled/dynamic sources (caller implements `PixelSource`) |
 | ops | Temp dirs: copy (new dir, exists, overwrite, missing, same-path incl. `..`), move (rename, overwrite, exists, missing, same-path, forced copy+delete fallback), permanent delete, missing deletes, `validate_target_dir`, display strings | `delete_to_trash` success path (not run: would write to the real Recycle Bin) |
-| wallpaper | Pure plans for all modes, Crop→Fill parsing, Span with 0/1/2 monitors, PerMonitor all/none, single-monitor targets + Span degradation, upscaled flag, `describe`, missing-file `apply`/`execute_plan` early return without OS call | Real `wallpaper` crate calls and `IDesktopWallpaper` COM calls (probe/SetPosition/SetWallpaper + fallback) were not invoked — never changes the user's wallpaper in tests |
+| wallpaper | Pure plans for all modes, Crop→Fill parsing, Span with 0/1/2 monitors, PerMonitor all/none, single-monitor targets + Span degradation, upscaled flag, `describe` (incl. `degraded:` line), missing-file `apply`/`execute_plan` early return without OS call; **live `probe_monitors()` on a plain thread, a spawned worker and a pre-initialised MTA worker** (same result; 1 IDesktopWallpaper monitor 3840×2160 on this machine); `IDesktopWallpaper` pseudo-entry filtering (`legacy_monitor_001`, empty id, failed rect, zero-size rect); GDI-fallback monitor ids degrade PerMonitor / single-monitor targets to global calls and report it in `describe`; read-only `current_wallpaper()`; per-monitor plan dry-run with the probed device path | Real wallpaper writes: `wallpaper::set_mode` / `set_from_path` and `IDesktopWallpaper::SetPosition` / `SetWallpaper` (+ global fallback) were not invoked — tests never change the user's wallpaper. `EnumDisplayMonitors` fallback path is unit-tested via `idw_entry_to_monitor` / GDI-shaped `MonitorInfo` plans, not forced live (the live probe used IDesktopWallpaper on this machine) |
 | print | `plan` decision table (JPEG/opaque PNG/BMP/TIFF/GIF fast path, alpha, visible region, tiled, EXR, webp, unknown ext), job builders, missing `.png` job through the real worker (`wait`, cached `try_result`, busy flag clears, no dialog) | Real print wizard / PDF export with a readable image (would open a system print dialog) |
 | assoc | Pure plan for production layout (all 5 upstream sections, SupportedTypes, delete targets, normalization, current exe); scratch-key roundtrip (register → status → idempotent register → partial status → unregister → unregister), other-app value preservation, production `status`/`supported_types` read-only | Writes to real production HKCU association keys (`register`/`unregister` with production layout were not run) |
 
@@ -272,3 +328,14 @@ uses print/pixel/format helpers); the worktree has `vcpkg_installed` + `3rdparty
    wallpaper 3.2.0 + old dirs 1.0.5/winreg 0.9, winreg 0.56.0, plus `siv-extras`); no existing entry was
    removed or downgraded.
 5. English error text and `TagRow` labels are not localized here; the app maps keys/messages to `locales/*.yaml`.
+6. **Wallpaper probe round 2 (fixed)**: the app saw 0 monitors because upstream's `probe_windows_wallpaper_targets`
+   closure aborted on the first error: Windows 11's `IDesktopWallpaper` lists `legacy_monitor_001` and an
+   empty-id pseudo entry whose `GetMonitorRECT` fails (E_FAIL), after the real monitor. The probe now
+   initialises COM on the calling thread (STA preferred, existing apartment accepted, guard kept alive for
+   the session — noted because the first draft dropped it before `CoCreateInstance`), skips pseudo entries
+   individually, frees COM monitor strings, and falls back to `EnumDisplayMonitors` when no usable
+   `IDesktopWallpaper` monitor exists. Remaining caveat: on a machine where only the GDI fallback is
+   available, `SetWallpaper` per-monitor is not possible with those ids, so every per-monitor/single-monitor
+   target degrades to the all-monitors global `wallpaper` call and says so in `describe`; and real
+   wallpaper application (global or `IDesktopWallpaper::SetWallpaper`) is still unverified by tests because
+   it would change the user's desktop.
