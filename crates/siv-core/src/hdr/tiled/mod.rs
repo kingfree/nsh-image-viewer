@@ -25,7 +25,10 @@ mod validate;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use buffer::HdrTileBuffer;
+// nsh-image-viewer: HdrTiledSource / HdrTiledSourceKind / HdrTileBuffer are public so
+// siv-viewer can name `ImageData::HdrTiled { hdr: Arc<dyn HdrTiledSource>, .. }` and read its
+// metadata (the trait itself is unchanged).
+pub use buffer::HdrTileBuffer;
 #[cfg(test)]
 pub(crate) use cache::set_global_hdr_tile_cache_max_bytes_for_tests;
 pub(crate) use cache::{
@@ -33,7 +36,8 @@ pub(crate) use cache::{
     configured_hdr_tile_cache_max_bytes,
 };
 pub(crate) use globals::HDR_TILE_CACHE_MAX_BYTES;
-pub(crate) use kind::{HdrTiledSource, HdrTiledSourceKind};
+// nsh-image-viewer: public re-export for siv-viewer (see the HdrTileBuffer note above).
+pub use kind::{HdrTiledSource, HdrTiledSourceKind};
 pub(crate) use preview::{
     downsample_hdr_image_nearest, finalize_sdr_preview_pixels,
     hdr_preview_from_tiled_source_nearest, preview_dimensions, preview_sample_coord,

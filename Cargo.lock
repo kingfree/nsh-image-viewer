@@ -4309,6 +4309,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "siv-viewer"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "image",
+ "log",
+ "parking_lot 0.13.0",
+ "serde_json",
+ "siv-core",
+ "siv-render",
+]
+
+[[package]]
 name = "skrifa"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -74,6 +74,13 @@ impl ImageLoader {
         self.tx.set_root_wake(wake);
     }
 
+    /// nsh-image-viewer: public wrapper around upstream's pub(crate) `set_root_redraw_wake`.
+    /// The headless `ViewerCore` (siv-viewer) needs the worker→engine wake hook to wake its
+    /// pump task when a loader output arrives.
+    pub fn set_output_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.set_root_redraw_wake(wake);
+    }
+
     /// Move any worker results waiting on the channel into the local queue so they
     /// participate in the same FIFO as repushed neighbors (avoids starving the current
     /// image when a neighbor was deferred to the back of the local queue).
