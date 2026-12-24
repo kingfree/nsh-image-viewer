@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The shell's views: canvas + OSD overlay, status bar, and the wave-1
-//! placeholder settings panel (theme / language / display / system
-//! switches that exercise the shell's plumbing).
+//! The shell's views: canvas + OSD overlay, status bar, and the placeholder
+//! settings panel (theme / language / display / directory / system switches
+//! that exercise the shell's plumbing; real settings pages come from siv-ui).
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_gpu::GpuViewExt;
+use siv_viewer::LoadingStage;
 
 use crate::i18n::{LOCALES, tr};
 use crate::osd::{OsdLines, OSD_HDR_LINE_GAP, OSD_MARGIN, OSD_TEXT_SIZE, ScaleMode};
@@ -23,6 +24,8 @@ pub fn canvas_area(state: &AppState) -> impl IntoElement + 'static {
     let s_move = state.clone();
     let s_click = state.clone();
     let s_menu = state.clone();
+    let s_layout = state.clone();
+    let s_event = state.clone();
     let s_panel_cond = state.clone();
     let s_panel = state.clone();
 
@@ -45,6 +48,10 @@ pub fn canvas_area(state: &AppState) -> impl IntoElement + 'static {
                 .on_mouse_move(move |e: &MouseEvent| s_move.on_mouse_move(e))
                 .on_press(move |e: &PressEvent| s_click.on_click(e))
                 .on_context_menu(move |e: &ContextMenuEvent| s_menu.on_context_menu(e))
+                // Laid-out box of the GPU view → CanvasMetrics (Resize).
+                .on_layout(move |bounds: &Bounds<Points>| s_layout.on_canvas_layout(bounds))
+                // Renderer events (renderer_ready, transition_end, ...) → ViewerCommand::RendererEvent.
+                .on_native_event(move |event: &NativeEvent| s_event.forward_renderer_event(event))
                 .child(osd_overlay(&s_osd)),
         )
         .child(when(
@@ -104,6 +111,7 @@ fn osd_text(f: impl Fn() -> String + 'static) -> impl IntoElement + 'static {
 /// scale / rotation and the pointer position on the right.
 pub fn status_bar(state: &AppState) -> impl IntoElement + 'static {
     let s_left = state.clone();
+    let s_error = state.clone();
     let s_status = state.clone();
     let s_pointer = state.clone();
 
@@ -122,8 +130,15 @@ pub fn status_bar(state: &AppState) -> impl IntoElement + 'static {
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .child(
-                    text(move || s_left.status.get())
+                    text(move || status_line(&s_left))
                         .text_size(px(12.0))
+                        .text_color(move || {
+                            if s_error.error.get().is_some() {
+                                theme().destructive
+                            } else {
+                                theme().muted_foreground
+                            }
+                        })
                         .whitespace_nowrap()
                         .truncate(),
                 ),
@@ -162,9 +177,40 @@ pub fn status_bar(state: &AppState) -> impl IntoElement + 'static {
         )
 }
 
-/// Wave-1 placeholder panel: the shell toggles (theme, language, OSD,
-/// fullscreen, scale mode, close-to-tray). The real settings pages come
-/// from the UI/core roles.
+/// The status bar's left text: the viewer's error, an active scan / load, or
+/// the last shell note when idle.
+fn status_line(state: &AppState) -> String {
+    let _ = state.locale.get();
+    if let Some(error) = state.error.get() {
+        return format!("Error: {error}");
+    }
+    if state.scanning.get() || state.refresh_scanning.get() {
+        let dir = state
+            .folder
+            .get()
+            .map(|path| {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or(path)
+            })
+            .unwrap_or_default();
+        return rust_i18n::t!("status.scanning", dir = dir).into_owned();
+    }
+    if state.total.get() > 0
+        && matches!(
+            state.stage.get(),
+            LoadingStage::Loading | LoadingStage::Preview
+        )
+    {
+        return rust_i18n::t!("status.loading").into_owned();
+    }
+    state.status.get()
+}
+
+/// Placeholder panel: the shell toggles (theme, language, OSD, fullscreen,
+/// scale mode, slideshow, recursive scan, close-to-tray). The real settings
+/// pages come from the UI/core roles.
 pub fn settings_panel(state: AppState) -> impl IntoElement + 'static {
     let state = &state;
     let s_title = state.clone();
@@ -281,9 +327,43 @@ pub fn settings_panel(state: AppState) -> impl IntoElement + 'static {
             move || s_press.dispatch(crate::actions::AppAction::ToggleScaleMode),
         ));
     }
+    {
+        let s_label = state.clone();
+        let s_active = state.clone();
+        let s_press = state.clone();
+        display_col = display_col.child(panel_button(
+            state,
+            move || tr(&s_label.locale, "label.auto_advance"),
+            move || s_active.slideshow_running.get(),
+            move || s_press.dispatch(crate::actions::AppAction::ToggleAutoSwitch),
+        ));
+    }
     panel = panel.child(display_col);
 
-    // System: close-to-tray (upstream default off; settings seam).
+    // Directory: recursive scan for the next folder opened.
+    panel = panel.child(panel_section(state, "section.directory"));
+    {
+        let s_label = state.clone();
+        let s_active = state.clone();
+        let s_press = state.clone();
+        panel = panel.child(panel_button(
+            state,
+            move || {
+                format!(
+                    "{}: {}",
+                    tr(&s_label.locale, "label.recursive_scan"),
+                    if s_label.recursive.get() { "On" } else { "Off" }
+                )
+            },
+            move || s_active.recursive.get(),
+            move || {
+                let next = !s_press.recursive.get_untracked();
+                s_press.set_recursive(next);
+            },
+        ));
+    }
+
+    // System: close-to-tray (upstream default off; persisted in settings).
     panel = panel.child(panel_section(state, "section.system_general"));
     {
         let s_label = state.clone();
@@ -301,14 +381,13 @@ pub fn settings_panel(state: AppState) -> impl IntoElement + 'static {
             move || s_active.close_to_tray.get(),
             move || {
                 let next = !s_press.close_to_tray.get_untracked();
-                s_press.close_to_tray.set(next);
-                s_press.note(format!("Close to tray: {}", if next { "on" } else { "off" }));
+                s_press.set_close_to_tray(next);
             },
         ));
     }
 
     panel.child(
-        text("Wave 1 shell placeholder — full settings pages arrive with the UI layer.")
+        text("Shell placeholder — full settings pages arrive with siv-ui.")
             .text_size(px(11.0))
             .text_color(move || theme().muted_foreground),
     )
