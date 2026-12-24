@@ -96,8 +96,9 @@ cargo test -p siv-core --tests   # format corpus + native dependency checks
 
 ## Known gaps (ported so far)
 
-- Directory-tree thumbnails / image-list pane next to the tree (upstream `directory_tree_strip_cache`)
-  are not ported yet; tree navigation itself works. See `app/src/tree_ui.rs`.
+- Directory-tree image list + thumbnails: implemented in `app/src/tree_list.rs` + `app/src/thumbs.rs`
+  (raster formats show real thumbnails; TIFF/AVIF/HEIF/JXL/EXR/HDR/PSD/RAW show a format badge placeholder;
+  the list does not apply pairing/recursive-scan rules and does not auto-refresh after file ops).
 - Hotkey UI captures keyboard chords only; wheel/mouse-button chords are read from
   `siv_hotkeys.yaml` but not captured in the UI.
 - Music transport hotkeys (`Ctrl+Alt+P/Left/Right`) are fixed shell shortcuts, not in the
