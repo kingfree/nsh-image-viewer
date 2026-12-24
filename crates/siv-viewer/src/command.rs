@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! App/user intents handled by [`crate::ViewerCore::handle`].
+
+use crate::geometry::CanvasMetrics;
+use crate::SetSlideshow;
+use siv_core::settings::{HdrGainMapSdrDisplayMode, PsdHiddenLayerStrategy, RawDemosaicMode};
+use siv_render::{ScaleMode, TransitionStyle};
+use std::path::PathBuf;
+
+/// Intents the app feeds into the controller (hotkeys, wheel, dialogs, timers, GPU events).
+///
+/// Based on upstream `src/app/input/actions.rs` (`AppAction`), `src/app/image_management/navigation.rs`
+/// and `src/app/input/wheel.rs` / `src/app/rendering/geometry.rs`. All commands are cheap and
+/// non-blocking; navigation requests kick off loader work on the worker pool and return at once.
+#[derive(Debug, Clone)]
+pub enum ViewerCommand {
+    /// Scan `path` (directory) on the scanner pool and show its first image. Clears the
+    /// previous list, image caches and GPU images; resets zoom/pan/rotation.
+    OpenFolder { path: PathBuf, recursive: bool },
+    /// Open one file immediately (single-item list) and scan its parent folder in the
+    /// background; when the scan finishes the file list is replaced keeping this file current.
+    OpenFile(PathBuf),
+    /// Rescan the current folder, keeping the current file, view transform (zoom/pan/rotation/
+    /// scale mode) and cached images keyed by path. Navigation is ignored while refreshing.
+    Refresh,
+    /// Navigate (wraps around). Ignored while a refresh scan is running.
+    Next,
+    Prev,
+    First,
+    Last,
+    /// 0-based index; out-of-range is ignored.
+    Goto(usize),
+    /// Zoom by ×1.1 (clamped to [`ZOOM_FACTOR_MIN`, max zoom for the current mode]).
+    ZoomIn,
+    /// Zoom by ÷1.1.
+    ZoomOut,
+    /// Multiply the zoom factor by `factor` (> 0, finite); clamped like [`Self::ZoomIn`].
+    ZoomBy(f32),
+    /// Reset zoom factor to 1.0 and pan to zero (keeps the scale mode).
+    ResetZoom,
+    /// Toggle FitToWindow ↔ OriginalSize; resets zoom and pan (upstream `ToggleScaleMode`).
+    ToggleScaleMode,
+    /// Switch the scale mode; resets zoom and pan.
+    SetScaleMode(ScaleMode),
+    /// Add to the pan offset (logical points, +x right, +y down).
+    PanBy([f32; 2]),
+    /// Set the pan offset (logical points).
+    PanTo([f32; 2]),
+    /// Rotate 90° clockwise/counter-clockwise, tracking the pan (upstream
+    /// `apply_rotation_with_tracking`).
+    RotateCw,
+    RotateCcw,
+    /// HDR exposure +0.5 EV / -0.5 EV (SDR tone-mapped output, clamped to [-8, +8] EV).
+    ExposureUp,
+    ExposureDown,
+    /// Transition style + duration (clamped to 50..=2000 ms). Applies to later navigations.
+    SetTransition { style: TransitionStyle, ms: u32 },
+    /// Slideshow (upstream "auto switch"): enable, interval, loop, random order.
+    SetSlideshow(SetSlideshow),
+    /// Enable/disable neighbour preloading (current image always loads).
+    SetPreload(bool),
+    /// RAW quality toggle (re-decodes with a new profile; current view is kept).
+    SetRawHighQuality(bool),
+    SetRawDemosaicMode(RawDemosaicMode),
+    SetPsdHiddenLayerStrategy(PsdHiddenLayerStrategy),
+    /// SDR gain-map presentation (re-decodes with a new profile; gain-map GPU compose is TODO).
+    SetHdrGainMapSdrDisplay(HdrGainMapSdrDisplayMode),
+    /// GPU view size changed (physical pixels + pixels-per-point). Recomputes zoom% and
+    /// visible tiles; no `SetScene` is needed because the renderer uses its own frame size.
+    Resize(CanvasMetrics),
+    /// Advance animation playback if the current frame's deadline has passed
+    /// (schedule with [`crate::ViewerCore::next_animation_deadline`]).
+    AnimationTick,
+    /// Run the slideshow if due (schedule with [`crate::ViewerCore::next_slideshow_deadline`]).
+    SlideshowTick,
+    /// Transition fallback tick if no `transition_end` event arrived
+    /// (schedule with [`crate::ViewerCore::next_transition_deadline`]).
+    TransitionTick,
+    /// Abandon deferred work: queued tile requests, pending (not yet started) transition,
+    /// in-flight neighbour loads and queued preload scan batches are cancelled/dropped;
+    /// the current image load is kept. A running GPU transition finishes normally.
+    CancelPending,
+    /// Renderer event forwarded from the GPU view's `on_native_event`:
+    /// `transition_end`, `transition_start`, `renderer_ready`, `image_uploaded`,
+    /// `tile_uploaded`, `upload_rejected`, `frame_stats`.
+    RendererEvent {
+        name: String,
+        data: serde_json::Value,
+    },
+}
