@@ -489,6 +489,20 @@ pub const DEFAULT_BINDINGS: &[(KeyChord, AppAction)] = &[
         KeyChord::key(MOD_CTRL, Key::Char('t')),
         AppAction::ToggleDirectoryTreeNav,
     ),
+    // Background music (the shell's transport actions; not in the persisted
+    // upstream hotkey model, so they are merged on top of the user config).
+    (
+        KeyChord::key(MOD_CTRL | MOD_ALT, Key::Char('p')),
+        AppAction::MusicPlayPause,
+    ),
+    (
+        KeyChord::key(MOD_CTRL | MOD_ALT, Key::Left),
+        AppAction::MusicPrev,
+    ),
+    (
+        KeyChord::key(MOD_CTRL | MOD_ALT, Key::Right),
+        AppAction::MusicNext,
+    ),
 ];
 
 /// The action a chord is bound to by default, if any.
@@ -742,9 +756,22 @@ pub fn runtime_map_from_config(config: &HotkeyConfigFile) -> HashMap<KeyChord, A
     map
 }
 
-/// The default key lookup (built from the persisted hotkey model's defaults).
+/// The shell's background-music chords, merged on top of any hotkey config
+/// (Ctrl+Alt+P play/pause, Ctrl+Alt+Left previous, Ctrl+Alt+Right next).
+pub fn runtime_map_with_music(config: &HotkeyConfigFile) -> HashMap<KeyChord, AppAction> {
+    let mut map = runtime_map_from_config(config);
+    for (chord, action) in DEFAULT_BINDINGS {
+        if matches!(action, AppAction::MusicPrev | AppAction::MusicPlayPause | AppAction::MusicNext) {
+            map.entry(*chord).or_insert(*action);
+        }
+    }
+    map
+}
+
+/// The default key lookup (built from the persisted hotkey model's defaults,
+/// plus the shell's background-music chords).
 pub fn default_runtime_map() -> HashMap<KeyChord, AppAction> {
-    runtime_map_from_config(&siv_core::hotkeys::model::default_hotkey_config_file())
+    runtime_map_with_music(&siv_core::hotkeys::model::default_hotkey_config_file())
 }
 
 #[cfg(test)]

@@ -604,7 +604,15 @@ impl AudioLoopState {
         };
         let source = match open_source(&path, Duration::ZERO, &self.shutdown_flag) {
             Some(s) => s,
-            None => return true,
+            None => {
+                // nsh-image-viewer: report unsupported / corrupt files through the
+                // shared error slot so the app can show them and stop the feed loop.
+                set_error(
+                    &slots.err_slot,
+                    format!("Unreadable audio file: {filename}"),
+                );
+                return true;
+            }
         };
 
         // Update UI immediately before any device operations.

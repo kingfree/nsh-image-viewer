@@ -177,7 +177,9 @@ impl AppState {
         // Hotkeys and the context menu config.
         self.hotkey_config.set(hotkeys.clone());
         self.hotkey_draft.set(hotkeys.clone());
-        *self.hotkey_map.borrow_mut() = crate::keys::runtime_map_from_config(&hotkeys);
+        // Background music: enumerate output devices and restore the saved session.
+        self.audio_boot(&settings);
+        *self.hotkey_map.borrow_mut() = crate::keys::runtime_map_with_music(&hotkeys);
         self.ctx_config.set(ctx_config.clone());
         self.ctx_draft.set(ctx_config);
 

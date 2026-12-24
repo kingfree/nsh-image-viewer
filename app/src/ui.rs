@@ -25,6 +25,7 @@ pub fn canvas_area(state: &AppState) -> impl IntoElement + 'static {
     let s_menu = state.clone();
     let s_layout = state.clone();
     let s_event = state.clone();
+    let s_hud = state.clone();
 
     view()
         .flex_1()
@@ -49,7 +50,9 @@ pub fn canvas_area(state: &AppState) -> impl IntoElement + 'static {
                 .on_layout(move |bounds: &Bounds<Points>| s_layout.on_canvas_layout(bounds))
                 // Renderer events (renderer_ready, transition_end, ...) -> ViewerCommand::RendererEvent.
                 .on_native_event(move |event: &NativeEvent| s_event.forward_renderer_event(event))
-                .child(osd_overlay(&s_osd)),
+                .child(osd_overlay(&s_osd))
+                // Music HUD strip at the canvas' bottom centre (auto-hidden by the audio service).
+                .child(crate::hud::hud_overlay(&s_hud)),
         )
 }
 

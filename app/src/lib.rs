@@ -27,6 +27,7 @@ pub mod audio;
 mod canvas;
 pub mod context_menu;
 pub mod dialogs;
+pub mod hud;
 pub mod i18n;
 pub mod keys;
 pub mod osd;

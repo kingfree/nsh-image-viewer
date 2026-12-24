@@ -29,14 +29,14 @@ use siv_viewer::{CanvasMetrics, HdrInfo, LoadingStage, ViewerCommand, ViewerCore
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::actions::AppAction;
-use crate::audio::AudioCommand;
+use crate::audio::{AudioCommand, AudioRuntime};
 use crate::canvas::CanvasBridge;
 use crate::context_menu::CtxEditor;
 use crate::dialogs::file_assoc::FormatRow;
 use crate::dialogs::{AlertAction, AlertState, DialogId, PixelRegionState, XmpData};
 use crate::i18n::tr;
 use crate::keys::{
-    Key, KeyChord, core_chord_string, default_runtime_map, runtime_map_from_config,
+    Key, KeyChord, core_chord_string, default_runtime_map, runtime_map_with_music,
 };
 use crate::osd::{ImageOsdMode, OsdFrame, OsdLines, ScaleMode, format_osd_lines};
 use crate::settings_ui::SettingsTab;
@@ -148,6 +148,8 @@ pub struct AppState {
     pub timers: Timers,
     /// Settings save channel (background YAML writer).
     pub saver: Option<Sender<Settings>>,
+    /// Background-music service (core player + scan + now-playing signals).
+    pub audio: AudioRuntime,
     /// Last viewer-side persisted-settings key (avoids redundant saves).
     pub persist: Rc<RefCell<PersistState>>,
 
@@ -274,6 +276,7 @@ impl AppState {
             pending_paths: Rc::new(RefCell::new(Vec::new())),
             timers: Timers::default(),
             saver,
+            audio: AudioRuntime::new(),
             persist: Rc::new(RefCell::new(PersistState::default())),
             recursive: signal(false),
             last_image_dir: Rc::new(RefCell::new(None)),
@@ -525,6 +528,8 @@ impl AppState {
     pub fn on_mouse_move(&self, event: &MouseEvent) {
         let pos = (event.position.x.0, event.position.y.0);
         self.pointer.set(Some(pos));
+        // Any pointer movement over the canvas wakes the music HUD (5 s idle hide).
+        self.audio_activity();
         let Some(last) = self.drag_last.get_untracked() else {
             return;
         };
@@ -679,7 +684,7 @@ impl AppState {
             AppAction::ToggleDirectoryTreeNav => {
                 self.note("Directory tree navigation is not available in this build");
             }
-            AppAction::MusicPrev => self.send_audio(AudioCommand::PrevFile),
+            AppAction::MusicPrev => self.audio_prev_smart(),
             AppAction::MusicPlayPause => self.send_audio(AudioCommand::TogglePlayPause),
             AppAction::MusicNext => self.send_audio(AudioCommand::NextFile),
         }
@@ -946,7 +951,7 @@ impl AppState {
     pub fn apply_hotkeys_config(&self, config: &HotkeyConfigFile) {
         let validation = siv_core::hotkeys::validate::validate_hotkey_config(config);
         let normalized = validation.normalized.clone();
-        *self.hotkey_map.borrow_mut() = runtime_map_from_config(&normalized);
+        *self.hotkey_map.borrow_mut() = runtime_map_with_music(&normalized);
         self.hotkey_config.set(normalized.clone());
         self.hotkey_draft.set(normalized.clone());
         self.hotkey_capture.set(None);
@@ -1171,5 +1176,6 @@ fn is_toggle(action: AppAction) -> bool {
             | AppAction::ToggleDirectoryTreeNav
             | AppAction::Delete
             | AppAction::PermanentDelete
+            | AppAction::MusicPlayPause
     )
 }
