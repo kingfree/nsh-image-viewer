@@ -39,6 +39,9 @@ pub enum AppAction {
     ToggleTray,
     PickDirectory,
     ToggleDirectoryTreeNav,
+    /// Toggle the embedded directory-tree sidebar (Ctrl+T; same as the legacy
+    /// `ToggleDirectoryTreeNav` action id from the hotkey config).
+    ToggleDirectoryTree,
     /// Background music: previous track / file.
     MusicPrev,
     /// Background music: play/pause.
@@ -80,6 +83,7 @@ impl AppAction {
             AppAction::ToggleTray => "ToggleTray",
             AppAction::PickDirectory => "PickDirectory",
             AppAction::ToggleDirectoryTreeNav => "ToggleDirectoryTreeNav",
+            AppAction::ToggleDirectoryTree => "ToggleDirectoryTree",
             AppAction::MusicPrev => "MusicPrev",
             AppAction::MusicPlayPause => "MusicPlayPause",
             AppAction::MusicNext => "MusicNext",

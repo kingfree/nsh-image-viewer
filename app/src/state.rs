@@ -16,8 +16,8 @@ use std::sync::mpsc::Sender;
 use nsh_core::desktop::WindowMode;
 use nsh_core::element::desktop::{WindowRef, popup_menu_at, quit};
 use nsh_core::element::{
-    Appearance, ContextMenuEvent, ElementRef, KeyEvent, MouseButton, MouseEvent, PressEvent,
-    Signal, SignalEquals, WheelEvent, file_dialog, signal, signal_with, spawn,
+    Appearance, ContextMenuEvent, ElementRef, KeyEvent, MouseButton, MouseEvent, Owner,
+    PressEvent, Signal, SignalEquals, WheelEvent, file_dialog, signal, signal_with, spawn,
 };
 use siv_core::context_menu::model::{
     ContextMenuConfigFile, default_context_menu_config_file,
@@ -25,15 +25,21 @@ use siv_core::context_menu::model::{
 use siv_core::hotkeys::model::{HotkeyActionId, HotkeyConfigFile, default_hotkey_config_file};
 use siv_core::settings::Settings;
 use siv_core::theme::AppTheme;
-use siv_viewer::{CanvasMetrics, HdrInfo, LoadingStage, ViewerCommand, ViewerCore};
+use siv_viewer::{
+    CanvasMetrics, HdrInfo, ImageMode, LoadingStage, PsdInfo, RawInfo, ViewerCommand, ViewerCore,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::actions::AppAction;
 use crate::audio::{AudioCommand, AudioRuntime};
 use crate::canvas::CanvasBridge;
 use crate::context_menu::CtxEditor;
-use crate::dialogs::file_assoc::FormatRow;
-use crate::dialogs::{AlertAction, AlertState, DialogId, PixelRegionState, XmpData};
+use crate::dialogs::file_assoc::{ExtStatusView, FormatRow};
+use crate::dialogs::wallpaper::MonitorView;
+use crate::dialogs::{
+    AlertAction, AlertState, DialogId, MetaStatus, PixelRegionState, TagView, XmpData,
+};
+use crate::pixel_inspector::HoverPixel;
 use crate::i18n::tr;
 use crate::keys::{
     Key, KeyChord, core_chord_string, default_runtime_map, runtime_map_with_music,
@@ -134,6 +140,14 @@ pub struct AppState {
     /// The keyboard-focusable root view, refocused when the window returns
     /// from the tray.
     pub root_ref: ElementRef,
+    /// The focusable tree list (embedded sidebar or detached window), focused
+    /// when the user clicks in the tree so arrow keys drive it.
+    pub tree_list_ref: ElementRef,
+    /// Long-lived task owner for workers started from dialog / row listeners.
+    /// Plain `spawn` tasks end with the listener's owner (a dialog's `when`
+    /// branch is disposed as soon as the dialog closes), so file ops, print
+    /// polling and association / wallpaper workers are spawned under this root.
+    pub bg_owner: Owner,
     /// Latest GPU-view layout size (physical pixels + pixels per point).
     pub canvas_metrics: Rc<Cell<Option<CanvasMetrics>>>,
     /// The headless viewer controller (created once settings finished
@@ -215,15 +229,25 @@ pub struct AppState {
     pub copy_cut_error: Signal<Option<String>>,
     pub wallpaper_mode: Signal<String>,
     pub wallpaper_target: Signal<String>,
-    pub wallpaper_monitors: Signal<Vec<String>>,
     /// Slideshow "loop at the end" (core slideshow state; not in Settings).
     pub slideshow_loop: Signal<bool>,
     pub pixel_region: Signal<Option<PixelRegionState>>,
-    pub exif_data: Signal<Option<Vec<(String, String)>>>,
+    pub exif_data: Signal<Option<Vec<TagView>>>,
+    pub exif_status: Signal<MetaStatus>,
     pub xmp_data: Signal<Option<XmpData>>,
+    pub xmp_status: Signal<MetaStatus>,
     pub formats: Signal<Vec<FormatRow>>,
     pub assoc_selected: Signal<Vec<String>>,
     pub assoc_touched: Signal<bool>,
+    pub assoc_status: Signal<Option<Vec<ExtStatusView>>>,
+    pub assoc_busy: Signal<bool>,
+    // --- File operations / print / wallpaper backends.
+    pub file_op_busy: Signal<bool>,
+    pub print_handle: Rc<RefCell<Option<siv_extras::print::PrintHandle>>>,
+    pub print_busy: Signal<bool>,
+    pub wallpaper_current: Signal<Option<String>>,
+    pub wallpaper_monitors: Signal<Vec<MonitorView>>,
+    pub wallpaper_busy: Signal<bool>,
 
     // --- Viewer snapshot mirror (`ViewerSnapshot` → signals).
     pub file_name: Signal<Option<String>>,
@@ -239,10 +263,12 @@ pub struct AppState {
     pub rotation_deg: Signal<i32>,
     pub exposure_ev: Signal<f32>,
     pub hdr: Signal<Option<HdrInfo>>,
-    /// RAW line placeholder (the round-1 viewer snapshot has no RAW info).
-    pub raw_line: Signal<Option<String>>,
-    /// PSD line placeholder (the round-1 viewer snapshot has no PSD info).
-    pub psd_line: Signal<Option<String>>,
+    /// Image mode of the current asset (OSD tag + pixel inspector notes).
+    pub image_mode: Signal<ImageMode>,
+    /// RAW diagnostics of the current asset (OSD RAW line).
+    pub raw_info: Signal<Option<RawInfo>>,
+    /// PSD/PSB diagnostics of the current asset (OSD PSD line).
+    pub psd_info: Signal<Option<PsdInfo>>,
     pub stage: Signal<LoadingStage>,
     pub error: Signal<Option<String>>,
     pub scanning: Signal<bool>,
@@ -254,22 +280,58 @@ pub struct AppState {
     pub pointer: Signal<Option<(f32, f32)>>,
     /// Last pointer position of an active pan drag.
     pub drag_last: Signal<Option<(f32, f32)>>,
+    /// Pan offset mirrored from the viewer snapshot (logical points).
+    pub pan: Signal<[f32; 2]>,
+    /// Canvas metrics as a reactive signal (the painter overlay reads it).
+    pub canvas_layout: Signal<Option<CanvasMetrics>>,
+    /// Pixel under the pointer (x, y, sampled RGBA) for the hover readout.
+    pub hover_pixel: Signal<Option<HoverPixel>>,
+    /// First corner of a Shift+click pixel-region selection (image pixel).
+    pub pixel_first: Signal<Option<(u32, u32)>>,
+    /// Dimensions of the viewer's pixel source (may be smaller than the
+    /// logical snapshot dimensions for RAW bootstrap / HDR fallbacks).
+    pub pixel_source_dims: Signal<Option<(u32, u32)>>,
+    /// Generation of the open pixel-region extraction (stale workers drop).
+    pub pixel_region_gen: Rc<Cell<u64>>,
+
+    // --- Directory tree (siv-tree engine-thread model, see tree_ui.rs).
+    /// Embedded sidebar visible (mirrors Settings::show_directory_tree_nav).
+    pub tree_open: Signal<bool>,
+    /// Embedded sidebar width in points.
+    pub tree_width: Signal<f32>,
+    /// Keyboard focus is in a tree panel (routes arrows / F5 to the tree).
+    pub tree_focused: Signal<bool>,
+    /// Latest visible-row snapshot published from the tree model.
+    pub tree_snapshot: Signal<Option<siv_tree::TreeSnapshot>>,
+    /// Engine-thread tree model (created at startup; worker scans wake the pump).
+    pub tree_model: Rc<RefCell<Option<siv_tree::TreeModel>>>,
+    /// True while Places or any child scan is loading.
+    pub tree_busy: Signal<bool>,
+    /// Places / scan error line shown under the header.
+    pub tree_error: Signal<Option<String>>,
+    /// Divider drag start: (start width, start pointer x in the sidebar row).
+    pub tree_drag: Rc<Cell<Option<(f32, f32)>>>,
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: WindowRef,
         bridge: CanvasBridge,
         root_ref: ElementRef,
+        tree_list_ref: ElementRef,
         locale: Signal<&'static str>,
         wake_tx: UnboundedSender<()>,
         saver: Option<Sender<Settings>>,
     ) -> Self {
         let status = tr(&locale, "status.open_dir_hint");
+        let (bg_owner, ()) = nsh_core::element::create_root(|| {});
         Self {
             bridge,
             window,
             root_ref,
+            tree_list_ref,
+            bg_owner,
             canvas_metrics: Rc::new(Cell::new(None)),
             viewer: Rc::new(RefCell::new(None)),
             wake_tx,
@@ -314,14 +376,23 @@ impl AppState {
             copy_cut_error: signal(None),
             wallpaper_mode: signal("crop".to_string()),
             wallpaper_target: signal("all".to_string()),
+            wallpaper_current: signal(None),
             wallpaper_monitors: signal(Vec::new()),
+            wallpaper_busy: signal(false),
+            file_op_busy: signal(false),
+            print_handle: Rc::new(RefCell::new(None)),
+            print_busy: signal(false),
             slideshow_loop: signal(true),
             pixel_region: signal(None),
             exif_data: signal(None),
+            exif_status: signal(MetaStatus::Idle),
             xmp_data: signal(None),
+            xmp_status: signal(MetaStatus::Idle),
             formats: signal(Vec::new()),
             assoc_selected: signal(Vec::new()),
             assoc_touched: signal(false),
+            assoc_status: signal(None),
+            assoc_busy: signal(false),
             file_name: signal(None),
             file_path: signal(None),
             index: signal(0),
@@ -335,8 +406,9 @@ impl AppState {
             rotation_deg: signal(0),
             exposure_ev: signal(0.0),
             hdr: signal(None),
-            raw_line: signal(None),
-            psd_line: signal(None),
+            image_mode: signal(ImageMode::Static),
+            raw_info: signal(None),
+            psd_info: signal(None),
             stage: signal(LoadingStage::Idle),
             error: signal(None),
             scanning: signal(false),
@@ -344,7 +416,44 @@ impl AppState {
             slideshow_running: signal(false),
             pointer: signal(None),
             drag_last: signal(None),
+            pan: signal([0.0, 0.0]),
+            canvas_layout: signal(None),
+            hover_pixel: signal(None),
+            pixel_first: signal(None),
+            pixel_source_dims: signal(None),
+            pixel_region_gen: Rc::new(Cell::new(0)),
+            tree_open: signal(false),
+            tree_width: signal(crate::tree_ui::TREE_WIDTH_DEFAULT),
+            tree_focused: signal(false),
+            tree_snapshot: signal(None),
+            tree_model: Rc::new(RefCell::new(None)),
+            tree_busy: signal(false),
+            tree_error: signal(None),
+            tree_drag: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Spawns an engine-thread background task under the app's long-lived owner,
+    /// so it keeps running after the dialog / row that started it unmounts.
+    /// Use this for every worker started from a dialog button, menu item or row
+    /// listener (file ops, drain loops, registry / wallpaper / metadata reads).
+    pub fn spawn_task<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        let owner = self.bg_owner;
+        owner.run(|| {
+            let _ = spawn(future);
+        });
+    }
+
+    /// Schedules `action` after `delay` under the long-lived task owner (so a
+    /// timer armed from a dialog / row listener survives its unmount).
+    pub fn set_bg_timeout(&self, delay: std::time::Duration, action: impl FnOnce() + 'static) {
+        let owner = self.bg_owner;
+        owner.run(|| {
+            nsh_core::element::set_timeout(delay, action);
+        });
     }
 
     // ------------------------------------------------------------------
@@ -377,14 +486,19 @@ impl AppState {
         } else {
             self.index.get().min(total - 1)
         };
-        // TODO(tiling): `ImageOsdMode::Tiled` once the viewer snapshot
-        // exposes the tiled image mode.
-        let mode_label = tr(&self.locale, "osd.mode.static");
+        let (image_mode, mode_label) = match self.image_mode.get() {
+            ImageMode::Tiled => (ImageOsdMode::Tiled, tr(&self.locale, "osd.mode.tiled")),
+            ImageMode::Static | ImageMode::Hdr | ImageMode::Animated => {
+                (ImageOsdMode::Static, tr(&self.locale, "osd.mode.static"))
+            }
+        };
         let hdr_line = self
             .hdr
             .get()
             .as_ref()
             .and_then(|hdr| format_hdr_line(&self.locale, hdr));
+        let raw_line = self.raw_info.get().as_ref().and_then(crate::osd::format_raw_line);
+        let psd_line = self.psd_info.get().as_ref().and_then(crate::osd::format_psd_line);
         OsdFrame {
             current_index: index,
             total_images: total,
@@ -394,11 +508,11 @@ impl AppState {
             scale_mode: self.scale_mode.get(),
             rotation_deg: self.rotation_deg.get(),
             resolution: self.resolution.get(),
-            image_mode: ImageOsdMode::Static,
+            image_mode,
             mode_label,
-            raw_line: self.raw_line.get(),
+            raw_line,
             hdr_line,
-            psd_line: self.psd_line.get(),
+            psd_line,
         }
     }
 
@@ -443,6 +557,11 @@ impl AppState {
             }
             return;
         }
+        // Keyboard focus in a directory tree: arrows and F5 drive the tree
+        // instead of image navigation / folder refresh (Esc leaves the tree).
+        if self.tree_focused.get_untracked() && self.on_tree_key_event(event) {
+            return;
+        }
         let action = self.hotkey_action(chord).or_else(|| {
             // Ctrl+Q always quits: the persisted hotkey model omits Quit on
             // Windows, but the root view captures all keys (upstream Ctrl+Q).
@@ -480,6 +599,39 @@ impl AppState {
             return;
         };
         if let Some(action) = self.hotkey_action(chord) {
+            // Ctrl+wheel zooms about the pointer (ViewerCommand::ZoomAt) when the
+            // wheel event carries the pointer position in the canvas view.
+            let x = event.position.x.0;
+            let y = event.position.y.0;
+            let pointer_valid = x.is_finite() && y.is_finite();
+            if pointer_valid {
+                let scale = self
+                    .canvas_metrics
+                    .get()
+                    .map(|m| m.scale())
+                    .unwrap_or_else(|| {
+                        let ratio = nsh_core::element::pixel_ratio();
+                        if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 }
+                    });
+                let pointer = [x * scale, y * scale];
+                match action {
+                    AppAction::ZoomIn => {
+                        self.send_command(ViewerCommand::ZoomAt {
+                            factor: siv_viewer::ZOOM_STEP,
+                            pointer,
+                        });
+                        return;
+                    }
+                    AppAction::ZoomOut => {
+                        self.send_command(ViewerCommand::ZoomAt {
+                            factor: 1.0 / siv_viewer::ZOOM_STEP,
+                            pointer,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             self.dispatch(action);
         }
     }
@@ -500,6 +652,10 @@ impl AppState {
         // View-local points; the viewer's `PanBy` takes logical points too.
         let pos = (event.position.x.0, event.position.y.0);
         self.pointer.set(Some(pos));
+        // Clicking the canvas leaves the directory tree's keyboard focus.
+        if self.tree_focused.get_untracked() {
+            self.tree_focused.set(false);
+        }
         if let Some(chord) = KeyChord::from_mouse(MouseButton::Left, &event.modifiers) {
             if self.hotkey_action(chord) == Some(AppAction::SelectPixelRegion) {
                 self.dispatch(AppAction::SelectPixelRegion);
@@ -530,6 +686,9 @@ impl AppState {
         self.pointer.set(Some(pos));
         // Any pointer movement over the canvas wakes the music HUD (5 s idle hide).
         self.audio_activity();
+        // Pixel inspector: sample the image pixel under the pointer (cheap:
+        // one Arc clone + one lookup on the engine thread).
+        self.update_hover_pixel(pos);
         let Some(last) = self.drag_last.get_untracked() else {
             return;
         };
@@ -630,7 +789,13 @@ impl AppState {
                 self.set_fullscreen(next);
             }
             AppAction::ExitFullscreen => {
-                if self.settings_open.get_untracked() {
+                if self.pixel_first.get_untracked().is_some() {
+                    // Esc cancels a pending first pixel-region corner.
+                    self.pixel_first.set(None);
+                    self.note("Pixel region selection cancelled");
+                } else if self.tree_focused.get_untracked() && !self.modal_open() {
+                    self.leave_tree_focus();
+                } else if self.settings_open.get_untracked() {
                     self.close_settings();
                     self.note("Settings panel closed (Esc)");
                 } else if self.dialog.get_untracked().is_some() {
@@ -658,6 +823,7 @@ impl AppState {
                 } else {
                     self.dialog.set(None);
                     self.alert.set(None);
+                    self.tree_focused.set(false);
                     self.settings_open.set(true);
                     self.note("Settings panel opened");
                 }
@@ -666,11 +832,9 @@ impl AppState {
             AppAction::ToggleTray => self.hide_to_tray("Minimize to tray"),
             AppAction::Quit => self.quit_app("Quit"),
             AppAction::Delete => self.confirm_delete(false),
-            AppAction::PermanentDelete => self.confirm_delete(true),
-            AppAction::Print => {
-                let _ = self.locale.get();
-                self.note(rust_i18n::t!("print.seam").into_owned());
-            }
+            // Shift+Delete deletes permanently without a confirmation (upstream).
+            AppAction::PermanentDelete => self.delete_current(true),
+            AppAction::Print => self.start_print(false),
             AppAction::ToggleGoto => {
                 if self.dialog.get_untracked() == Some(DialogId::Goto) {
                     self.close_dialog();
@@ -678,11 +842,11 @@ impl AppState {
                     self.open_goto_dialog();
                 }
             }
-            AppAction::SelectPixelRegion => self.open_pixel_region_dialog(),
+            AppAction::SelectPixelRegion => self.pixel_region_click(),
             AppAction::CopyTo => self.open_copy_cut_dialog(false),
             AppAction::CutTo => self.open_copy_cut_dialog(true),
-            AppAction::ToggleDirectoryTreeNav => {
-                self.note("Directory tree navigation is not available in this build");
+            AppAction::ToggleDirectoryTreeNav | AppAction::ToggleDirectoryTree => {
+                self.toggle_tree()
             }
             AppAction::MusicPrev => self.audio_prev_smart(),
             AppAction::MusicPlayPause => self.send_audio(AudioCommand::TogglePlayPause),
@@ -728,32 +892,6 @@ impl AppState {
         });
     }
 
-    /// Opens the pixel-region grid shell with a small region around the
-    /// image centre (drag selection arrives with the pixel inspector).
-    pub fn open_pixel_region_dialog(&self) {
-        let (x0, y0, x1, y1) = match self.resolution.get_untracked() {
-            Some((w, h)) if w > 0 && h > 0 => {
-                let cx = w / 2;
-                let cy = h / 2;
-                let half = 4u32.min(w / 2).min(h / 2).max(1);
-                (
-                    cx.saturating_sub(half),
-                    cy.saturating_sub(half),
-                    (cx + half).min(w),
-                    (cy + half).min(h),
-                )
-            }
-            _ => (0, 0, 1, 1),
-        };
-        self.pixel_region.set(Some(PixelRegionState {
-            x0,
-            y0,
-            x1,
-            y1,
-            pixels: None,
-        }));
-        self.open_dialog(DialogId::PixelRegion);
-    }
 
     // ------------------------------------------------------------------
     // Window / tray / dialogs / theme / language
@@ -899,10 +1037,15 @@ impl AppState {
 
     /// Mutates the settings document and queues a background save. The engine
     /// thread only clones and writes the signal; YAML stays on the saver.
+    /// Mutates the settings document, queues a background save and sends the new
+    /// document to the viewer (`ViewerCommand::UpdateSettings`) so decode profile,
+    /// paired RAW/PSD handling, transitions, preload and HDR nits apply without a
+    /// restart (the controller ignores fields it does not own).
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
         let mut next = self.settings.with_untracked(|s| s.clone());
         f(&mut next);
-        self.settings.set(next);
+        self.settings.set(next.clone());
+        self.send_command(ViewerCommand::UpdateSettings(Box::new(next)));
         self.queue_save_settings();
     }
 

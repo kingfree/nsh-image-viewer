@@ -999,6 +999,7 @@ impl ViewerCore {
                     self.invalidate_decode_profile_and_reload();
                 }
             }
+            ViewerCommand::UpdateSettings(next) => self.cmd_update_settings(*next),
             ViewerCommand::Resize(metrics) => {
                 let next = CanvasMetrics::new(
                     metrics.physical_width,
@@ -1210,6 +1211,66 @@ impl ViewerCore {
             self.schedule_preloads(true);
         }
         self.mark_changed();
+    }
+
+    /// Apply a settings document while running (see [`ViewerCommand::UpdateSettings`]).
+    fn cmd_update_settings(&mut self, next: Settings) {
+        let old = std::mem::replace(&mut self.settings, next);
+        // Fields the controller owns through its own commands keep the live state; the
+        // settings document mirrors them after every pump, so a doc edit that did not touch
+        // them arrives with the same values.
+        self.settings.scale_mode = old.scale_mode;
+        self.settings.auto_switch = old.auto_switch;
+        self.settings.auto_switch_interval = old.auto_switch_interval;
+        self.settings.random_slideshow_order = old.random_slideshow_order;
+
+        // Decode profile (RAW quality / demosaic, PSD hidden layers, gain-map presentation).
+        let decode_changed = self.settings.raw_high_quality != old.raw_high_quality
+            || self.settings.raw_demosaic_mode != old.raw_demosaic_mode
+            || self.settings.psd_hidden_layer_strategy != old.psd_hidden_layer_strategy
+            || self.settings.hdr_gain_map_sdr_display != old.hdr_gain_map_sdr_display;
+
+        // Paired RAW+JPEG / PSD+JPEG handling changes the scanned file list: rescan.
+        let paired_changed = self.settings.paired_raw_jpeg_handling != old.paired_raw_jpeg_handling
+            || self.settings.paired_psd_jpeg_handling != old.paired_psd_jpeg_handling;
+
+        // Transition style + duration.
+        let style = render_transition_style(self.settings.transition_style);
+        let duration_ms = crate::transition::clamp_transition_ms(self.settings.transition_ms);
+        let transition_changed =
+            self.transition.style != style || self.transition.duration_ms != duration_ms;
+        if transition_changed {
+            self.transition.configure(style, duration_ms);
+            self.settings.transition_ms = duration_ms;
+            self.mark_changed();
+        }
+
+        // Preload.
+        let preload_enabled = !old.preload && self.settings.preload;
+
+        // HDR tone map (exposure + white/max nits).
+        let tones = ToneMapState::from_settings(&self.settings);
+        let tones_changed = tones != self.tones;
+        if tones_changed {
+            self.tones = tones;
+            self.settings.hdr_exposure_ev_sdr = self.tones.exposure_ev;
+            self.settings.hdr_sdr_white_nits = tones.sdr_white_nits;
+            self.settings.hdr_max_display_nits = tones.max_display_nits;
+            self.loader.set_hdr_tone_map_settings(self.tones.to_core());
+            self.sink.push(RenderCmd::SetToneMap(self.tones.to_render()));
+            self.mark_changed();
+        }
+
+        if decode_changed {
+            self.invalidate_decode_profile_and_reload();
+        }
+        if paired_changed && (self.open_dir.is_some() || !self.files.is_empty()) {
+            self.cmd_refresh();
+        }
+        if preload_enabled {
+            self.mark_changed();
+            self.schedule_preloads(true);
+        }
     }
 
     fn adjust_exposure(&mut self, delta_ev: f32) {

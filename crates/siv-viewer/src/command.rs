@@ -3,7 +3,7 @@
 
 use crate::geometry::CanvasMetrics;
 use crate::SetSlideshow;
-use siv_core::settings::{HdrGainMapSdrDisplayMode, PsdHiddenLayerStrategy, RawDemosaicMode};
+use siv_core::settings::{HdrGainMapSdrDisplayMode, PsdHiddenLayerStrategy, RawDemosaicMode, Settings};
 use siv_render::{ScaleMode, TransitionStyle};
 use std::path::PathBuf;
 
@@ -80,6 +80,23 @@ pub enum ViewerCommand {
     SetPsdHiddenLayerStrategy(PsdHiddenLayerStrategy),
     /// SDR gain-map presentation (re-decodes with a new profile; gain-map GPU compose is TODO).
     SetHdrGainMapSdrDisplay(HdrGainMapSdrDisplayMode),
+    /// Apply a whole settings document while running (settings panel edits, config reload).
+    ///
+    /// Only the fields the controller uses are acted on; everything else is stored so
+    /// `ViewerCore::settings()` stays a complete copy. Core-owned fields (`scale_mode`,
+    /// slideshow flags, exposure) keep the controller's live values unless the document
+    /// actually changed them through this command:
+    /// * decode-profile fields (`raw_high_quality`, `raw_demosaic_mode`,
+    ///   `psd_hidden_layer_strategy`, `hdr_gain_map_sdr_display`): invalidate the profile and
+    ///   reload the current image + neighbours;
+    /// * `paired_raw_jpeg_handling` / `paired_psd_jpeg_handling`: rescan the open folder
+    ///   (`Refresh`-style, keeping the current file when it survives the new pairing rule);
+    /// * `preload`, `transition_style` / `transition_ms`: applied immediately (duration
+    ///   clamped to 50..=2000 ms);
+    /// * `hdr_sdr_white_nits` / `hdr_max_display_nits` / `hdr_exposure_ev_sdr`: re-send
+    ///   `SetToneMap` and update the loader's HDR tone-map settings (the renderer's HDR plane
+    ///   follows at once; SDR fallbacks are decoded with the loader's settings from then on).
+    UpdateSettings(Box<Settings>),
     /// GPU view size changed (physical pixels + pixels-per-point). Recomputes zoom% and
     /// visible tiles; no `SetScene` is needed because the renderer uses its own frame size.
     Resize(CanvasMetrics),

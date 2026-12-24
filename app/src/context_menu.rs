@@ -275,6 +275,22 @@ impl AppState {
             .and_then(|b| b.keys.first().cloned())
     }
 
+    /// Copies the current image file to the clipboard as CF_HDROP (Explorer paste /
+    /// Ctrl+V) through `clipboard_files::copy_file_to_clipboard`.
+    pub fn copy_current_file_to_clipboard(&self) {
+        let Some(path) = self.file_path.get_untracked() else {
+            self.note("No image selected");
+            return;
+        };
+        match crate::clipboard_files::copy_file_to_clipboard(std::path::Path::new(&path)) {
+            Ok(()) => self.note(format!("File copied to clipboard: {path}")),
+            Err(message) => {
+                log::warn!(target: "app.clipboard", "copy file failed: {message}");
+                self.note(format!("Copy file failed: {message}"));
+            }
+        }
+    }
+
     /// Copies the current image path to the clipboard.
     pub fn copy_current_path(&self) {
         match self.file_path.get_untracked() {
@@ -388,9 +404,7 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
         }
         "copy_file" => {
             let s = state.clone();
-            plain.on_select(move || {
-                s.note("Copy File to clipboard arrives with siv-extras (not wired yet)");
-            })
+            plain.on_select(move || s.copy_current_file_to_clipboard())
         }
         "copy_to" => {
             let s = state.clone();
@@ -418,7 +432,7 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
         }
         "print_visible" => {
             let s = state.clone();
-            plain.on_select(move || s.note("Print visible area arrives with siv-extras (not wired yet)"))
+            plain.on_select(move || s.start_print(true))
         }
         "toggle_fullscreen" => {
             let s = state.clone();

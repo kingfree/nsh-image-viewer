@@ -487,7 +487,7 @@ pub const DEFAULT_BINDINGS: &[(KeyChord, AppAction)] = &[
     (KeyChord::key(MOD_CTRL, Key::Char('o')), AppAction::PickDirectory),
     (
         KeyChord::key(MOD_CTRL, Key::Char('t')),
-        AppAction::ToggleDirectoryTreeNav,
+        AppAction::ToggleDirectoryTree,
     ),
     // Background music (the shell's transport actions; not in the persisted
     // upstream hotkey model, so they are merged on top of the user config).
@@ -558,7 +558,7 @@ pub fn app_action_for_hotkey(id: HotkeyActionId) -> Option<AppAction> {
         CutTo => AppAction::CutTo,
         ToggleTray => AppAction::ToggleTray,
         PickDirectory => AppAction::PickDirectory,
-        ToggleDirectoryTreeNav => AppAction::ToggleDirectoryTreeNav,
+        ToggleDirectoryTreeNav => AppAction::ToggleDirectoryTree,
     })
 }
 
@@ -977,7 +977,7 @@ mod tests {
         assert_eq!(action("ctrl+shift+x"), Some(AppAction::CutTo));
         assert_eq!(action("ctrl+shift+t"), Some(AppAction::ToggleTray));
         assert_eq!(action("ctrl+o"), Some(AppAction::PickDirectory));
-        assert_eq!(action("ctrl+t"), Some(AppAction::ToggleDirectoryTreeNav));
+        assert_eq!(action("ctrl+t"), Some(AppAction::ToggleDirectoryTree));
         assert_eq!(action("ctrl+right"), Some(AppAction::RotateCW));
         assert_eq!(action("alt+wheeldown"), Some(AppAction::RotateCW));
         assert_eq!(action("ctrl+left"), Some(AppAction::RotateCCW));
@@ -998,5 +998,16 @@ mod tests {
                 assert_ne!(chord, other, "duplicate default binding: {chord}");
             }
         }
+    }
+
+    #[test]
+    fn runtime_map_maps_shift_delete_to_permanent_delete() {
+        let map = default_runtime_map();
+        assert_eq!(map.get(&KeyChord::key(MOD_NONE, Key::Delete)), Some(&AppAction::Delete));
+        assert_eq!(map.get(&KeyChord::key(MOD_SHIFT, Key::Delete)), Some(&AppAction::PermanentDelete));
+        let config = siv_core::hotkeys::model::default_hotkey_config_file();
+        let validation = siv_core::hotkeys::validate::validate_hotkey_config(&config);
+        let perm = validation.runtime_bindings.iter().find(|b| b.action_id == siv_core::hotkeys::model::HotkeyActionId::PermanentDelete);
+        assert!(perm.is_some(), "no runtime binding for PermanentDelete: {:?}", validation.runtime_bindings.iter().map(|b| (b.action_id, b.chord.display_string())).collect::<Vec<_>>());
     }
 }

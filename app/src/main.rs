@@ -12,7 +12,10 @@ use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
-    env_logger::init();
+    // Windows SEH handler + panic hook (crash report next to the exe) before anything runs;
+    // file logging when SIV_LOG_FILE is set, else env_logger.
+    nsh_app_nsh_image_viewer::crash::install();
+    nsh_app_nsh_image_viewer::crash::init_logging();
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<nsh_app_nsh_image_viewer::App>()),
         platform::AppOptions {

@@ -1794,3 +1794,79 @@ fn files_changed_clears_failures_and_retries_current() {
     assert!(!core2.schedule_preloads(true));
     assert!(!core2.loader.is_loading(0));
 }
+
+#[test]
+fn update_settings_applies_decode_profile_transition_preload_and_tone_map() {
+    let _tile_guard = crate::tiles::TILE_CACHE_TEST_LOCK.lock();
+    let (mut core, sink) = test_core_with(Settings::default(), CanvasMetrics::new(800, 600, 1.0), 1);
+    set_files(&mut core, &["a.raw"]);
+    install_solid(&mut core, 0, 8, 8, [1, 2, 3, 255]);
+    sink.take();
+    let epoch_before = core.loader.profile_epoch();
+    let old_scale_mode = core.settings().scale_mode;
+    let old_auto_switch = core.settings().auto_switch;
+
+    let mut doc = core.settings().clone();
+    doc.font_size = 20.0; // app-owned field: stored, nothing else
+    doc.transition_style = CoreTransitionStyle::Slide;
+    doc.transition_ms = 5; // clamped to the minimum
+    doc.preload = !core.settings().preload;
+    doc.hdr_sdr_white_nits = 250.0;
+    doc.hdr_max_display_nits = 800.0;
+    core.handle(ViewerCommand::UpdateSettings(Box::new(doc.clone())));
+    assert_eq!(core.settings().font_size, 20.0);
+    assert_eq!(core.settings().transition_style, CoreTransitionStyle::Slide);
+    assert_eq!(core.settings().transition_ms, crate::transition::TRANSITION_MS_MIN);
+    assert_eq!(core.settings().hdr_sdr_white_nits, 250.0);
+    assert_eq!(core.settings().hdr_max_display_nits, 800.0);
+    assert_eq!(core.settings().preload, doc.preload);
+    assert_eq!(core.loader.profile_epoch(), epoch_before, "passive doc edits must not reload");
+    let cmds = sink.take();
+    assert!(
+        cmds.iter().any(|c| matches!(c, RenderCmd::SetToneMap(t)
+            if (t.sdr_white_nits - 250.0).abs() < 1e-6 && (t.max_display_nits - 800.0).abs() < 1e-6)),
+        "{cmds:?}"
+    );
+    assert!(!cmds.iter().any(|c| matches!(c, RenderCmd::ClearImages)), "no reload for passive edits");
+    assert_eq!(core.transition.style, crate::transition::render_transition_style(CoreTransitionStyle::Slide));
+    assert_eq!(core.transition.duration_ms, crate::transition::TRANSITION_MS_MIN);
+
+    // The same document again is a no-op.
+    sink.take();
+    core.handle(ViewerCommand::UpdateSettings(Box::new(doc.clone())));
+    assert!(sink.take().is_empty());
+
+    // Decode-profile fields invalidate the profile and reload the current image.
+    let mut doc2 = doc.clone();
+    doc2.raw_high_quality = !doc.raw_high_quality;
+    core.handle(ViewerCommand::UpdateSettings(Box::new(doc2)));
+    assert!(core.loader.profile_epoch() > epoch_before);
+    assert!(core.assets.is_empty());
+    let cmds = sink.take();
+    assert!(matches!(cmds.first(), Some(RenderCmd::ClearImages)), "{cmds:?}");
+    // PSD strategy / demosaic / gain-map fields behave the same way.
+    let epoch = core.loader.profile_epoch();
+    let mut doc3 = doc.clone();
+    doc3.psd_hidden_layer_strategy = PsdHiddenLayerStrategy::ShowAllLayers;
+    core.handle(ViewerCommand::UpdateSettings(Box::new(doc3)));
+    assert!(core.loader.profile_epoch() > epoch);
+    let mut doc4 = doc.clone();
+    doc4.hdr_gain_map_sdr_display = HdrGainMapSdrDisplayMode::HdrToneMapped;
+    core.handle(ViewerCommand::UpdateSettings(Box::new(doc4)));
+    assert_eq!(
+        core.settings().hdr_gain_map_sdr_display,
+        HdrGainMapSdrDisplayMode::HdrToneMapped
+    );
+
+    // Core-owned fields keep the controller's live values when the document carries
+    // stale copies (a settings edit racing SetScaleMode / the slideshow).
+    let mut stale = doc.clone();
+    stale.scale_mode = match old_scale_mode {
+        siv_core::settings::ScaleMode::FitToWindow => siv_core::settings::ScaleMode::OriginalSize,
+        siv_core::settings::ScaleMode::OriginalSize => siv_core::settings::ScaleMode::FitToWindow,
+    };
+    stale.auto_switch = !old_auto_switch;
+    core.handle(ViewerCommand::UpdateSettings(Box::new(stale)));
+    assert_eq!(core.settings().scale_mode, old_scale_mode);
+    assert_eq!(core.settings().auto_switch, old_auto_switch);
+}

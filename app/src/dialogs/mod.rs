@@ -12,8 +12,11 @@ pub mod copy_cut;
 pub mod file_assoc;
 pub mod wallpaper;
 
-use nsh_core::element::set_clipboard_text;
+use std::path::{Path, PathBuf};
+
+use nsh_core::element::{blocking, set_clipboard_text};
 use nsh_core::prelude::*;
+use siv_extras::metadata::{self, MetadataError, TagRow};
 use siv_ui::prelude::*;
 use siv_ui::theme::tokens;
 
@@ -46,9 +49,9 @@ pub enum AlertAction {
     None,
     /// Turn on recursive scanning after the user confirmed it.
     EnableRecursive,
-    /// Remove the Windows file associations (seam until siv-extras lands).
+    /// Remove the Windows file associations (worker: siv-extras registry writes).
     RemoveAssociations,
-    /// Delete the current image (seam until siv-extras lands).
+    /// Delete the current image (worker: recycle bin / permanent delete).
     DeleteCurrent { permanent: bool },
 }
 
@@ -73,12 +76,52 @@ pub struct PixelRegionState {
     pub x1: u32,
     pub y1: u32,
     pub pixels: Option<Vec<[u8; 4]>>,
+    /// `format_region_summary` of the extracted grid (set with the pixels).
+    pub summary: Option<String>,
 }
 
-/// XMP data seam: flattened tag pairs plus the raw XML packet.
+/// Loading state of an off-thread metadata fetch (EXIF / XMP dialogs).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MetaStatus {
+    #[default]
+    Idle,
+    /// The worker is reading / parsing the file.
+    Loading,
+    /// Rows arrived (shown in `exif_data` / `xmp_data`).
+    Ready,
+    /// The file has no metadata of this kind (`NoExifData` / `NoXmpData`).
+    Empty,
+    /// Read / parse failure; the message is shown in the dialog.
+    Error(String),
+}
+
+/// One metadata row shown in the EXIF / XMP dialogs (group / label / value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagView {
+    /// Group label: "File" | "EXIF" | "GPS" | "Interop" | "XMP".
+    pub group: &'static str,
+    /// Raw tag name (e.g. `Exif.Image.Make`, `dc:creator`).
+    pub key: String,
+    /// Friendly label (`Camera make`, `Creator`).
+    pub label: String,
+    pub value: String,
+}
+
+impl TagView {
+    pub fn from_row(row: TagRow) -> Self {
+        Self {
+            group: row.group.label(),
+            key: row.key,
+            label: row.label,
+            value: row.value,
+        }
+    }
+}
+
+/// XMP data: flattened tag rows plus the raw XML packet.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct XmpData {
-    pub pairs: Vec<(String, String)>,
+    pub rows: Vec<TagView>,
     pub xml: String,
 }
 
@@ -122,6 +165,10 @@ impl AppState {
     pub fn open_dialog(&self, id: DialogId) {
         self.alert.set(None);
         self.dialog.set(Some(id));
+        // A modal takes the keyboard: the tree no longer owns arrows/F5.
+        if self.tree_focused.get_untracked() {
+            self.tree_focused.set(false);
+        }
     }
 
     /// Closes the current modal dialog.
@@ -144,6 +191,9 @@ impl AppState {
     pub fn show_alert(&self, alert: AlertState) {
         self.dialog.set(None);
         self.alert.set(Some(alert));
+        if self.tree_focused.get_untracked() {
+            self.tree_focused.set(false);
+        }
     }
 
     /// Dismisses the alert without running its action.
@@ -189,31 +239,101 @@ impl AppState {
         match alert.action {
             AlertAction::None => {}
             AlertAction::EnableRecursive => self.set_recursive(true),
-            AlertAction::RemoveAssociations => {
-                let message = file_assoc::unregister_associations();
-                self.note(message);
-            }
-            AlertAction::DeleteCurrent { permanent } => {
-                let path = self.file_path.get_untracked();
-                let message = copy_cut::delete_current(path.as_deref(), permanent);
-                self.note(message);
-            }
+            AlertAction::RemoveAssociations => self.remove_associations(),
+            AlertAction::DeleteCurrent { permanent } => self.delete_current(permanent),
         }
     }
 
-    /// Opens the EXIF dialog for the current image (data comes from the
-    /// metadata seam; `None` shows the unavailable placeholder).
+    /// Opens the EXIF dialog and reads the tags on a worker thread
+    /// (`siv_extras::metadata::read_exif_rows`); stale answers are dropped when
+    /// the dialog closed or the current image changed meanwhile.
     pub fn open_exif_dialog(&self) {
         self.exif_data.set(None);
+        self.exif_status.set(MetaStatus::Idle);
         self.open_dialog(DialogId::Exif);
+        let Some(path) = self.file_path.get_untracked().map(PathBuf::from) else {
+            self.exif_status.set(MetaStatus::Empty);
+            return;
+        };
+        self.exif_status.set(MetaStatus::Loading);
+        let state = self.clone();
+        let expected = path.clone();
+        self.spawn_task(async move {
+            let result = blocking(move || metadata::read_exif_rows(&path)).await;
+            if state.dialog.get_untracked() != Some(DialogId::Exif)
+                || state.file_path.get_untracked().as_deref() != Some(expected.to_string_lossy().as_ref())
+            {
+                return;
+            }
+            match result {
+                Ok(Ok(rows)) if !rows.is_empty() => {
+                    state.exif_data.set(Some(rows.into_iter().map(TagView::from_row).collect()));
+                    state.exif_status.set(MetaStatus::Ready);
+                }
+                Ok(Ok(_)) | Ok(Err(MetadataError::NoExifData)) => {
+                    state.exif_data.set(None);
+                    state.exif_status.set(MetaStatus::Empty);
+                }
+                Ok(Err(err)) => {
+                    state.exif_data.set(None);
+                    state.exif_status.set(MetaStatus::Error(err.to_string()));
+                }
+                Err(err) => {
+                    state.exif_data.set(None);
+                    state.exif_status.set(MetaStatus::Error(format!("metadata worker failed: {err}")));
+                }
+            }
+        });
     }
 
-    /// Opens the XMP dialog for the current image.
+    /// Opens the XMP dialog and reads the packet + rows on a worker thread
+    /// (`siv_extras::metadata::read_xmp`).
     pub fn open_xmp_dialog(&self) {
         self.xmp_data.set(None);
+        self.xmp_status.set(MetaStatus::Idle);
         self.open_dialog(DialogId::Xmp);
+        let Some(path) = self.file_path.get_untracked().map(PathBuf::from) else {
+            self.xmp_status.set(MetaStatus::Empty);
+            return;
+        };
+        self.xmp_status.set(MetaStatus::Loading);
+        let state = self.clone();
+        let expected = path.clone();
+        self.spawn_task(async move {
+            let result = blocking(move || metadata::read_xmp(&path)).await;
+            if state.dialog.get_untracked() != Some(DialogId::Xmp)
+                || state.file_path.get_untracked().as_deref() != Some(expected.to_string_lossy().as_ref())
+            {
+                return;
+            }
+            match result {
+                Ok(Ok(meta)) => {
+                    let rows: Vec<TagView> = meta.rows.into_iter().map(TagView::from_row).collect();
+                    if rows.is_empty() && meta.xml.trim().is_empty() {
+                        state.xmp_data.set(None);
+                        state.xmp_status.set(MetaStatus::Empty);
+                    } else {
+                        state.xmp_data.set(Some(XmpData { rows, xml: meta.xml }));
+                        state.xmp_status.set(MetaStatus::Ready);
+                    }
+                }
+                Ok(Err(MetadataError::NoXmpData)) => {
+                    state.xmp_data.set(None);
+                    state.xmp_status.set(MetaStatus::Empty);
+                }
+                Ok(Err(err)) => {
+                    state.xmp_data.set(None);
+                    state.xmp_status.set(MetaStatus::Error(err.to_string()));
+                }
+                Err(err) => {
+                    state.xmp_data.set(None);
+                    state.xmp_status.set(MetaStatus::Error(format!("metadata worker failed: {err}")));
+                }
+            }
+        });
     }
 }
+
 
 /// A fixed-height scroll region for modal bodies. `siv_ui::scroll_area` is
 /// `flex: 1` (flex-basis 0), which collapses to zero height inside an
@@ -386,8 +506,9 @@ impl AppState {
     }
 }
 
-/// The EXIF viewer: scrollable tag rows from the metadata seam, or the
-/// unavailable placeholder while the metadata service is not connected.
+/// The EXIF viewer: loading / empty / error states and scrollable tag rows
+/// (group, label, value) read off-thread by `siv_extras::metadata`. Clicking a
+/// value copies it to the clipboard.
 fn exif_dialog(state: AppState) -> impl IntoElement + 'static {
     let s_title = state.clone();
     let s_desc = state.clone();
@@ -395,15 +516,17 @@ fn exif_dialog(state: AppState) -> impl IntoElement + 'static {
     let s_btn_cancel = state.clone();
     let s_btn_copy = state.clone();
     let s_copy = state.clone();
-    let s_rows_cond = state.clone();
+    let s_ready = state.clone();
     let s_rows = state.clone();
+    let s_loading = state.clone();
     let s_empty = state.clone();
-    let s_text = state;
+    let s_error = state.clone();
+    let s_hint = state;
 
     modal_dialog()
         .title(move || clean(&s_title.locale, "exif.title"))
         .description(move || s_desc.file_name.get().map(SharedString::from))
-        .width(520.0)
+        .width(560.0)
         .on_close(move || s_close.close_dialog())
         .footer(
             view()
@@ -432,34 +555,57 @@ fn exif_dialog(state: AppState) -> impl IntoElement + 'static {
             view()
                 .flex_col()
                 .gap_2()
-                .child(when(move || s_rows_cond.exif_data.get().is_some(), move || {
-                    let s = s_rows.clone();
-                    scroll_box(
-                        260.0,
-                        view()
-                            .flex_col()
-                            .gap_1()
-                            .children({
-                                let s = s.clone();
-                                (0..s.exif_data.get().map(|d| d.len()).unwrap_or(0)).map(move |i| {
-                                    let s_row = s.clone();
-                                    tag_row(move || s_row.exif_data.get().and_then(|d| d.get(i).cloned()).unwrap_or_default())
-                                })
-                            }),
-                    )
-                }))
-                .child(when(move || s_empty.exif_data.get().is_none(), move || {
-                    let s = s_empty.clone();
-                    meta_placeholder(
-                        move || clean(&s.locale, "exif.no_data"),
-                        move || tr(&s.locale, "meta.unavailable"),
-                    )
-                }))
-                .child(caption(move || tr(&s_text.locale, "meta.format_hint"))),
+                .child(when(
+                    move || s_ready.exif_status.get() == MetaStatus::Ready,
+                    move || {
+                        let s = s_rows.clone();
+                        let rows = s.exif_data.get_untracked().unwrap_or_default();
+                        scroll_box(
+                            260.0,
+                            view().flex_col().gap_1().children(rows.into_iter().map(|row| {
+                                tag_row(row, s.clone())
+                            })),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || s_loading.exif_status.get() == MetaStatus::Loading,
+                    move || {
+                        let s = s_loading.clone();
+                        meta_placeholder(
+                            move || clean(&s.locale, "exif.loading"),
+                            move || s.file_name.get().unwrap_or_default(),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || matches!(s_empty.exif_status.get(), MetaStatus::Empty | MetaStatus::Idle),
+                    move || {
+                        let s = s_empty.clone();
+                        meta_placeholder(
+                            move || clean(&s.locale, "exif.no_data"),
+                            move || tr(&s.locale, "meta.format_hint"),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || matches!(s_error.exif_status.get(), MetaStatus::Error(_)),
+                    move || {
+                        let s = s_error.clone();
+                        meta_error_placeholder(move || {
+                            let _ = s.locale.get();
+                            match s.exif_status.get() {
+                                MetaStatus::Error(message) => message,
+                                _ => String::new(),
+                            }
+                        })
+                    },
+                ))
+                .child(caption(move || tr(&s_hint.locale, "meta.click_copy_hint"))),
         )
 }
 
-/// The XMP viewer: tag rows plus raw XML from the metadata seam.
+/// The XMP viewer: tag rows plus the raw XML packet (off-thread read).
 fn xmp_dialog(state: AppState) -> impl IntoElement + 'static {
     let s_title = state.clone();
     let s_desc = state.clone();
@@ -468,17 +614,18 @@ fn xmp_dialog(state: AppState) -> impl IntoElement + 'static {
     let s_btn_text = state.clone();
     let s_copy_text = state.clone();
     let s_copy_xml = state.clone();
-    let s_rows_cond = state.clone();
+    let s_ready = state.clone();
     let s_rows = state.clone();
-    let s_xml_cond = state.clone();
     let s_xml = state.clone();
+    let s_loading = state.clone();
     let s_empty = state.clone();
+    let s_error = state.clone();
     let s_hint = state;
 
     modal_dialog()
         .title(move || clean(&s_title.locale, "xmp.title"))
         .description(move || s_desc.file_name.get().map(SharedString::from))
-        .width(520.0)
+        .width(560.0)
         .on_close(move || s_close.close_dialog())
         .footer(
             view()
@@ -495,7 +642,7 @@ fn xmp_dialog(state: AppState) -> impl IntoElement + 'static {
                         move || s_press.copy_xmp(false)
                     },
                 )
-                .disabled(move || s_copy_text.xmp_data.get().is_none()))
+                .disabled(move || s_copy_text.xmp_status.get() != MetaStatus::Ready))
                 .child(button(
                     move || clean(&s_btn_close.locale, "xmp.copy_xml"),
                     ButtonVariant::Secondary,
@@ -505,7 +652,7 @@ fn xmp_dialog(state: AppState) -> impl IntoElement + 'static {
                         move || s_press.copy_xmp(true)
                     },
                 )
-                .disabled(move || s_copy_xml.xmp_data.get().is_none()))
+                .disabled(move || s_copy_xml.xmp_status.get() != MetaStatus::Ready))
                 .child(button(
                     move || tr(&s_btn_close.locale, "btn.close"),
                     ButtonVariant::Primary,
@@ -517,52 +664,105 @@ fn xmp_dialog(state: AppState) -> impl IntoElement + 'static {
             view()
                 .flex_col()
                 .gap_2()
-                .child(when(move || s_rows_cond.xmp_data.get().is_some(), move || {
-                    let s = s_rows.clone();
-                    let items = s.xmp_data.get().map(|d| d.pairs).unwrap_or_default();
-                    scroll_box(
-                        240.0,
-                        view().flex_col().gap_1().children(items.into_iter().map(|pair| {
-                            tag_row(move || pair.clone())
-                        })),
-                    )
-                }))
-                .child(when(move || s_xml_cond.xmp_data.get().is_some(), move || {
-                    let s = s_xml.clone();
-                    scroll_box(
-                        120.0,
-                        view().p_2().child(
-                            text(move || s.xmp_data.get().map(|d| d.xml).unwrap_or_default())
-                                .text_xs()
-                                .text_color(move || tokens().muted_foreground),
-                        ),
-                    )
-                }))
-                .child(when(move || s_empty.xmp_data.get().is_none(), move || {
-                    let s = s_empty.clone();
-                    meta_placeholder(
-                        move || clean(&s.locale, "xmp.no_data"),
-                        move || tr(&s.locale, "meta.unavailable"),
-                    )
-                }))
-                .child(caption(move || tr(&s_hint.locale, "meta.format_hint"))),
+                .child(when(
+                    move || s_ready.xmp_status.get() == MetaStatus::Ready,
+                    move || {
+                        let s = s_rows.clone();
+                        let rows = s.xmp_data.get_untracked().map(|d| d.rows).unwrap_or_default();
+                        scroll_box(
+                            220.0,
+                            view().flex_col().gap_1().children(rows.into_iter().map(|row| {
+                                tag_row(row, s.clone())
+                            })),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || s_ready.xmp_status.get() == MetaStatus::Ready,
+                    move || {
+                        let s = s_xml.clone();
+                        scroll_box(
+                            120.0,
+                            view().p_2().child(
+                                text(move || s.xmp_data.get().map(|d| d.xml).unwrap_or_default())
+                                    .text_xs()
+                                    .text_color(move || tokens().muted_foreground),
+                            ),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || s_loading.xmp_status.get() == MetaStatus::Loading,
+                    move || {
+                        let s = s_loading.clone();
+                        meta_placeholder(
+                            move || clean(&s.locale, "xmp.loading"),
+                            move || s.file_name.get().unwrap_or_default(),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || matches!(s_empty.xmp_status.get(), MetaStatus::Empty | MetaStatus::Idle),
+                    move || {
+                        let s = s_empty.clone();
+                        meta_placeholder(
+                            move || clean(&s.locale, "xmp.no_data"),
+                            move || tr(&s.locale, "meta.format_hint"),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || matches!(s_error.xmp_status.get(), MetaStatus::Error(_)),
+                    move || {
+                        let s = s_error.clone();
+                        meta_error_placeholder(move || {
+                            let _ = s.locale.get();
+                            match s.xmp_status.get() {
+                                MetaStatus::Error(message) => message,
+                                _ => String::new(),
+                            }
+                        })
+                    },
+                ))
+                .child(caption(move || tr(&s_hint.locale, "meta.click_copy_hint"))),
         )
 }
 
-fn tag_row(pair: impl Fn() -> (String, String) + 'static + Clone) -> impl IntoElement + 'static {
-    let p_key = pair.clone();
-    let p_val = pair;
+/// One metadata row: group tag, friendly label, and the value as a ghost
+/// button that copies the value to the clipboard on click.
+fn tag_row(tag: TagView, state: AppState) -> impl IntoElement + 'static {
+    let value_for_copy = tag.value.clone();
+    let label_for_tip = tag.label.clone();
+    let s_copy = state.clone();
     view()
         .flex_row()
-        .items_start()
-        .gap_3()
-        .py_1()
+        .items_center()
+        .gap_2()
+        .min_h(px(24.0))
         .child(
-            caption(move || p_key().0)
-                .w(px(160.0))
+            caption(tag.group)
+                .w(px(48.0))
                 .flex_shrink_0(),
         )
-        .child(label(move || p_val().1).flex_1().min_w(px(0.0)))
+        .child(
+            caption(tag.label)
+                .w(px(150.0))
+                .flex_shrink_0()
+                .truncate(),
+        )
+        .child(
+            button(
+                SharedString::from(tag.value),
+                ButtonVariant::Ghost,
+                ControlSize::Small,
+                move || {
+                    let _ = set_clipboard_text(value_for_copy.clone());
+                    s_copy.note(format!("Copied {}: {}", label_for_tip, value_for_copy));
+                },
+            )
+            .flex_1()
+            .min_w(px(0.0)),
+        )
 }
 
 fn meta_placeholder(
@@ -582,13 +782,27 @@ fn meta_placeholder(
         .child(caption(detail))
 }
 
-/// Copies the EXIF tag lines to the clipboard.
-pub fn format_tag_lines(pairs: &[(String, String)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
+/// Error state of a metadata read: message in the danger colour on the muted
+/// placeholder surface.
+fn meta_error_placeholder(message: impl Fn() -> String + 'static) -> impl IntoElement + 'static {
+    view()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .py_6()
+        .px_4()
+        .rounded(px(tokens().radius))
+        .bg(move || tokens().muted)
+        .child(error_text(message))
+}
+
+/// Copies the metadata tag lines to the clipboard ("Label: value" per line).
+pub fn format_tag_lines(rows: &[TagView]) -> String {
+    rows.iter()
+        .map(|row| format!("{}: {}", row.label, row.value))
         .collect::<Vec<_>>()
-        .join("\\n")
+        .join("\n")
 }
 
 impl AppState {
@@ -607,20 +821,24 @@ impl AppState {
         let payload = if xml {
             data.xml.clone()
         } else {
-            format_tag_lines(&data.pairs)
+            format_tag_lines(&data.rows)
         };
         let _ = set_clipboard_text(payload);
         self.note(if xml { "XMP XML copied to clipboard" } else { "XMP text copied to clipboard" });
     }
 }
 
-/// The pixel-region grid dialog shell (scrollable swatch grid once the pixel
-/// inspector backend answers; placeholder while it has no data).
+/// The pixel-region dialog: the extracted grid (swatch per pixel with its
+/// RRGGBBAA hex), summary line and copy-text button; the loading placeholder
+/// shows while the worker extracts the region.
 fn pixel_region_dialog(state: AppState) -> impl IntoElement + 'static {
     let s_title = state.clone();
     let s_close = state.clone();
     let s_ok = state.clone();
+    let s_copy = state.clone();
+    let s_copy_press = state.clone();
     let s_note = state.clone();
+    let s_summary = state.clone();
     let s_warn = state.clone();
     let s_grid_cond = state.clone();
     let s_grid = state.clone();
@@ -635,6 +853,7 @@ fn pixel_region_dialog(state: AppState) -> impl IntoElement + 'static {
                 x1: 0,
                 y1: 0,
                 pixels: None,
+                summary: None,
             });
             rust_i18n::t!(
                 "pixel_inspector.title",
@@ -654,6 +873,18 @@ fn pixel_region_dialog(state: AppState) -> impl IntoElement + 'static {
                 .justify_end()
                 .gap_2()
                 .child(button(
+                    move || tr(&s_copy.locale, "pixel_inspector.copy_text"),
+                    ButtonVariant::Secondary,
+                    ControlSize::Medium,
+                    move || {
+                        if let Some(text) = s_copy_press.pixel_region_text() {
+                            let _ = set_clipboard_text(text);
+                            s_copy_press.note("Pixel region copied to clipboard");
+                        }
+                    },
+                )
+                .disabled(move || s_copy.pixel_region.get().is_none_or(|r| r.pixels.is_none())))
+                .child(button(
                     move || tr(&s_ok.locale, "btn.ok"),
                     ButtonVariant::Primary,
                     ControlSize::Medium,
@@ -664,6 +895,19 @@ fn pixel_region_dialog(state: AppState) -> impl IntoElement + 'static {
             view()
                 .flex_col()
                 .gap_2()
+                .child(when(
+                    move || s_summary.pixel_region.get().is_some_and(|r| r.summary.is_some()),
+                    move || {
+                        let s = s_summary.clone();
+                        label(move || {
+                            s.pixel_region
+                                .get()
+                                .and_then(|r| r.summary)
+                                .unwrap_or_default()
+                        })
+                        .text_sm()
+                    },
+                ))
                 .child(
                     view()
                         .flex_row()
@@ -704,8 +948,8 @@ fn pixel_region_dialog(state: AppState) -> impl IntoElement + 'static {
                             .justify_center()
                             .gap_2()
                             .py_6()
-                            .child(label(move || tr(&s.locale, "pixel_inspector.loading")))
-                            .child(caption(move || tr(&s.locale, "pixel_inspector.shell_hint")))
+                            .child(label(move || clean(&s.locale, "pixel_inspector.loading")))
+                            .child(caption(move || tr(&s.locale, "pixel_inspector.extract_hint")))
                     },
                 )),
         )
@@ -731,6 +975,7 @@ fn pixel_grid(state: AppState) -> impl IntoElement + 'static {
         x1: 0,
         y1: 0,
         pixels: None,
+        summary: None,
     });
     let pixels = region.pixels.unwrap_or_default();
     let w = region.x1.saturating_sub(region.x0) as usize;
@@ -814,11 +1059,29 @@ mod tests {
 
     #[test]
     fn tag_lines_are_key_value_pairs() {
-        let lines = format_tag_lines(&[
-            ("Camera".into(), "X100".into()),
-            ("ISO".into(), "400".into()),
-        ]);
-        assert_eq!(lines, "Camera: X100\\nISO: 400");
+        let view = |label: &str, value: &str| TagView {
+            group: "EXIF",
+            key: label.into(),
+            label: label.into(),
+            value: value.into(),
+        };
+        let lines = format_tag_lines(&[view("Camera", "X100"), view("ISO", "400")]);
+        assert_eq!(lines, "Camera: X100\nISO: 400");
+    }
+
+    #[test]
+    fn tag_view_keeps_group_label_and_value() {
+        let row = TagRow {
+            group: siv_extras::metadata::TagGroup::Exif,
+            key: "Exif.Image.Make".into(),
+            label: "Camera make".into(),
+            value: "Fujifilm".into(),
+        };
+        let view = TagView::from_row(row);
+        assert_eq!(view.group, "EXIF");
+        assert_eq!(view.key, "Exif.Image.Make");
+        assert_eq!(view.label, "Camera make");
+        assert_eq!(view.value, "Fujifilm");
     }
 
     #[test]

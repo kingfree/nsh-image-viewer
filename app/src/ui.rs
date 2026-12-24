@@ -12,10 +12,13 @@ use siv_viewer::LoadingStage;
 use crate::osd::OsdLines;
 use crate::state::AppState;
 
-/// The area between the window frame and the status bar: the GPU canvas with
-/// the OSD drawn over its frame as its child.
+/// The area between the window frame and the status bar: the toggleable directory
+/// tree sidebar on the left and, beside it, the GPU canvas with the pixel-inspector
+/// overlay and the OSD layer drawn over its frame as its children.
 pub fn canvas_area(state: &AppState) -> impl IntoElement + 'static {
     let bridge = state.bridge.clone();
+    let s_sidebar = state.clone();
+    let s_overlay = state.clone();
     let s_osd = state.clone();
     let s_wheel = state.clone();
     let s_down = state.clone();
@@ -32,27 +35,45 @@ pub fn canvas_area(state: &AppState) -> impl IntoElement + 'static {
         .w_full()
         .relative()
         .overflow_hidden()
-        .flex_col()
+        .flex_row()
+        .child(when(
+            move || s_sidebar.tree_open.get(),
+            move || {
+                let s = s_sidebar.clone();
+                crate::tree_ui::embedded_sidebar(s)
+            },
+        ))
         .child(
-            gpu_view()
+            view()
                 .flex_1()
-                .w_full()
+                .min_w(px(0.0))
+                .h_full()
                 .relative()
-                .focusable(true)
-                .renderer(move || crate::canvas::make_renderer(bridge.clone()))
-                .on_wheel(move |e: &WheelEvent| s_wheel.on_wheel_event(e))
-                .on_press_down(move |e: &PressEvent| s_down.on_pointer_down(e))
-                .on_press_up(move |e: &PressEvent| s_up.on_pointer_up(e))
-                .on_mouse_move(move |e: &MouseEvent| s_move.on_mouse_move(e))
-                .on_press(move |e: &PressEvent| s_click.on_click(e))
-                .on_context_menu(move |e: &ContextMenuEvent| s_menu.on_context_menu(e))
-                // Laid-out box of the GPU view -> CanvasMetrics (Resize).
-                .on_layout(move |bounds: &Bounds<Points>| s_layout.on_canvas_layout(bounds))
-                // Renderer events (renderer_ready, transition_end, ...) -> ViewerCommand::RendererEvent.
-                .on_native_event(move |event: &NativeEvent| s_event.forward_renderer_event(event))
-                .child(osd_overlay(&s_osd))
-                // Music HUD strip at the canvas' bottom centre (auto-hidden by the audio service).
-                .child(crate::hud::hud_overlay(&s_hud)),
+                .overflow_hidden()
+                .flex_col()
+                .child(
+                    gpu_view()
+                        .flex_1()
+                        .w_full()
+                        .relative()
+                        .focusable(true)
+                        .renderer(move || crate::canvas::make_renderer(bridge.clone()))
+                        .on_wheel(move |e: &WheelEvent| s_wheel.on_wheel_event(e))
+                        .on_press_down(move |e: &PressEvent| s_down.on_pointer_down(e))
+                        .on_press_up(move |e: &PressEvent| s_up.on_pointer_up(e))
+                        .on_mouse_move(move |e: &MouseEvent| s_move.on_mouse_move(e))
+                        .on_press(move |e: &PressEvent| s_click.on_click(e))
+                        .on_context_menu(move |e: &ContextMenuEvent| s_menu.on_context_menu(e))
+                        // Laid-out box of the GPU view -> CanvasMetrics (Resize).
+                        .on_layout(move |bounds: &Bounds<Points>| s_layout.on_canvas_layout(bounds))
+                        // Renderer events (renderer_ready, transition_end, ...) -> ViewerCommand::RendererEvent.
+                        .on_native_event(move |event: &NativeEvent| s_event.forward_renderer_event(event))
+                        // Pixel inspector overlay: hover cell + Shift+click selection outline.
+                        .child(crate::pixel_inspector::inspector_overlay(&s_overlay))
+                        .child(osd_overlay(&s_osd))
+                        // Music HUD strip at the canvas' bottom centre (auto-hidden by the audio service).
+                        .child(crate::hud::hud_overlay(&s_hud)),
+                ),
         )
 }
 
@@ -104,7 +125,8 @@ pub fn status_bar(state: &AppState) -> impl IntoElement + 'static {
     let s_left = state.clone();
     let s_error = state.clone();
     let s_status = state.clone();
-    let s_pointer = state.clone();
+    let s_tree = state.clone();
+    let s_readout = state.clone();
 
     siv_ui::osd::status_bar(
         view()
@@ -155,15 +177,21 @@ pub fn status_bar(state: &AppState) -> impl IntoElement + 'static {
                 .whitespace_nowrap(),
             )
             .child(
-                text(move || match s_pointer.pointer.get() {
-                    Some((x, y)) => format!("{x:.0}, {y:.0}"),
-                    None => "—, —".to_string(),
+                // Pixel-inspector hover readout over the image ("x, y  #RRGGBB  RGBA(…)"),
+                // falling back to the raw pointer position outside the image.
+                text(move || match s_readout.hover_pixel.get() {
+                    Some(hover) => hover.readout(),
+                    None => match s_readout.pointer.get() {
+                        Some((x, y)) => format!("{x:.0}, {y:.0}"),
+                        None => "—, —".to_string(),
+                    },
                 })
                 .text_xs()
                 .text_color(move || tokens().muted_foreground)
                 .tabular_nums()
                 .whitespace_nowrap(),
-            ),
+            )
+            .child(crate::tree_ui::tree_toggle_button(s_tree)),
     )
 }
 
