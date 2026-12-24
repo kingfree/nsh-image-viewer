@@ -27,11 +27,11 @@
 
 没有 `❌ 缺失` 的一级功能；10 项 🟡 及原因：
 
-1. **HDR 与高动态渲染（🟡）**：解码/色调映射代码齐全，但 `siv-core` 有 4 个 HDR 单元测试失败（3 个色调映射期望值 + 1 个 Ultra HDR 方向对齐），需 core 角色确认是回归还是测试期望过时。
+1. **HDR 与高动态渲染（原 🟡 → 后续已解决，见 §10）**：`siv-core` 的 HDR / Ultra HDR 失败测试已修复（`e494a5f`：1 个 sRGB SIMD 真 bug + 4 个过时期望 + 1 个测试竞态），现为 ✅。
 2. **自定义快捷键（🟡）**：键盘重绑完整；`HotkeyConfigFile` 与运行时能识别滚轮/鼠标按键组合，但设置页的“按键捕获”只接收键盘事件，无法在 UI 里录入 `Ctrl+滚轮`、`Shift+左键` 之类的绑定（`app/src/settings_ui/hotkeys.rs` 顶部 TODO）。
 3. **五键交互控制栏（🟡）**：五键齐全，但 `⏪/⏩` 是 ±10 秒快进/快退（`music.rewind/forward`），不是上游的“上一/下一 CUE 曲目”；CUE 曲目跳转靠 `⏮`（车载 3 秒规则，本次修复）与 `⏭` 完成。
-4. **目录树导航（🟡）**：树、Places（桌面/文档/盘符/网络）、可排序列（名称/大小/修改时间）、嵌入侧栏与独立窗口、键盘导航、F5 都有；**缺缩略图预览与图片列表面板**（`app/src/tree_ui.rs` 顶部 TODO；上游 `DirectoryTreeListState` / `strip_previews` 未移植）。
-5. **设置桌面壁纸（🟡）**：填满/适应/拉伸/平铺/居中/跨显示器 6 种全局模式与“每显示器”模式代码已接；但 `siv-extras::wallpaper::probe_monitors()` 在本机返回 0 个显示器，单显示器选择/每显示器模式退化为“应用到所有显示器”（已知缺口）。
+4. **目录树导航（原 🟡 → 后续已实现图片列表 + 缩略图，见 §10）**：树、Places（桌面/文档/盘符/网络）、可排序列（名称/大小/修改时间）、嵌入侧栏与独立窗口、键盘导航、F5 都有；树旁**图片列表面板 + 缩略图**已在 `nsh-thumbs` 实现（栅格格式真实缩略图，TIFF/AVIF/HEIF/JXL/EXR/HDR/PSD/RAW 为徽标占位；列表不套用成对/递归规则）。
+5. **设置桌面壁纸（原 🟡 → 后续已修复，见 §10）**：填满/适应/拉伸/平铺/居中/跨显示器 6 种全局模式与“每显示器”模式代码已接；`probe_monitors()` 已修（跳过 Win11 伪条目 + 自有 COM 初始化 + `EnumDisplayMonitors` 回退），本机识别 1 台 3840×2160 显示器；真实写壁纸仍未实机执行。
 6. **字体选择与大小调节（🟡）**：界面缩放 12–32 px 完整；字体族只能从 6 个常见 Windows 字体 + 自由文本输入里选，不是 README 说的“系统字体库选择”（NSH 0.11 没有系统字体枚举 API，见 `app/src/settings_ui/appearance.rs` 注释）。
 7. **Background Music 设置页（🟡）**：同第 3 条（五键栏 `⏪/⏩` 语义）。
 8. **Font & UI 设置页（🟡）**：同第 6 条。
@@ -208,7 +208,7 @@
 
 ## 7. 已知问题与验证边界
 
-### 7.1 `siv-core --lib` 基线失败测试（10 个，非本次改动引入；本次只改 `app/`）
+### 7.1 `siv-core --lib` 基线失败测试（10 个，非本次改动引入；**已在后续提交 `e494a5f` 全部修复，现 968 通过 / 0 失败 / 9 忽略，见 §10**）
 `cargo test -p siv-core --lib` → **958 passed; 10 failed; 9 ignored**：
 
 - HDR 色调映射 / SDR 回退（5）：`hdr::decode::tests::{srgb_transfer_sdr_fallback_uses_piecewise_srgb_curve_not_reinhard, tone_map_preserves_alpha_and_maps_rgb_with_exposure, tone_map_sanitizes_non_finite_rgb_values, tone_map_uses_exposure_ev_scale}`、`hdr::tiled::tests::sdr_preview_is_exposure_neutral_for_hdr_source_tiles`（实际输出与期望值不一致，例如 188 vs 155）。
@@ -258,3 +258,17 @@
 8. **递归扫描开关切换时重扫当前目录**——对齐上游：关闭递归时重载当前目录（`app/src/state.rs::set_recursive` 或 `library.rs::request_recursive` 确认后发 `ViewerCommand::Refresh`/`OpenFolder`），避免已加载的子目录图片残留。
 9. **文案与文档清理**——更新 README 设置文件示例（`loop_playback`/`last_music_track` → 实际字段），删除 `locales/*.yaml` 中已无引用的接缝键，修正 `command.rs` 中 gain-map GPU compose 的过时 TODO 注释；可选：在 `docs/PACKAGING.md` 记录本次审计。
 10. **打包口径提醒**：`siv_settings.yaml` 写在 exe 旁，在只读安装目录（Program Files / MSIX）会保存失败，发布前需按 `docs/PACKAGING.md` 的“Settings path caveat”决策。
+
+---
+
+## 10. 合并后的状态更新（审计之后的后续合入）
+
+| 审计项 | 后续提交 | 现状 |
+|---|---|---|
+| §7.1 siv-core 10 个失败测试 | e494a5f（nsh-core） | 全部修复：sRGB 传输的 SIMD 快速路径改走标量解码（真 bug）；4 个过时色调映射期望按 IEC OETF 更新；Ultra HDR 方向测试补分片阈值锁；PSB fail() 恢复按文档清零。cargo test -p siv-core --lib → **968 passed / 0 failed / 9 ignored** |
+| 🟡 目录树缩略图 + 图片列表 | 90e29cc（nsh-thumbs） | 图片列表窗格：嵌入侧栏堆叠（树在上、列表在下）、独立窗口左右分栏（可拖分隔）；名称/大小/修改时间排序；list() 虚拟化 + 工作线程缩略图（64 pt 适配、LRU 256 项/32 MB）；点击行在查看器打开并高亮当前图；↑↓/Home/End/Enter/F5 键盘。栅格格式真实缩略图（PNG/JPEG/GIF 首帧/BMP/WebP 首帧/TGA/ICO/PNM/QOI），TIFF/AVIF/HEIF/JXL/EXR/HDR/PSD/RAW 为徽标占位；列表不套用成对/递归规则，文件操作后不自动刷新（后续项） |
+| 🟡 壁纸显示器探测 | 88c0f7a（nsh-extras） | 跳过 Win11 的 legacy_monitor_001/空 id 伪条目；自有 COM 初始化；无真实条目时回退 EnumDisplayMonitors；本机识别 1 台 3840×2160 显示器，每显示器 SetWallpaper 计划生成（真实写入仍未实机执行） |
+| 渲染剩余项 | 7a4fe34（nsh-render） | 分片/HDR 图像的过渡快照（≤4096 px，无可用内容时同帧跳过）；HDR 分片 UploadHdrTile/hdr_tile_uploaded；SetUploadBudget + recommend_upload_budget（16/32/64 MiB，桥持久化）；SetCachePath 磁盘管线缓存钩子（DX12 无 PIPELINE_CACHE 时空操作）。siv-viewer 尚未接入 HDR 分片上传与 PSD GPU 混合 |
+| 开发运行崩溃 | 3238cb7（nsh） | crash::init_logging 改用 env_logger::try_init()：NSH 开发 runner 已装全局 logger 时不再 panic（nsh run 可正常启动） |
+
+仍未完成（对应 §9）：热键滚轮/鼠标键捕获、五键栏 ⏪/⏩ CUE 语义、系统字体枚举、非栅格格式缩略图、递归开关切换重扫、列表随文件操作自动刷新、真机补验清单（文件关联写入、打印可见区域、壁纸写入、音频设备抢占、RAW GPU 实测）。

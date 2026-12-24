@@ -89,12 +89,12 @@ DX12）。许可证：**GPL-3.0-only**。
 
 ## 本移植版的已知缺口
 
-- **目录树预览 / 图片列表窗格**：目录树导航本身可用（嵌入式侧栏 + 独立窗口、位置/磁盘/网络、排序、键盘导航），但树旁的缩略图预览与图片列表窗格（上游 `directory_tree_strip_cache` / `strip_previews`）尚未移植，设置面板中也没有对应的预览尺寸/列表选项。
+- **目录树图片列表与缩略图**：树旁的图片列表窗格已实现（嵌入侧栏堆叠、独立窗口左右分栏，名称/大小/修改时间可排序，点击即在查看器打开当前图并高亮），缩略图由工作线程解码并按 LRU 缓存（64×64 pt 适配）。栅格格式（PNG、JPEG、GIF 首帧、BMP、WebP 首帧、TGA、ICO、PNM、QOI）显示真实缩略图；TIFF / AVIF / HEIF / JXL / EXR / HDR / PSD / RAW 暂显示格式徽标占位（上游的 GPU 条带预览未移植）。列表不套用成对 RAW/PSD 与递归扫描规则，非栅格格式缩略图与列表自动刷新为后续项。
 - **快捷键录制**：界面可录制键盘组合键。已在 `siv_hotkeys.yaml` 中配置的鼠标滚轮 / 修饰键+鼠标按键组合会被执行，但暂不支持在界面中录制它们。
 - **音乐播放快捷键**：`Ctrl + Alt + P`（播放/暂停）、`Ctrl + Alt + ←`（上一曲）、`Ctrl + Alt + →`（下一曲）是固定的外壳快捷键，叠加在快捷键配置之上，不在可重绑定的快捷键列表中。
 - **字体**：NSH 0.11 没有系统字体枚举 API，字体族从已知字体中选择或手动输入已安装的字体名；界面字号缩放的是文字（边框随标签增长）。
 - **HDR 显示输出**：没有原生 HDR 交换链 /「要求原生 HDR 表面」选项，全部输出为 SDR。
-- **GPU 覆盖范围**：少数可选的 GPU 路径尚未移植，改用 CPU / SDR 回退：剩余 HDR gain-map 合成变体（Apple HEIC、AVIF、JXL 延迟、Ultra HDR 多阶段、带方向/分片）、RAW GPU 引导预览、磁盘管线缓存、自适应上传预算，以及没有完整预览的分片图片的转场。详见 [docs/CONTRACT-render.md](docs/CONTRACT-render.md) 的「Remaining work」。
+- **GPU 覆盖范围**：已移植 RAW 去马赛克、PSD 图层混合、ISO/Ultra HDR gain map 合成（`SubmitJob` 计算任务）、HDR 分片上传、分片/HDR 图像的过渡快照、自适应上传预算档位与磁盘管线缓存钩子（DX12 设备无 `PIPELINE_CACHE` 特性时为空操作）。仍用 CPU / SDR 回退的少数路径：Apple HEIC、AVIF、JXL 延迟 gain map、Ultra HDR 多阶段、带方向/分片 gain map 合成、RAW GPU 引导预览；`siv-render` 的 HDR 分片与 PSD GPU 混合已完成但 `siv-viewer` 生产路径尚未接入（当前 HDR 分片图走 SDR 预览，PSD 走 CPU 合成）。详见 [docs/CONTRACT-render.md](docs/CONTRACT-render.md) 的「Remaining work」。
 - **平台**：仅 Windows 10（1809）/ 11 x64，需要支持 DX12 的 GPU（无软件画布回退）；不支持 Windows 7、macOS、Linux。
 - **打包**：`scripts/release-windows.ps1` 需要额外放置 `vcomp140.dll` 和 GPL 许可证文本（普通 `nsh package` 输出不含这些）；其它发布注意事项（托盘溢出、可执行文件名/显示名、构建缓存）见 [docs/PACKAGING.md](docs/PACKAGING.md)。
 
