@@ -1,6 +1,6 @@
 # Canvas renderer contract (`siv-render` ↔ engine)
 
-Status: milestones 1–4 (SDR static image + tiling). GPL-3.0-only.
+Status: milestones 1–5 (SDR static image, tiling, HDR tone-map). GPL-3.0-only.
 
 `CanvasRenderer` is a `nsh_gpu::GpuRenderer` running on NSH's GPU render
 thread. The engine thread and worker threads never touch wgpu: they push
@@ -32,7 +32,9 @@ Commands are processed in order at the start of the next `render()`.
 | `SetBackground([f32; 4])` | sRGB-encoded RGBA, 0..=1 | Clear colour (written as-is into the 8-bit UNORM target; alpha is premultiplied as usual — use alpha 1.0). |
 | `UploadImage(ImageUpload)` | `id: ImageId` (`u64`), `width: u32`, `height: u32`, `pixels: Arc<[u8]>` | Upload or replace an SDR image. `pixels` is RGBA8, row-major, tightly packed, `width * height * 4` bytes, **sRGB-encoded with premultiplied alpha** (the bytes egui's `ColorImage::from_rgba_unmultiplied` produces: `c' = round(c * a / 255)` per RGB channel; opaque images are unchanged). `width`/`height` are also the image's source size for layout. |
 | `UploadTile(TileUpload)` | `id`, `tile_size`, `col`, `row`, `width`, `height`, `pixels: Arc<[u8]>` | Upload or replace one tile of a tiled image (same RGBA8 premultiplied sRGB bytes as `UploadImage`). `col`/`row` index a grid of `tile_size`-pixel tiles from the image's top-left; `width`/`height` are the tile's pixel size (≤ `tile_size`; edge tiles are clipped). The first tile of a new `tile_size` for an id drops older-grid tiles of that id. |
-| `DropImage(ImageId)` | id | Drop the GPU image (full texture **and** tiles) and cancel any queued uploads for that id. |
+| `UploadHdrImage(HdrImageUpload)` | `id`, `width`, `height`, `pixels: Arc<[f32]>`, `color_space`, `transfer`, `reference`, `sdr_grade_clamp` | Upload or replace a linear HDR float plane: RGBA32F, `width * height * 4` floats, row-major. Drawn tone-mapped to SDR (see "HDR"), taking precedence over an SDR texture uploaded for the same id (which stays as fallback). |
+| `SetToneMap(ToneMapSettings)` | `{ exposure_ev, sdr_white_nits, max_display_nits }` | Replace the tone-map settings used for every HDR plane; re-renders without re-uploading. |
+| `DropImage(ImageId)` | id | Drop the GPU image (full texture, HDR plane **and** tiles) and cancel any queued uploads for that id. |
 | `ClearImages` | — | Drop every GPU image/tile and cancel every queued upload. |
 | `SetScene(Scene)` | see below | Replace the static scene. |
 | `Redraw` | — | Render one frame although nothing changed. |
@@ -92,10 +94,10 @@ Parsed from `on_native_event` (`event.name`, `event.data` as JSON):
 | Name | When | Data |
 |---|---|---|
 | `renderer_ready` | Once per renderer/device, on its first rendered frame (also after the device was rebuilt and `prepare` ran again). | `{ renderer, width, height, scale, format, upload_budget }` |
-| `image_uploaded` | A full image's last row band was written and its texture is drawable. | `{ image, width, height }` |
+| `image_uploaded` | A full image's or HDR plane's last row band was written and it is drawable. | `{ image, width, height, hdr }` |
 | `tile_uploaded` | A tile's last row band was written and the tile is drawable. | `{ image, tile_size, col, row, width, height }` |
 | `upload_rejected` | An `UploadImage` or `UploadTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
-| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, zoom, rotation, animating }` |
+| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
 
 `renderer_ready` is the resync point: GPU textures belong to the device they
 were made on, and NSH closes a surface's device after it has had no GPU views
@@ -173,11 +175,36 @@ clipped edge tiles. Tiles larger than the device's
 `max_texture_dimension_2d` are rejected; 256/512/1024 px tiles are safe
 everywhere.
 
+## HDR
+
+`UploadHdrImage` takes an RGBA32F plane in linear light plus its colour
+metadata (`HdrColorSpace`, `HdrTransfer`, `HdrReference`,
+`sdr_grade_clamp`; discriminants match upstream `src/hdr/types.rs`). The
+renderer keeps it in an `Rgba32Float` texture and draws it with
+`hdr.wgsl` — a port of upstream `HDR_IMAGE_PLANE_SHADER`'s
+`SdrToneMap` branch: manual bilinear / footprint downsampling with
+`textureLoad` (Rgba32Float is not filterable), transfer decode (sRGB /
+BT.709 / PQ / HLG), colour-space conversion (Rec.2020 / Display P3 /
+ACES2065-1 / XYZ → linear sRGB), then:
+
+- scene-linear / PQ / HLG content: `display_scale = sdr_white / max(max_display,
+  sdr_white)`, Reinhard `rgb / (1 + rgb)`, gamma 2.2 encode;
+- display-referred sRGB (`transfer == Srgb` and `reference != SceneLinear`):
+  clamp, piecewise IEC 61966-2-1 sRGB encode;
+- both apply `exposure_ev` (`* 2^EV`) first.
+
+Defaults (upstream): `exposure_ev = 0`, `sdr_white_nits = 203`,
+`max_display_nits = 1000`. `SetToneMap` rewrites each plane's uniform
+buffer and redraws the frame; no pixel re-upload. HDR output is always SDR
+tone-mapped (NSH's target is 8-bit UNORM); native HDR output is not
+implemented. HDR **tiles** and gain-map compose (ISO 21496 / Apple HEIC /
+RAW demosaic) are not implemented yet — the app should upload the decoded
+float plane via `HdrImageUpload` (and may keep an SDR fallback texture).
+
 ## Planned extension points (not implemented yet)
 
-- **HDR**: `RenderCmd::UploadHdrPlane` with `Arc<[f32]>`/`Arc<[u16]>` linear
-  planes + tone-map settings; tone-map shader outputs SDR sRGB into the same
-  target.
+- **HDR tiles / gain map**: HDR tiles (`Rgba32Float` tiles) and gain-map
+  compose (ISO 21496, Apple HEIC, JPEG_R) on the GPU.
 - **Transitions**: `RenderCmd::StartTransition { style, from, to, duration_ms }`
   (8 styles), `animating()` true while running, `emit("transition_end",
   { style })`.

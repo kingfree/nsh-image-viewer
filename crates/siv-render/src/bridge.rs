@@ -164,6 +164,152 @@ impl ImageUpload {
     }
 }
 
+
+/// HDR colour space, discriminants matching upstream `HdrColorSpace` and the
+/// shader's `INPUT_COLOR_SPACE_*` constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum HdrColorSpace {
+    #[default]
+    LinearSrgb = 0,
+    LinearScRgb = 1,
+    Rec2020Linear = 2,
+    Aces2065_1 = 3,
+    Xyz = 4,
+    Unknown = 5,
+    DisplayP3Linear = 6,
+}
+
+/// HDR transfer function, discriminants matching upstream
+/// `HdrTransferFunction` and the shader's `INPUT_TRANSFER_*` constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum HdrTransfer {
+    #[default]
+    Linear = 0,
+    Srgb = 1,
+    Pq = 2,
+    Hlg = 3,
+    Gamma = 4,
+    Unknown = 5,
+    Bt709 = 6,
+}
+
+/// HDR reference white, matching upstream `HdrReference`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum HdrReference {
+    #[default]
+    SceneLinear = 0,
+    DisplayReferred = 1,
+    SdrGainMapBase = 2,
+    Unknown = 3,
+}
+
+/// Upstream `DEFAULT_SDR_WHITE_NITS`.
+pub const DEFAULT_SDR_WHITE_NITS: f32 = 203.0;
+/// Upstream `DEFAULT_MAX_DISPLAY_NITS`.
+pub const DEFAULT_MAX_DISPLAY_NITS: f32 = 1000.0;
+
+/// HDR tone-map settings (upstream `HdrToneMapSettings`). Applied to every
+/// HDR plane when drawn into the SDR target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToneMapSettings {
+    /// Exposure compensation in stops (EV).
+    pub exposure_ev: f32,
+    /// SDR white level in nits.
+    pub sdr_white_nits: f32,
+    /// Peak display luminance the SDR tone map compresses toward, in nits.
+    pub max_display_nits: f32,
+}
+
+impl Default for ToneMapSettings {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
+            max_display_nits: DEFAULT_MAX_DISPLAY_NITS,
+        }
+    }
+}
+
+/// A linear HDR float plane upload: RGBA32F (`width * height * 4` floats,
+/// row-major), in the given colour space / transfer / reference. The renderer
+/// tone-maps it to the SDR 8-bit sRGB target with the current
+/// [`ToneMapSettings`] (upstream `HdrOutputMode::SdrToneMap` path). Uploading
+/// an HDR plane for an id that also has an SDR texture makes the HDR plane
+/// take precedence; the SDR texture stays as a fallback.
+#[derive(Clone)]
+pub struct HdrImageUpload {
+    /// Image key ([`ImageId`]).
+    pub id: ImageId,
+    pub width: u32,
+    pub height: u32,
+    /// RGBA32F linear-light pixels (`width * height * 4` floats).
+    pub pixels: Arc<[f32]>,
+    /// Primaries / colour space of `pixels`.
+    pub color_space: HdrColorSpace,
+    /// Transfer function of `pixels`.
+    pub transfer: HdrTransfer,
+    /// Scene-linear or display-referred content.
+    pub reference: HdrReference,
+    /// SDR-grade content: clamp RGB to [0,1] before the EOTF (upstream
+    /// `sdr_grade_clamp`; set when mastering peak ≤ 255 nits, non-PQ/HLG).
+    pub sdr_grade_clamp: bool,
+}
+
+impl fmt::Debug for HdrImageUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HdrImageUpload")
+            .field("id", &self.id)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("floats", &self.pixels.len())
+            .field("color_space", &self.color_space)
+            .field("transfer", &self.transfer)
+            .field("reference", &self.reference)
+            .field("sdr_grade_clamp", &self.sdr_grade_clamp)
+            .finish()
+    }
+}
+
+impl HdrImageUpload {
+    /// Scene-linear sRGB primaries, linear transfer (the common float-plane
+    /// case): `HdrImageUpload::new(id, w, h, pixels)`.
+    pub fn new(id: ImageId, width: u32, height: u32, pixels: Arc<[f32]>) -> Self {
+        Self {
+            id,
+            width,
+            height,
+            pixels,
+            color_space: HdrColorSpace::LinearSrgb,
+            transfer: HdrTransfer::Linear,
+            reference: HdrReference::SceneLinear,
+            sdr_grade_clamp: false,
+        }
+    }
+
+    pub fn with_color_space(mut self, color_space: HdrColorSpace) -> Self {
+        self.color_space = color_space;
+        self
+    }
+
+    pub fn with_transfer(mut self, transfer: HdrTransfer) -> Self {
+        self.transfer = transfer;
+        self
+    }
+
+    pub fn with_reference(mut self, reference: HdrReference) -> Self {
+        self.reference = reference;
+        self
+    }
+
+    pub fn with_sdr_grade_clamp(mut self, clamp: bool) -> Self {
+        self.sdr_grade_clamp = clamp;
+        self
+    }
+}
+
 /// A tile upload for a tiled image (see [`Scene::source_size`]). Tiles share
 /// the image's [`ImageId`]; `(col, row)` index a grid of `tile_size`-pixel
 /// tiles starting at the image's top-left. Only tiles that intersect the
@@ -242,6 +388,11 @@ pub enum RenderCmd {
     /// texture with the same id). Tiles with another `tile_size` for the same
     /// id are dropped when the first tile of a new grid arrives.
     UploadTile(TileUpload),
+    /// Upload or replace an HDR float plane (tone-mapped to SDR when drawn).
+    UploadHdrImage(HdrImageUpload),
+    /// Replace the tone-map settings (exposure EV, white/peak nits) used for
+    /// every HDR plane. Re-renders HDR scenes without re-uploading pixels.
+    SetToneMap(ToneMapSettings),
     /// Drop a GPU image (its full texture and its tiles) and cancel any
     /// queued uploads for it.
     DropImage(ImageId),
@@ -323,6 +474,16 @@ impl CanvasBridge {
     /// Queue [`RenderCmd::UploadTile`].
     pub fn upload_tile(&self, tile: TileUpload) {
         self.push(RenderCmd::UploadTile(tile));
+    }
+
+    /// Queue [`RenderCmd::UploadHdrImage`].
+    pub fn upload_hdr_image(&self, upload: HdrImageUpload) {
+        self.push(RenderCmd::UploadHdrImage(upload));
+    }
+
+    /// Queue [`RenderCmd::SetToneMap`].
+    pub fn set_tone_map(&self, settings: ToneMapSettings) {
+        self.push(RenderCmd::SetToneMap(settings));
     }
 
     /// Queue [`RenderCmd::DropImage`].

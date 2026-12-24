@@ -3162,6 +3162,7 @@ dependencies = [
  "bytemuck",
  "crossbeam-channel",
  "log",
+ "naga",
  "nsh-core",
  "nsh-gpu",
  "parking_lot 0.13.0",

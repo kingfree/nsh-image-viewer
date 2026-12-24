@@ -19,7 +19,8 @@ use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, wgpu};
 use serde_json::json;
 
 use crate::bridge::{
-    CanvasBridge, FilterMode, ImageId, ImageUpload, RenderCmd, Scene, TileUpload,
+    CanvasBridge, FilterMode, HdrImageUpload, ImageId, ImageUpload, RenderCmd, Scene, TileUpload,
+    ToneMapSettings,
 };
 use crate::geometry::{self, PlaneLayout, QUAD_INDICES, Vec2};
 
@@ -46,6 +47,7 @@ static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
 enum UploadTarget {
     Image { id: ImageId },
     Tile { key: TileKey },
+    HdrImage { id: ImageId },
 }
 
 /// A tile in the GPU tile cache. `tile_size` is the grid pitch in image
@@ -77,6 +79,10 @@ pub struct CanvasRenderer {
     scene: Scene,
     /// Images / tiles waiting to be uploaded (or partially uploaded) in row bands.
     pending_uploads: VecDeque<UploadJob>,
+    /// Current HDR tone-map settings (applied to all HDR planes).
+    tone_map: ToneMapSettings,
+    /// HDR planes on the GPU need their uniform buffers rewritten.
+    tone_map_dirty: bool,
     /// Per-frame upload byte budget.
     upload_budget: usize,
     /// GPU memory budget for resident tiles.
@@ -100,6 +106,8 @@ impl CanvasRenderer {
             background: DEFAULT_BACKGROUND,
             scene: Scene::default(),
             pending_uploads: VecDeque::new(),
+            tone_map: ToneMapSettings::default(),
+            tone_map_dirty: false,
             upload_budget: DEFAULT_UPLOAD_BUDGET,
             tile_budget_bytes: DEFAULT_TILE_BUDGET_BYTES,
             frame_index: 0,
@@ -141,6 +149,8 @@ fn apply_commands(
     background: &mut [f32; 4],
     scene: &mut Scene,
     pending_uploads: &mut VecDeque<UploadJob>,
+    tone_map: &mut ToneMapSettings,
+    tone_map_dirty: &mut bool,
     gpu: &mut GpuState,
     rejected: &mut Vec<RejectedUpload>,
 ) {
@@ -197,7 +207,7 @@ fn apply_commands(
                                     && !(queued.id == tile.id
                                         && queued.tile_size != tile.tile_size)
                             }
-                            UploadTarget::Image { .. } => true,
+                            UploadTarget::Image { .. } | UploadTarget::HdrImage { .. } => true,
                         });
                         pending_uploads.push_back(UploadJob::new(
                             target,
@@ -213,17 +223,46 @@ fn apply_commands(
                     }),
                 }
             }
+            RenderCmd::UploadHdrImage(upload) => {
+                match validate_hdr_upload(&upload, gpu.max_texture_side) {
+                    Ok(()) => {
+                        let id = upload.id;
+                        let meta = HdrMeta::from_upload(&upload);
+                        let target = UploadTarget::HdrImage { id };
+                        pending_uploads.retain(|job| job.target != target);
+                        pending_uploads.push_back(UploadJob::new_hdr(
+                            target,
+                            upload.width,
+                            upload.height,
+                            upload.pixels,
+                            meta,
+                        ));
+                    }
+                    Err(reason) => rejected.push(RejectedUpload {
+                        id: upload.id,
+                        reason,
+                        tile: None,
+                    }),
+                }
+            }
+            RenderCmd::SetToneMap(settings) => {
+                *tone_map = sanitize_tone_map(settings);
+                *tone_map_dirty = true;
+            }
             RenderCmd::DropImage(id) => {
                 pending_uploads.retain(|job| match job.target {
                     UploadTarget::Image { id: queued } => queued != id,
                     UploadTarget::Tile { key } => key.id != id,
+                    UploadTarget::HdrImage { id: queued } => queued != id,
                 });
                 gpu.images.remove(&id);
+                gpu.hdr_images.remove(&id);
                 gpu.retain_tiles(|k| k.id != id);
             }
             RenderCmd::ClearImages => {
                 pending_uploads.clear();
                 gpu.images.clear();
+                gpu.hdr_images.clear();
                 gpu.retain_tiles(|_| false);
             }
         }
@@ -276,6 +315,8 @@ impl GpuRenderer for CanvasRenderer {
             &mut self.background,
             &mut self.scene,
             &mut self.pending_uploads,
+            &mut self.tone_map,
+            &mut self.tone_map_dirty,
             gpu,
             &mut rejected,
         );
@@ -289,12 +330,24 @@ impl GpuRenderer for CanvasRenderer {
             frame.queue(),
             budget,
             frame_index,
+            &self.tone_map,
         );
+        // Tone-map settings changed: rewrite the uniform of every resident
+        // HDR plane (same frame, before its draw).
+        if self.tone_map_dirty {
+            for image in gpu.hdr_images.values() {
+                let uniform = image.uniform(&self.tone_map);
+                frame
+                    .queue()
+                    .write_buffer(&image.uniform_buf, 0, bytemuck::bytes_of(&uniform));
+            }
+            self.tone_map_dirty = false;
+        }
         let pending_uploads = self.pending_uploads.len();
         let pending_upload_bytes: usize = self
             .pending_uploads
             .iter()
-            .map(|job| (job.height - job.next_row) as usize * job.width as usize * 4)
+            .map(UploadJob::remaining_bytes)
             .sum();
 
         // ---- 3. Plan the quads (full texture and/or visible tiles) ----
@@ -369,21 +422,51 @@ impl GpuRenderer for CanvasRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if drawn && let Some(pipeline) = gpu.pipelines.get(&format) {
-                pass.set_pipeline(pipeline);
+            if drawn {
                 pass.set_vertex_buffer(0, gpu.vertex_buf.slice(..));
                 pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint16);
                 for (i, quad) in planned.iter().enumerate() {
-                    let bind = match quad.bind {
-                        BindRef::Full(id) => gpu.images.get(&id).map(|img| &img.bind_groups[filter_index]),
-                        BindRef::Tile(key) => gpu
-                            .tiles
-                            .get(&key)
-                            .map(|tile| &tile.image.bind_groups[filter_index]),
-                    };
-                    if let Some(bind) = bind {
-                        pass.set_bind_group(0, bind, &[]);
-                        pass.draw_indexed(0..QUAD_INDICES.len() as u32, (i as i32) * 4, 0..1);
+                    let base_vertex = (i as i32) * 4;
+                    match quad.bind {
+                        BindRef::Hdr(id) => {
+                            if let (Some(pipeline), Some(image)) =
+                                (gpu.hdr_pipelines.get(&format), gpu.hdr_images.get(&id))
+                            {
+                                pass.set_pipeline(pipeline);
+                                pass.set_bind_group(0, &image.bind_group, &[]);
+                                pass.draw_indexed(
+                                    0..QUAD_INDICES.len() as u32,
+                                    base_vertex,
+                                    0..1,
+                                );
+                            }
+                        }
+                        BindRef::Full(id) => {
+                            if let (Some(pipeline), Some(image)) =
+                                (gpu.pipelines.get(&format), gpu.images.get(&id))
+                            {
+                                pass.set_pipeline(pipeline);
+                                pass.set_bind_group(0, &image.bind_groups[filter_index], &[]);
+                                pass.draw_indexed(
+                                    0..QUAD_INDICES.len() as u32,
+                                    base_vertex,
+                                    0..1,
+                                );
+                            }
+                        }
+                        BindRef::Tile(key) => {
+                            if let (Some(pipeline), Some(tile)) =
+                                (gpu.pipelines.get(&format), gpu.tiles.get(&key))
+                            {
+                                pass.set_pipeline(pipeline);
+                                pass.set_bind_group(0, &tile.image.bind_groups[filter_index], &[]);
+                                pass.draw_indexed(
+                                    0..QUAD_INDICES.len() as u32,
+                                    base_vertex,
+                                    0..1,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -423,7 +506,15 @@ impl GpuRenderer for CanvasRenderer {
                         if let Some(image) = gpu.images.get(&id) {
                             frame.emit(
                                 "image_uploaded",
-                                json!({ "image": id, "width": image.width, "height": image.height }),
+                                json!({ "image": id, "width": image.width, "height": image.height, "hdr": false }),
+                            );
+                        }
+                    }
+                    UploadTarget::HdrImage { id } => {
+                        if let Some(image) = gpu.hdr_images.get(&id) {
+                            frame.emit(
+                                "image_uploaded",
+                                json!({ "image": id, "width": image.width, "height": image.height, "hdr": true }),
                             );
                         }
                     }
@@ -450,9 +541,15 @@ impl GpuRenderer for CanvasRenderer {
             None => JsonValue::Null,
         };
         let drawn_image = drawn && pipeline_ready;
-        let (tiles_resident, tile_bytes) = {
+        let (tiles_resident, tile_bytes, hdr_drawn) = {
             let gpu = self.gpu.as_ref().expect("GPU state present");
-            (gpu.tiles.len(), gpu.tile_bytes)
+            (
+                gpu.tiles.len(),
+                gpu.tile_bytes,
+                self.scene
+                    .image
+                    .is_some_and(|id| gpu.hdr_images.contains_key(&id)),
+            )
         };
         frame.emit(
             "frame_stats",
@@ -474,6 +571,8 @@ impl GpuRenderer for CanvasRenderer {
                 "tiles_drawn": tiles_drawn,
                 "tiles_resident": tiles_resident,
                 "tile_bytes": tile_bytes as u64,
+                "hdr": hdr_drawn,
+                "exposure_ev": self.tone_map.exposure_ev,
                 "zoom": self.scene.zoom,
                 "rotation": self.scene.rotation,
                 "animating": false,
@@ -518,6 +617,44 @@ fn sanitize_scene(scene: Scene) -> Scene {
         filter,
         source_size,
     }
+}
+
+fn sanitize_tone_map(settings: ToneMapSettings) -> ToneMapSettings {
+    let defaults = ToneMapSettings::default();
+    ToneMapSettings {
+        exposure_ev: if settings.exposure_ev.is_finite() {
+            settings.exposure_ev.clamp(-20.0, 20.0)
+        } else {
+            defaults.exposure_ev
+        },
+        sdr_white_nits: if settings.sdr_white_nits.is_finite() && settings.sdr_white_nits > 0.0 {
+            settings.sdr_white_nits
+        } else {
+            defaults.sdr_white_nits
+        },
+        max_display_nits: if settings.max_display_nits.is_finite() && settings.max_display_nits > 0.0
+        {
+            settings.max_display_nits
+        } else {
+            defaults.max_display_nits
+        },
+    }
+}
+
+fn validate_hdr_upload(upload: &HdrImageUpload, max_texture_side: u32) -> Result<(), &'static str> {
+    if upload.width == 0 || upload.height == 0 {
+        return Err("empty");
+    }
+    let expected = (upload.width as usize)
+        .checked_mul(upload.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(upload.pixels.len()) {
+        return Err("size_mismatch");
+    }
+    if upload.width > max_texture_side || upload.height > max_texture_side {
+        return Err("too_large");
+    }
+    Ok(())
 }
 
 fn validate_upload(upload: &ImageUpload, max_texture_side: u32) -> Result<(), &'static str> {
@@ -574,6 +711,7 @@ fn filter_index(filter: FilterMode) -> usize {
 enum BindRef {
     Full(ImageId),
     Tile(TileKey),
+    Hdr(ImageId),
 }
 
 struct PlannedQuad {
@@ -586,6 +724,9 @@ struct PlannedQuad {
 fn source_size_for(gpu: &GpuState, scene: &Scene, id: ImageId) -> Option<[u32; 2]> {
     if let Some(size) = scene.source_size {
         return Some(size);
+    }
+    if let Some(image) = gpu.hdr_images.get(&id) {
+        return Some([image.width, image.height]);
     }
     if let Some(image) = gpu.images.get(&id) {
         return Some([image.width, image.height]);
@@ -633,10 +774,17 @@ fn plan_quads(
     };
 
     let full = gpu.images.get(&id);
-    if let Some(image) = full
+    // An HDR float plane takes precedence over an SDR texture of the same id.
+    if gpu.hdr_images.contains_key(&id) {
+        if let Some(verts) = geometry::quad_vertices(&layout, canvas_px) {
+            planned.push(PlannedQuad {
+                bind: BindRef::Hdr(id),
+                verts,
+            });
+        }
+    } else if full.is_some()
         && let Some(verts) = geometry::quad_vertices(&layout, canvas_px)
     {
-        let _ = image;
         planned.push(PlannedQuad {
             bind: BindRef::Full(id),
             verts,
@@ -692,8 +840,13 @@ struct GpuState {
     bind_group_layout: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
-    /// Pipelines per target format (Bgra8Unorm on Windows, Rgba8Unorm elsewhere).
+    /// SDR pipelines per target format (Bgra8Unorm on Windows, Rgba8Unorm elsewhere).
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// HDR float-plane bind group layout (texture + tone-map uniform).
+    hdr_bind_group_layout: wgpu::BindGroupLayout,
+    hdr_pipeline_layout: wgpu::PipelineLayout,
+    /// HDR tone-map pipelines per target format.
+    hdr_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// `[0]` = linear, `[1]` = nearest.
     samplers: [wgpu::Sampler; 2],
     vertex_buf: wgpu::Buffer,
@@ -706,6 +859,8 @@ struct GpuState {
     tiles: HashMap<TileKey, GpuTile>,
     tile_bytes: usize,
     tile_budget_bytes: usize,
+    /// HDR float planes (Rgba32Float) with their tone-map uniforms.
+    hdr_images: HashMap<ImageId, GpuHdrImage>,
     max_texture_side: u32,
 }
 
@@ -727,6 +882,71 @@ impl GpuImage {
 struct GpuTile {
     image: GpuImage,
     last_used_frame: u64,
+}
+
+/// Input colour metadata of an HDR plane (shader `ToneMapSettings` fields).
+#[derive(Debug, Clone, Copy)]
+struct HdrMeta {
+    color_space: u32,
+    transfer: u32,
+    reference: u32,
+    grade_clamp: u32,
+}
+
+impl HdrMeta {
+    fn from_upload(upload: &HdrImageUpload) -> Self {
+        Self {
+            color_space: upload.color_space as u32,
+            transfer: upload.transfer as u32,
+            reference: upload.reference as u32,
+            grade_clamp: u32::from(upload.sdr_grade_clamp),
+        }
+    }
+}
+
+/// Must match `ToneMapSettings` in `hdr.wgsl` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct HdrToneMapUniform {
+    exposure_ev: f32,
+    sdr_white_nits: f32,
+    max_display_nits: f32,
+    alpha: f32,
+    input_color_space: u32,
+    input_transfer_function: u32,
+    input_reference: u32,
+    sdr_grade_clamp: u32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<HdrToneMapUniform>() == 48);
+
+struct GpuHdrImage {
+    width: u32,
+    height: u32,
+    /// Keeps the Rgba32Float texture alive; the bind group holds a view of it.
+    _texture: wgpu::Texture,
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    meta: HdrMeta,
+}
+
+impl GpuHdrImage {
+    fn uniform(&self, settings: &ToneMapSettings) -> HdrToneMapUniform {
+        HdrToneMapUniform {
+            exposure_ev: settings.exposure_ev,
+            sdr_white_nits: settings.sdr_white_nits,
+            max_display_nits: settings.max_display_nits,
+            alpha: 1.0,
+            input_color_space: self.meta.color_space,
+            input_transfer_function: self.meta.transfer,
+            input_reference: self.meta.reference,
+            sdr_grade_clamp: self.meta.grade_clamp,
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+        }
+    }
 }
 
 impl GpuState {
@@ -768,7 +988,67 @@ impl GpuState {
         ] {
             pipelines.insert(
                 format,
-                create_pipeline(device, &pipeline_layout, &shader, format),
+                create_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &shader,
+                    format,
+                    SDR_BLEND,
+                ),
+            );
+        }
+        let hdr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("siv-canvas-hdr"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("hdr.wgsl"))),
+        });
+        let hdr_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("siv-canvas-hdr"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            // Rgba32Float is not filterable: the shader loads texels.
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let hdr_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("siv-canvas-hdr"),
+            bind_group_layouts: &[Some(&hdr_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let mut hdr_pipelines = HashMap::new();
+        for format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            hdr_pipelines.insert(
+                format,
+                create_pipeline(
+                    device,
+                    &hdr_pipeline_layout,
+                    &hdr_shader,
+                    format,
+                    // Upstream tone-map pipeline blends straight (non-premultiplied)
+                    // encoded colour with ALPHA_BLENDING; match it.
+                    wgpu::BlendState::ALPHA_BLENDING,
+                ),
             );
         }
         let sampler = |label: &str, filter: wgpu::FilterMode| {
@@ -817,6 +1097,9 @@ impl GpuState {
             shader,
             pipeline_layout,
             pipelines,
+            hdr_bind_group_layout,
+            hdr_pipeline_layout,
+            hdr_pipelines,
             samplers,
             vertex_buf,
             vertex_capacity_quads: INITIAL_QUAD_CAPACITY,
@@ -825,6 +1108,7 @@ impl GpuState {
             tiles: HashMap::new(),
             tile_bytes: 0,
             tile_budget_bytes,
+            hdr_images: HashMap::new(),
             max_texture_side: device.limits().max_texture_dimension_2d,
         }
     }
@@ -884,12 +1168,52 @@ impl GpuState {
         }
         match format {
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => {
-                let pipeline = create_pipeline(device, &self.pipeline_layout, &self.shader, format);
+                let pipeline = create_pipeline(
+                    device,
+                    &self.pipeline_layout,
+                    &self.shader,
+                    format,
+                    SDR_BLEND,
+                );
                 self.pipelines.insert(format, pipeline);
+                let hdr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("siv-canvas-hdr"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("hdr.wgsl"))),
+                });
+                let hdr_pipeline = create_pipeline(
+                    device,
+                    &self.hdr_pipeline_layout,
+                    &hdr_shader,
+                    format,
+                    wgpu::BlendState::ALPHA_BLENDING,
+                );
+                self.hdr_pipelines.insert(format, hdr_pipeline);
                 true
             }
             _ => false,
         }
+    }
+
+    fn make_hdr_bind_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        uniform_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("siv-canvas-hdr"),
+            layout: &self.hdr_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+            ],
+        })
     }
 
     fn make_bind_group(
@@ -915,11 +1239,26 @@ impl GpuState {
     }
 }
 
+/// SDR blend: premultiplied-alpha "over", in the target's sRGB-encoded space.
+const SDR_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
 fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
     const VERTEX_ATTRS: [wgpu::VertexAttribute; 2] =
         wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
@@ -957,21 +1296,7 @@ fn create_pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                // Premultiplied-alpha "over": the target already holds the
-                // sRGB-encoded background, and the shader outputs sRGB-encoded
-                // premultiplied colour (same blend space as upstream egui).
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -984,11 +1309,48 @@ fn create_pipeline(
 // Banded SDR upload (full images and tiles)
 // ---------------------------------------------------------------------------
 
+/// Pixel payload of an upload: RGBA8 (SDR, premultiplied sRGB) or RGBA32F (HDR).
+enum UploadPixels {
+    Sdr(Arc<[u8]>),
+    Hdr(Arc<[f32]>),
+}
+
+impl UploadPixels {
+    fn bytes_per_pixel(&self) -> usize {
+        match self {
+            UploadPixels::Sdr(_) => 4,
+            UploadPixels::Hdr(_) => 16,
+        }
+    }
+
+    fn texture_format(&self) -> wgpu::TextureFormat {
+        match self {
+            UploadPixels::Sdr(_) => wgpu::TextureFormat::Rgba8UnormSrgb,
+            UploadPixels::Hdr(_) => wgpu::TextureFormat::Rgba32Float,
+        }
+    }
+
+    /// Bytes of rows `row_start .. row_start + rows` (tightly packed rows).
+    fn row_bytes(&self, row_start: u32, width: u32, rows: u32) -> &[u8] {
+        let start = row_start as usize * width as usize;
+        let count = rows as usize * width as usize;
+        match self {
+            UploadPixels::Sdr(pixels) => {
+                let s = start * 4;
+                &pixels[s..s + count * 4]
+            }
+            UploadPixels::Hdr(pixels) => bytemuck::cast_slice(&pixels[start..start + count]),
+        }
+    }
+}
+
 struct UploadJob {
     target: UploadTarget,
     width: u32,
     height: u32,
-    pixels: Arc<[u8]>,
+    pixels: UploadPixels,
+    /// HDR colour metadata (only for `UploadTarget::HdrImage`).
+    hdr: Option<HdrMeta>,
     /// Next row to upload.
     next_row: u32,
     /// Created on the first band; turned into a GPU image/tile on completion.
@@ -1001,10 +1363,35 @@ impl UploadJob {
             target,
             width,
             height,
-            pixels,
+            pixels: UploadPixels::Sdr(pixels),
+            hdr: None,
             next_row: 0,
             texture: None,
         }
+    }
+
+    fn new_hdr(
+        target: UploadTarget,
+        width: u32,
+        height: u32,
+        pixels: Arc<[f32]>,
+        meta: HdrMeta,
+    ) -> Self {
+        Self {
+            target,
+            width,
+            height,
+            pixels: UploadPixels::Hdr(pixels),
+            hdr: Some(meta),
+            next_row: 0,
+            texture: None,
+        }
+    }
+
+    fn remaining_bytes(&self) -> usize {
+        (self.height - self.next_row) as usize
+            * self.width as usize
+            * self.pixels.bytes_per_pixel()
     }
 }
 
@@ -1021,6 +1408,7 @@ struct UploadStats {
 /// were written (always at least one band per frame so progress is
 /// guaranteed). Completed uploads replace any previous GPU image or tile
 /// with the same key.
+#[allow(clippy::too_many_arguments)]
 fn drain_uploads(
     gpu: &mut GpuState,
     jobs: &mut VecDeque<UploadJob>,
@@ -1028,6 +1416,7 @@ fn drain_uploads(
     queue: &wgpu::Queue,
     budget: usize,
     frame_index: u64,
+    tone_map: &ToneMapSettings,
 ) -> UploadStats {
     let mut stats = UploadStats::default();
     let mut remaining = budget;
@@ -1046,20 +1435,21 @@ fn drain_uploads(
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                // Premultiplied sRGB bytes: the sampler decodes to linear.
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                // SDR: premultiplied sRGB bytes, the sampler decodes to linear.
+                // HDR: Rgba32Float linear light, loaded with textureLoad.
+                format: job.pixels.texture_format(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             }));
         }
-        let row_bytes = job.width as usize * 4;
+        let row_bytes = job.width as usize * job.pixels.bytes_per_pixel();
         let rows_left = job.height - job.next_row;
         let rows_this = rows_left.min((remaining / row_bytes).max(1) as u32);
-        let start = job.next_row as usize * row_bytes;
         let len = rows_this as usize * row_bytes;
         {
             let texture = job.texture.as_ref().expect("texture created above");
-            let data = &job.pixels[start..start + len];
+            let data = job.pixels.row_bytes(job.next_row, job.width, rows_this);
+            debug_assert_eq!(data.len(), len);
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     origin: wgpu::Origin3d {
@@ -1091,20 +1481,53 @@ fn drain_uploads(
             let job = jobs.pop_front().expect("front job exists");
             let texture = job.texture.expect("texture created above");
             let view = texture.create_view(&Default::default());
-            let linear = gpu.make_bind_group(device, &view, 0);
-            let nearest = gpu.make_bind_group(device, &view, 1);
-            let image = GpuImage {
+            let make_sdr_image = |gpu: &GpuState, texture: wgpu::Texture| GpuImage {
                 width: job.width,
                 height: job.height,
                 _texture: texture,
-                bind_groups: [linear, nearest],
+                bind_groups: [
+                    gpu.make_bind_group(device, &view, 0),
+                    gpu.make_bind_group(device, &view, 1),
+                ],
             };
             match job.target {
                 UploadTarget::Image { id } => {
+                    let image = make_sdr_image(gpu, texture);
                     gpu.images.insert(id, image);
                     stats.images_completed += 1;
                 }
+                UploadTarget::HdrImage { id } => {
+                    let meta = job.hdr.unwrap_or(HdrMeta {
+                        color_space: 0,
+                        transfer: 0,
+                        reference: 0,
+                        grade_clamp: 0,
+                    });
+                    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("siv-canvas-hdr-uniform"),
+                        size: std::mem::size_of::<HdrToneMapUniform>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let bind_group = gpu.make_hdr_bind_group(device, &view, &uniform_buf);
+                    let hdr_image = GpuHdrImage {
+                        width: job.width,
+                        height: job.height,
+                        _texture: texture,
+                        uniform_buf,
+                        bind_group,
+                        meta,
+                    };
+                    queue.write_buffer(
+                        &hdr_image.uniform_buf,
+                        0,
+                        bytemuck::bytes_of(&hdr_image.uniform(tone_map)),
+                    );
+                    gpu.hdr_images.insert(id, hdr_image);
+                    stats.images_completed += 1;
+                }
                 UploadTarget::Tile { key } => {
+                    let image = make_sdr_image(gpu, texture);
                     let bytes = image.bytes();
                     if let Some(old) = gpu.tiles.insert(
                         key,
@@ -1206,5 +1629,58 @@ mod tests {
     fn default_budget_is_the_lowest_upstream_tier() {
         assert_eq!(DEFAULT_UPLOAD_BUDGET, SDR_UPLOAD_BUDGET_TIERS[0]);
         assert_eq!(SDR_UPLOAD_BUDGET_TIERS, [16 << 20, 32 << 20, 64 << 20]);
+    }
+
+    #[test]
+    fn shaders_parse_as_wgsl() {
+        naga::front::wgsl::parse_str(include_str!("sdr.wgsl")).expect("sdr.wgsl parses");
+        naga::front::wgsl::parse_str(include_str!("hdr.wgsl")).expect("hdr.wgsl parses");
+    }
+
+    #[test]
+    fn tone_map_sanitising_clamps_bad_values() {
+        let d = ToneMapSettings::default();
+        let s = sanitize_tone_map(ToneMapSettings {
+            exposure_ev: f32::NAN,
+            sdr_white_nits: -5.0,
+            max_display_nits: f32::INFINITY,
+        });
+        assert_eq!(s.exposure_ev, d.exposure_ev);
+        assert_eq!(s.sdr_white_nits, d.sdr_white_nits);
+        assert_eq!(s.max_display_nits, d.max_display_nits);
+        let ok = sanitize_tone_map(ToneMapSettings {
+            exposure_ev: 1.5,
+            sdr_white_nits: 203.0,
+            max_display_nits: 1000.0,
+        });
+        assert_eq!(ok.exposure_ev, 1.5);
+        assert_eq!(sanitize_tone_map(ToneMapSettings { exposure_ev: 99.0, ..d }).exposure_ev, 20.0);
+    }
+
+    #[test]
+    fn hdr_upload_validation_rejects_bad_sizes() {
+        let good = HdrImageUpload::new(1, 2, 2, Arc::from(vec![0f32; 16]));
+        assert_eq!(validate_hdr_upload(&good, 8192), Ok(()));
+        let short = HdrImageUpload::new(2, 2, 2, Arc::from(vec![0f32; 15]));
+        assert_eq!(validate_hdr_upload(&short, 8192), Err("size_mismatch"));
+        let empty = HdrImageUpload::new(3, 0, 2, Arc::from(Vec::<f32>::new()));
+        assert_eq!(validate_hdr_upload(&empty, 8192), Err("empty"));
+        let huge = HdrImageUpload::new(4, 8193, 1, Arc::from(vec![0f32; 8193 * 4]));
+        assert_eq!(validate_hdr_upload(&huge, 8192), Err("too_large"));
+    }
+
+    #[test]
+    fn hdr_upload_metadata_maps_to_shader_discriminants() {
+        use crate::bridge::{HdrColorSpace, HdrReference, HdrTransfer};
+        let upload = HdrImageUpload::new(1, 1, 1, Arc::from(vec![0f32; 4]))
+            .with_color_space(HdrColorSpace::DisplayP3Linear)
+            .with_transfer(HdrTransfer::Pq)
+            .with_reference(HdrReference::DisplayReferred)
+            .with_sdr_grade_clamp(true);
+        let meta = HdrMeta::from_upload(&upload);
+        assert_eq!(meta.color_space, 6);
+        assert_eq!(meta.transfer, 2);
+        assert_eq!(meta.reference, 1);
+        assert_eq!(meta.grade_clamp, 1);
     }
 }

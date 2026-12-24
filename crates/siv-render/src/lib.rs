@@ -10,19 +10,22 @@
 //! Implemented (SDR path): image and tile uploads in row bands within a
 //! per-frame byte budget, fit-to-window / original-size layout, zoom, pan, 90°
 //! rotation, linear / nearest sampling, sRGB encode into the BGRA8 or RGBA8
-//! UNORM target, background clear, tiled drawing with an LRU tile cache, and
-//! the events `renderer_ready`, `image_uploaded`, `tile_uploaded`,
-//! `upload_rejected` and `frame_stats`.
+//! UNORM target, background clear, tiled drawing with an LRU tile cache, HDR
+//! float planes tone-mapped to SDR (upstream `SdrToneMap` path, live EV /
+//! nits), and the events `renderer_ready`, `image_uploaded`,
+//! `tile_uploaded`, `upload_rejected` and `frame_stats`.
 //!
-//! See `docs/CONTRACT-render.md` for the bridge contract. HDR tone-mapping,
-//! transitions and compute jobs are the next milestones.
+//! See `docs/CONTRACT-render.md` for the bridge contract. Transitions and
+//! compute jobs are the next milestones.
 
 mod bridge;
 mod geometry;
 mod renderer;
 
 pub use bridge::{
-    CanvasBridge, FilterMode, ImageId, ImageUpload, RenderCmd, ScaleMode, Scene, TileUpload,
+    CanvasBridge, DEFAULT_MAX_DISPLAY_NITS, DEFAULT_SDR_WHITE_NITS, FilterMode, HdrColorSpace,
+    HdrImageUpload, HdrReference, HdrTransfer, ImageId, ImageUpload, RenderCmd, ScaleMode, Scene,
+    TileUpload, ToneMapSettings,
 };
 pub use geometry::{
     PlaneLayout, Rect, Vec2, compute_plane_layout, quad_vertices, tile_pixel_rect,
