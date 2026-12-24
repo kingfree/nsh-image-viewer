@@ -1,6 +1,6 @@
 # Canvas renderer contract (`siv-render` ↔ engine)
 
-Status: milestones 1–6 (SDR static image, tiling, HDR tone-map, transitions). GPL-3.0-only.
+Status: milestones 1–7 (SDR static image, tiling, HDR tone-map, transitions, GPU compute jobs). GPL-3.0-only.
 
 `CanvasRenderer` is a `nsh_gpu::GpuRenderer` running on NSH's GPU render
 thread. The engine thread and worker threads never touch wgpu: they push
@@ -38,11 +38,12 @@ Commands are processed in order at the start of the next `render()`.
 | `DropImage(ImageId)` | id | Drop the GPU image (full texture, HDR plane **and** tiles) and cancel any queued uploads for that id. |
 | `ClearImages` | — | Drop every GPU image/tile and cancel every queued upload. |
 | `SetScene(Scene)` | see below | Replace the static scene. |
+| `SubmitJob(GpuJob)` | `RawDemosaic(RawDemosaicJob)`, `PsdLayerBlend(PsdLayerBlendJob)`, `GainMapCompose(GainMapComposeJob)` | Queue a GPU compute job (see "Compute jobs"). The result is stored under the job's `output: ImageId`; events `job_done` / `job_failed`. |
 | `Redraw` | — | Render one frame although nothing changed. |
 
 Convenience wrappers on `CanvasBridge`: `set_background`, `upload_image`,
-`drop_image`, `clear_images`, `set_scene`, `redraw`, plus `push(cmd)` and
-`wake()`. All are thread-safe (`CanvasBridge: Send + Sync + Clone`).
+`drop_image`, `clear_images`, `set_scene`, `redraw`, `submit_job`, plus
+`push(cmd)` and `wake()`. All are thread-safe (`CanvasBridge: Send + Sync + Clone`).
 
 ### `Scene`
 
@@ -98,9 +99,11 @@ Parsed from `on_native_event` (`event.name`, `event.data` as JSON):
 | `image_uploaded` | A full image's or HDR plane's last row band was written and it is drawable. | `{ image, width, height, hdr }` |
 | `tile_uploaded` | A tile's last row band was written and the tile is drawable. | `{ image, tile_size, col, row, width, height }` |
 | `upload_rejected` | An `UploadImage` or `UploadTile` was refused. | `{ image, reason }` (+ `tile: [col, row]` for tiles); reason ∈ `"empty"`, `"size_mismatch"`, `"too_large"`. |
+| `job_done` | A `SubmitJob` job finished its last step and its output image is registered and drawable. | `{ image, kind, width, height, hdr }`; `kind` ∈ `"raw_demosaic"`, `"psd_layer_blend"`, `"gain_map_compose"`; `hdr` is `true` for RAW demosaic / gain-map compose (linear HDR plane) and `false` for PSD layer blend (premultiplied sRGB SDR image). |
+| `job_failed` | A `SubmitJob` job was rejected at submission (or failed to encode). | `{ image, kind, reason }`; `kind` as above; `reason` ∈ `"empty"`, `"size_mismatch"`, `"too_large"` (plus internal `"uniform_ring_exhausted"` / `"clip_group_missing"`). |
 | `transition_start` | A `StartTransition` was accepted (style already resolved if it was `Random`). | `{ style, from, to, forward, duration_ms }` |
 | `transition_end` | The transition's final frame was drawn (the static scene path draws it); emitted on the next rendered frame for `style: None` / `duration_ms: 0`. | `{ style, from, to, forward, duration_ms }` |
-| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, transition_progress, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
+| `frame_stats` | Every rendered frame. | `{ frame, renderer, width, height, scale, format, image, drawn, transition_drawn, transition, transition_progress, uploads, tiles_uploaded, upload_chunks, upload_bytes, pending_uploads, pending_upload_bytes, jobs_done, jobs_failed, pending_jobs, job_chunks, job_bytes, tiles_drawn, tiles_resident, tile_bytes, hdr, exposure_ev, zoom, rotation, animating }` |
 
 `renderer_ready` is the resync point: GPU textures belong to the device they
 were made on, and NSH closes a surface's device after it has had no GPU views
@@ -110,6 +113,114 @@ for a while (and gives every window its own device). When the app receives
 stay resident. Uploads are idempotent; on the very first mount resending is
 harmless. A remounted view (new `CanvasRenderer` from the same bridge, same
 or new device) works the same way.
+
+## Compute jobs (`GpuJob`, `crates/siv-render/src/jobs/`)
+
+Jobs run on the render thread at the start of `render()`, after commands are
+drained and **before** the frame is drawn, in submission order. All compute
+pipelines/layouts are created in `prepare` (one set per device); each job's
+input/output textures are created while it runs and released afterwards. A job
+is a plain-data value (`Send + Sync + Clone`, pixel data as `Arc<[..]>`) and
+produces an image under the caller-chosen `output: ImageId` in the renderer's
+image table:
+
+- `RawDemosaic` and `GainMapCompose` register a **linear scene-referred HDR
+  float plane** (`Rgba32Float`, colour space `LinearSrgb`, transfer `Linear`,
+  reference `SceneLinear`, no SDR-grade clamp). It is drawn through the normal
+  HDR tone-map path and follows later `SetToneMap` commands.
+- `PsdLayerBlend` registers an **SDR image** (premultiplied sRGB RGBA8, exactly
+  the byte semantics of `UploadImage`), drawn through the normal SDR path.
+
+A completed job replaces any existing image of either kind under the same id
+(and clears the other table's entry for that id, unlike `UploadImage` which
+keeps an SDR fallback under an HDR plane). The output becomes drawable in the
+same frame it completes, so `submit_job(...)` immediately followed by
+`set_scene(Scene::new(Some(output)))` shows the result as soon as the job
+finishes. `job_done { image, kind, width, height, hdr }` is emitted on that
+frame before `frame_stats`; `frame_stats` reports `jobs_done`, `jobs_failed`,
+`pending_jobs`, `job_chunks`, `job_bytes` for the frame.
+
+**Budgeting.** `DEFAULT_JOB_BUDGET` = 16 MiB per frame
+(`CanvasRenderer::with_job_budget(bytes)` overrides). A job's inputs are
+uploaded in row bands with `queue.write_texture`; once all inputs are in, its
+compute passes are recorded into `frame.encoder()` and its output texture size
+is reserved against the budget. Each frame processes the front job(s) strictly
+in order while budget remains and always makes progress: if a job's inputs
+remain it uploads at least one band; if its output alone exceeds the budget it
+still dispatches on a frame where nothing else ran. While jobs remain pending
+the renderer calls its waker for another frame (`animating()` stays
+`transition.is_some()`). A single job's compute dispatch is one frame step
+(GPU execution itself is asynchronous); the CPU-side upload, allocation and
+command-encoding work is what the budget bounds.
+
+**Validation and cancellation.** Jobs are validated when the command is
+processed (non-zero sizes, `pixels.len()` matches `width * height * (bpp)`,
+dimensions ≤ `max_texture_dimension_2d`); an invalid job is never queued and
+emits `job_failed { image, kind, reason }` on that frame. `DropImage(id)`
+also drops queued jobs whose `output == id` (no `job_done` / `job_failed` is
+emitted for them) and `ClearImages` drops every queued job. Pending jobs are
+CPU-side and survive a device rebuild; their GPU upload progress restarts after
+`prepare` on the new device. Two jobs with the same output id both run in
+submission order, each emitting `job_done`; the later one wins.
+
+### `RawDemosaic(RawDemosaicJob)`
+
+Port of upstream `src/hdr/raw_demosaic_gpu.rs` (two-pass LibRaw PPG demosaic:
+`cs_ppg_green` writes an `R32Float` green plane with a 22×22 CFA/luma
+workgroup tile and ±3 mirrored CFA neighbours; `cs_ppg_rgb` interpolates R/B,
+applies `rgb_cam`, truncates+clips to `[0, 65535]` and multiplies by
+`scene_color_scale / 65535`). Fields: `output`, `width`, `height`,
+`raw_pixels: Arc<[u16]>` (`width * height`, CFA samples as the upstream host
+prepared them — after LibRaw `raw2image_ex` + `scale_colors`), `black_level:
+[f32; 4]`, `cfa_scale: [f32; 4]`, `bayer_pattern: [u32; 4]` (0 = R, 1 = G,
+2 = B, 3 = G2; RGGB = `[0, 1, 1, 2]`), `rgb_cam: [f32; 12]` (3×4 row-major,
+4th column unused), `scene_color_scale: [f32; 3]`. Builders: `new(output, w, h,
+raw_pixels)` (identity matrix/scale, RGGB) + `with_*`. `black_level` /
+`cfa_scale` are packed into the uniform for parity with the upstream struct
+(the shader does not read them; the host already applied them).
+
+### `PsdLayerBlend(PsdLayerBlendJob)`
+
+Port of upstream `src/psb_layer_blend_gpu.rs` + `psb_blend_gpu_shaders.rs`.
+Fields: `output`, `width`, `height`, `initial_canvas: Option<Arc<[u8]>>`
+(straight RGBA8, `None` = transparent), `layers: Vec<PsdBlendLayer>`
+(bottommost first). `PsdBlendLayer { left: i32, top: i32, width, height, blend:
+[u8; 4], clipping: u8, pixels: Arc<[u8]> }`: straight (non-premultiplied) RGBA8
+pixels with layer opacity/masks already folded into alpha by the decoder, PSD
+4-byte blend key, non-zero `clipping` = clipped to the base layer below.
+Supported blend keys: all 20 upstream separable modes (`norm`, `scrn`, `lddg`,
+`mul `, `over`, `sLit`, `hLit`, `vLit`, `lLit`, `pLit`, `hMix`, `diff`,
+`excl`, `subt`, `fdiv`, `dark`, `idiv`, `lbrn`, `lite`, `div `) **plus** the
+non-separable / per-pixel modes (`hue `, `sat `, `colr`, `lum `, `dkCl`, `lgCl`,
+ISO 32000-1 formulas from upstream `psb_blend_nonseparable*.rs`, added as
+`cs_blend_hue` … `cs_blend_lighter_color` in `psb_blend.wgsl`); `pass`,
+`diss` and unknown keys behave as Normal (matching upstream's CPU path).
+Clipping groups use the upstream scratch-texture algorithm (base layer
+materialised, clipped layers blended into it, base-alpha mask applied, group
+blended onto the canvas with the base layer's blend key). Empty (0-sized)
+layers are skipped. After the stack, `cs_premultiply` converts the straight
+RGBA8 canvas to premultiplied sRGB bytes and the result is copied into an
+`Rgba8UnormSrgb` texture (`Rgba8Unorm`/`Rgba8UnormSrgb` are copy-compatible)
+— no CPU readback. The job has no minimum-size gate (unlike upstream's
+512×512 admission heuristic); small canvases work too.
+
+### `GainMapCompose(GainMapComposeJob)`
+
+Port of upstream `src/hdr/jpeg_compose_gpu.rs` (ISO 21496-1 / Ultra HDR JPEG
+gain-map compose): `sdr_pixels` (RGBA8, sRGB-encoded) sampled bilinearly against
+`gain_pixels` (RGBA8 gain map, `gain_width × gain_height`), then `boost =
+2^(min + (max − min) · gain^(1/gamma) · weight)`, `hdr = max((linear(SDR) +
+offset_sdr) · boost − offset_hdr, 0)`, alpha from the SDR primary. Fields:
+`output`, `width`, `height`, `sdr_pixels: Arc<[u8]>`, `gain_width`,
+`gain_height`, `gain_pixels: Arc<[u8]>`, `gain_map_min/max: [f32; 3]`, `gamma:
+[f32; 3]`, `offset_sdr/hdr: [f32; 3]`, `hdr_capacity_min`, `hdr_capacity_max`,
+`target_hdr_capacity` (default `DEFAULT_MAX_DISPLAY_NITS /
+DEFAULT_SDR_WHITE_NITS`). `gain_weight = gain_map_weight(hdr_capacity_min,
+hdr_capacity_max, target_hdr_capacity)` is the ported upstream
+`hdr::gain_map::gain_map_weight` (also exported as `siv_render::gain_map_weight`).
+The WGSL is the upstream full-frame + tile shader; this job uses the full-frame
+`cs_compose_jpeg_gain` entry (orientation/tile fields are zero; oriented or
+tiled sources should pre-orient/pass the physical primary).
 
 ## Rendering model
 
@@ -253,24 +364,14 @@ small bit patterns are denormals and may be flushed to zero on the GPU).
 
 ## Remaining work (not implemented in this round)
 
-- **Compute jobs** (`GpuJob` host API is not defined yet). Ports to do in
-  `crates/siv-render`:
-  - RAW demosaic (PPG + RGB compute pipelines, uniform/param layout, buffer
-    readback or direct HDR-plane upload): upstream `src/hdr/raw_demosaic_gpu.rs`
-    (`RAW_DEMOSAIC_COMPUTE_SHADER`, lines ~24-780) and its callers in
-    `src/app` / `src/loader`. Result would be an `HdrImageUpload` produced on
-    the render thread or read back by the engine.
-  - PSD/PSB layer blend (16 blend-mode pipelines + scratch storage):
-    upstream `src/psb_layer_blend_gpu.rs` (~1.9k lines, WGSL inline,
-    `BlendParamsUniform` at line ~105).
-  - Gain-map compose: `src/hdr/jpeg_compose_gpu.rs`,
-    `src/hdr/avif_gain_map_deferred.rs`, `src/hdr/heif_apple_gain_map_gpu.rs`,
-    `src/hdr/iso_gain_map_compose_simd*.rs` (CPU fallbacks exist), and the
-    pipeline cache `src/wgpu_pipeline_cache.rs`.
-  - Shared helper: a `wgpu::ComputePipeline` created in `prepare` (owned by
-    `GpuState`), storage buffers created in `render`, dispatched into
-    `frame.encoder()`; completion reported with `frame.on_gpu_done` or a
-    map-async readback followed by an `image_uploaded`-style event.
+- **Remaining upstream GPU jobs** (not ported here; CPU paths stay):
+  Apple HEIC gain-map compose (`heif_apple_gain_map_gpu.rs` /
+  `apple_compose_gpu.rs`), AVIF gain-map compose, JXL deferred gain-map
+  compose, Ultra HDR deferred multi-stage compose, RAW GPU bootstrap preview,
+  and oriented/tiled gain-map compose (the `cs_compose_jpeg_gain_tile` entry
+  is compiled but not wired to a job payload).
+- **On-disk pipeline cache** (`src/wgpu_pipeline_cache.rs`): pipelines are
+  still compiled per device in `prepare` (`cache: None`).
 - **HDR tiles** (`Rgba32Float` `UploadTile` variant) and drawing HDR planes in
   transitions (currently transitions sample SDR full textures only; upload an
   SDR fallback texture for the same id to animate HDR images).
@@ -280,9 +381,9 @@ small bit patterns are denormals and may be flushed to zero on the GPU).
 - **Adaptive upload budget**: the renderer uses 16 MiB/frame
   (`DEFAULT_UPLOAD_BUDGET`); the 32/64 MiB tiers of `SDR_UPLOAD_BUDGET_TIERS`
   exist but are not switched to adaptively.
-- **Pipeline cache**: shaders/pipelines are compiled in `prepare` per device
-  (no wgpu on-disk pipeline cache yet); first frame after a device rebuild
-  pays the compile cost.
+- **Pipeline cache**: shaders/pipelines are compiled in `prepare` per job
+  device (no wgpu on-disk pipeline cache yet); first frame after a device
+  rebuild pays the compile cost.
 
 New variants will be added to `RenderCmd` without changing the existing
 ones; `Scene` gains fields with `with_*` builders and `Default`.
@@ -297,3 +398,10 @@ drives the bridge from keys and mouse (zoom, pan, filter, rotation,
 fit/1:1, background, banded big upload, `UploadTile` grid, HDR plane + EV,
 the eight transition styles, redraw, view unmount/remount) and logs every
 emitted event to `harness.log` / stdout.
+
+`C:\Users\mei\AppData\Local\Temp\opencode\harness-jobs` is the copy used
+for compute jobs: it submits synthetic `RawDemosaic`, `PsdLayerBlend`
+(separable + non-separable + clipping) and `GainMapCompose` jobs from keys
+(`j` RAW, `k` PSD, `u` gain map, `o` gain map +2 EV, `v` invalid job),
+logs `job_done`/`job_failed`, and displays each result with
+`SetScene(Some(output))`.
