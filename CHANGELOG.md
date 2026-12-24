@@ -2,6 +2,45 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.0] - 2026-12-25
+
+First NSH (Native Shell) 0.11 Rust-mode port of SimpleImageViewer 3.1.7. GPL-3.0-only.
+
+### Changed
+- The egui / eframe / egui-wgpu shell is replaced by NSH: new app crate `app/` with the root
+  component `App`, NSH-styled controls and tokens in `crates/siv-ui`, the headless
+  `ViewerCore` in `crates/siv-viewer`, and `CanvasRenderer: GpuRenderer` (wgpu 30, DX12) in
+  `crates/siv-render` on NSH's render thread.
+- Upstream egui-free modules (loader, HDR/PSD/PSB/RAW pipelines, scanner, settings, audio,
+  hotkeys, context menu, print core, directory-tree places) moved unchanged into
+  `crates/siv-core` (lib name `simple_image_viewer`, module paths preserved for upstream merges).
+- Engine/UI thread stays light: decoding, scans, metadata, file ops, wallpaper, printing and
+  YAML writes run on worker threads; GPU uploads and compute jobs run on the render thread.
+- Windows 10 (1809)+ / 11 x64 only: Windows 7, macOS and Linux are no longer supported;
+  HDR files are tone-mapped to SDR (no native HDR swap-chain output).
+
+### Added
+- Headless directory-tree model (`crates/siv-tree`) and NSH tree UI (embedded sidebar +
+  detached window), plus headless platform services (`crates/siv-extras`): EXIF/XMP metadata,
+  pixel inspector source, recycle/delete/copy/move, wallpaper, print wrapper, Windows file
+  associations.
+- Ten-tab settings panel (incl. About), background-music service with Music tab/HUD and
+  output-device selection, tray/single-instance handling, crash hook/logging, i18n
+  (en, zh-CN, zh-TW, zh-HK).
+- Fixed background-music shortcuts `Ctrl+Alt+P` / `Ctrl+Alt+Left` / `Ctrl+Alt+Right`;
+  `Ctrl+T` toggles the directory-tree sidebar; `Ctrl+Q` quits on every platform.
+- Docs: `docs/ARCHITECTURE.md`, `docs/UPSTREAM.md`, `docs/CONTRACT-render.md`,
+  `docs/PACKAGING.md`, `docs/DESIGN.md`, `scripts/release-windows.ps1`.
+
+### Removed
+- Upstream `src/` egui sources, root `build.rs`, `patched-crates/{eframe,egui-wgpu,wgpu-core,wgpu-hal}`,
+  Win7 `redist/`, upstream `.github/` workflows, `Cross.toml`, `cliff.toml`, Linux/macOS CI
+  scripts and non-Windows cargo target config.
+
+### Known gaps
+- Directory-tree thumbnail previews and image-list pane, hotkey capture for mouse wheel/buttons,
+  native HDR output, and Win7/macOS/Linux support are not available in this port (see README).
+
 ## [Unreleased]
 
 ### Improved
