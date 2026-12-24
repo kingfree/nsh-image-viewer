@@ -29,7 +29,8 @@ mod preview_aspect;
 mod preview_caps;
 mod psd_osd;
 mod raw_osd;
-mod texture_cache;
+// nsh-image-viewer: `texture_cache` (egui TextureHandle cache) stays in src/loader/
+// and is ported by the render/app roles; core has no egui textures.
 mod tiled_sources;
 mod types;
 
@@ -58,13 +59,14 @@ pub(crate) use preview_caps::REFINEMENT_POOL;
 // `MONITOR_PREVIEW_CAP` is part of the public loader re-export surface.
 pub use preview_caps::{
     GPU_DEMOSAIC_SUPPORTED, MONITOR_PREVIEW_CAP, PREVIEW_LIMIT, hq_preview_max_side,
-    refresh_hq_preview_monitor_cap,
+    refresh_hq_preview_monitor_cap_from_physical_pixels,
 };
 #[allow(unused_imports)]
 pub use psd_osd::{PsdDecodeStage, PsdOsdInfo, PsdStageDetail};
 pub(crate) use raw_osd::elapsed_ms_u32;
 pub use raw_osd::{RawDemosaicBackend, RawLoadOutput, RawOsdInfo, RawRenderPixels};
-pub use texture_cache::{TextureCache, TextureCacheInsert};
+// nsh-image-viewer: `pub use texture_cache::{TextureCache, TextureCacheInsert};` removed
+// with the egui-bound texture cache (ported in siv-render).
 pub use types::*;
 
 pub(crate) use decode::downsample_decoded_for_strip;

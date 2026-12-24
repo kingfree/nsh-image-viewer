@@ -16,7 +16,8 @@
 
 //
 
-use eframe::egui::{Pos2, Rect, Vec2};
+// nsh-image-viewer: egui Pos2/Rect/Vec2 replaced by siv-core::geom.
+use crate::geom::{Pos2, Rect, Vec2};
 use std::sync::Arc;
 
 use crate::loader::TiledImageSource;

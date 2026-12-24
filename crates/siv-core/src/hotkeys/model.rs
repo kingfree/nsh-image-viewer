@@ -14,7 +14,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use eframe::egui;
+// nsh-image-viewer: egui removed; logical key/modifier/button types live in hotkeys::key.
+use crate::hotkeys::key::{Key, Modifiers, PointerButton};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -224,7 +225,7 @@ pub struct HotkeyConfigFile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyLogicalKey {
-    Egui(egui::Key),
+    Egui(Key),
     Text(&'static str),
     WheelUp,
     WheelDown,
@@ -272,11 +273,11 @@ impl KeyChord {
         Some(Self { modifiers, key })
     }
 
-    pub fn from_input_event(key: egui::Key, mods: egui::Modifiers) -> Self {
+    pub fn from_input_event(key: Key, mods: Modifiers) -> Self {
         Self::from_logical_input(HotkeyLogicalKey::Egui(key), mods)
     }
 
-    pub fn from_wheel_input(delta_y: f32, mods: egui::Modifiers) -> Option<Self> {
+    pub fn from_wheel_input(delta_y: f32, mods: Modifiers) -> Option<Self> {
         let key = if delta_y > 0.0 {
             HotkeyLogicalKey::WheelUp
         } else if delta_y < 0.0 {
@@ -287,12 +288,12 @@ impl KeyChord {
         Some(Self::from_logical_input(key, mods))
     }
 
-    pub fn from_pointer_button(button: egui::PointerButton, mods: egui::Modifiers) -> Option<Self> {
+    pub fn from_pointer_button(button: PointerButton, mods: Modifiers) -> Option<Self> {
         let key = match button {
-            egui::PointerButton::Primary => HotkeyLogicalKey::MouseLeft,
-            egui::PointerButton::Secondary => HotkeyLogicalKey::MouseRight,
-            egui::PointerButton::Middle => HotkeyLogicalKey::MouseMiddle,
-            egui::PointerButton::Extra1 | egui::PointerButton::Extra2 => return None,
+            PointerButton::Primary => HotkeyLogicalKey::MouseLeft,
+            PointerButton::Secondary => HotkeyLogicalKey::MouseRight,
+            PointerButton::Middle => HotkeyLogicalKey::MouseMiddle,
+            PointerButton::Extra1 | PointerButton::Extra2 => return None,
         };
         Some(Self::from_logical_input(key, mods))
     }
@@ -304,7 +305,7 @@ impl KeyChord {
         )
     }
 
-    fn from_logical_input(key: HotkeyLogicalKey, mods: egui::Modifiers) -> Self {
+    fn from_logical_input(key: HotkeyLogicalKey, mods: Modifiers) -> Self {
         let mut mask = 0_u8;
         if mods.ctrl || mods.command {
             mask |= MOD_CTRL;
@@ -381,10 +382,10 @@ pub fn default_hotkey_config_file() -> HotkeyConfigFile {
 }
 
 #[cfg(test)]
-pub fn keychord_from_legacy_binding(modifiers: u8, key: egui::Key) -> KeyChord {
+pub fn keychord_from_legacy_binding(modifiers: u8, key: Key) -> KeyChord {
     let logical_key = match key {
-        egui::Key::Plus => HotkeyLogicalKey::Text("+"),
-        egui::Key::Minus => HotkeyLogicalKey::Text("-"),
+        Key::Plus => HotkeyLogicalKey::Text("+"),
+        Key::Minus => HotkeyLogicalKey::Text("-"),
         _ => HotkeyLogicalKey::Egui(key),
     };
     KeyChord {
@@ -402,15 +403,15 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::ArrowRight),
+                key: HotkeyLogicalKey::Egui(Key::ArrowRight),
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::ArrowDown),
+                key: HotkeyLogicalKey::Egui(Key::ArrowDown),
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::PageDown),
+                key: HotkeyLogicalKey::Egui(Key::PageDown),
             },
         ],
         HotkeyActionId::PrevImage => &[
@@ -420,24 +421,24 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::ArrowLeft),
+                key: HotkeyLogicalKey::Egui(Key::ArrowLeft),
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::ArrowUp),
+                key: HotkeyLogicalKey::Egui(Key::ArrowUp),
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::PageUp),
+                key: HotkeyLogicalKey::Egui(Key::PageUp),
             },
         ],
         HotkeyActionId::FirstImage => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::Home),
+            key: HotkeyLogicalKey::Egui(Key::Home),
         }],
         HotkeyActionId::LastImage => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::End),
+            key: HotkeyLogicalKey::Egui(Key::End),
         }],
         HotkeyActionId::ZoomIn => &[
             KeyChord {
@@ -446,11 +447,11 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::Plus),
+                key: HotkeyLogicalKey::Egui(Key::Plus),
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::Equals),
+                key: HotkeyLogicalKey::Egui(Key::Equals),
             },
         ],
         HotkeyActionId::ZoomOut => &[
@@ -460,7 +461,7 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::Minus),
+                key: HotkeyLogicalKey::Egui(Key::Minus),
             },
         ],
         HotkeyActionId::ZoomReset => &[
@@ -470,35 +471,35 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
             },
             KeyChord {
                 modifiers: MOD_CTRL,
-                key: HotkeyLogicalKey::Egui(egui::Key::Num0),
+                key: HotkeyLogicalKey::Egui(Key::Num0),
             },
         ],
         HotkeyActionId::ToggleSettings => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::F1),
+            key: HotkeyLogicalKey::Egui(Key::F1),
         }],
         HotkeyActionId::ToggleFullscreen => &[
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::F11),
+                key: HotkeyLogicalKey::Egui(Key::F11),
             },
             KeyChord {
                 modifiers: 0,
-                key: HotkeyLogicalKey::Egui(egui::Key::F),
+                key: HotkeyLogicalKey::Egui(Key::F),
             },
         ],
         HotkeyActionId::ToggleScaleMode => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::Z),
+            key: HotkeyLogicalKey::Egui(Key::Z),
         }],
         HotkeyActionId::ToggleOsd => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::Tab),
+            key: HotkeyLogicalKey::Egui(Key::Tab),
         }],
         HotkeyActionId::RotateCw => &[
             KeyChord {
                 modifiers: MOD_CTRL,
-                key: HotkeyLogicalKey::Egui(egui::Key::ArrowRight),
+                key: HotkeyLogicalKey::Egui(Key::ArrowRight),
             },
             KeyChord {
                 modifiers: MOD_ALT,
@@ -508,7 +509,7 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
         HotkeyActionId::RotateCcw => &[
             KeyChord {
                 modifiers: MOD_CTRL,
-                key: HotkeyLogicalKey::Egui(egui::Key::ArrowLeft),
+                key: HotkeyLogicalKey::Egui(Key::ArrowLeft),
             },
             KeyChord {
                 modifiers: MOD_ALT,
@@ -517,40 +518,40 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
         ],
         HotkeyActionId::HdrExposureUp => &[KeyChord {
             modifiers: MOD_CTRL,
-            key: HotkeyLogicalKey::Egui(egui::Key::ArrowUp),
+            key: HotkeyLogicalKey::Egui(Key::ArrowUp),
         }],
         HotkeyActionId::HdrExposureDown => &[KeyChord {
             modifiers: MOD_CTRL,
-            key: HotkeyLogicalKey::Egui(egui::Key::ArrowDown),
+            key: HotkeyLogicalKey::Egui(Key::ArrowDown),
         }],
         HotkeyActionId::DeleteToRecycleBin => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::Delete),
+            key: HotkeyLogicalKey::Egui(Key::Delete),
         }],
         HotkeyActionId::PermanentDelete => &[KeyChord {
             modifiers: MOD_SHIFT,
-            key: HotkeyLogicalKey::Egui(egui::Key::Delete),
+            key: HotkeyLogicalKey::Egui(Key::Delete),
         }],
         HotkeyActionId::PrintCurrent => &[KeyChord {
             modifiers: MOD_CTRL,
-            key: HotkeyLogicalKey::Egui(egui::Key::P),
+            key: HotkeyLogicalKey::Egui(Key::P),
         }],
         HotkeyActionId::ToggleGoto => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::G),
+            key: HotkeyLogicalKey::Egui(Key::G),
         }],
         HotkeyActionId::ToggleSlideshow => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::Space),
+            key: HotkeyLogicalKey::Egui(Key::Space),
         }],
         HotkeyActionId::RefreshFileList => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::F5),
+            key: HotkeyLogicalKey::Egui(Key::F5),
         }],
         #[cfg(not(target_os = "windows"))]
         HotkeyActionId::Quit => &[KeyChord {
             modifiers: MOD_CTRL,
-            key: HotkeyLogicalKey::Egui(egui::Key::Q),
+            key: HotkeyLogicalKey::Egui(Key::Q),
         }],
         HotkeyActionId::SelectPixelRegion => &[KeyChord {
             modifiers: MOD_SHIFT,
@@ -558,27 +559,27 @@ pub fn default_key_chords(action_id: HotkeyActionId) -> &'static [KeyChord] {
         }],
         HotkeyActionId::ExitFullscreen => &[KeyChord {
             modifiers: 0,
-            key: HotkeyLogicalKey::Egui(egui::Key::Escape),
+            key: HotkeyLogicalKey::Egui(Key::Escape),
         }],
         HotkeyActionId::CopyTo => &[KeyChord {
             modifiers: MOD_CTRL | MOD_SHIFT,
-            key: HotkeyLogicalKey::Egui(egui::Key::C),
+            key: HotkeyLogicalKey::Egui(Key::C),
         }],
         HotkeyActionId::CutTo => &[KeyChord {
             modifiers: MOD_CTRL | MOD_SHIFT,
-            key: HotkeyLogicalKey::Egui(egui::Key::X),
+            key: HotkeyLogicalKey::Egui(Key::X),
         }],
         HotkeyActionId::ToggleTray => &[KeyChord {
             modifiers: MOD_CTRL | MOD_SHIFT,
-            key: HotkeyLogicalKey::Egui(egui::Key::T),
+            key: HotkeyLogicalKey::Egui(Key::T),
         }],
         HotkeyActionId::PickDirectory => &[KeyChord {
             modifiers: MOD_CTRL,
-            key: HotkeyLogicalKey::Egui(egui::Key::O),
+            key: HotkeyLogicalKey::Egui(Key::O),
         }],
         HotkeyActionId::ToggleDirectoryTreeNav => &[KeyChord {
             modifiers: MOD_CTRL,
-            key: HotkeyLogicalKey::Egui(egui::Key::T),
+            key: HotkeyLogicalKey::Egui(Key::T),
         }],
     }
 }
@@ -601,8 +602,8 @@ pub fn parse_logical_key_name(value: &str) -> Option<HotkeyLogicalKey> {
         "plus" | "+" => Some(HotkeyLogicalKey::Text("+")),
         "minus" | "dash" | "-" => Some(HotkeyLogicalKey::Text("-")),
         "asterisk" | "*" => Some(HotkeyLogicalKey::Text("*")),
-        "zero" => Some(HotkeyLogicalKey::Egui(egui::Key::Num0)),
-        _ => egui::Key::from_name(trimmed).map(HotkeyLogicalKey::Egui),
+        "zero" => Some(HotkeyLogicalKey::Egui(Key::Num0)),
+        _ => Key::from_name(trimmed).map(HotkeyLogicalKey::Egui),
     }
 }
 

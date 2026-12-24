@@ -1,13 +1,18 @@
 use std::fs;
 use std::path::PathBuf;
 
-fn repo_root() -> PathBuf {
+// nsh-image-viewer: test moved with the core modules into crates/siv-core.
+fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn repo_root() -> PathBuf {
+    crate_root().join("..").join("..")
 }
 
 #[test]
 fn cargo_declares_native_hdr_codec_wrappers_and_features() {
-    let cargo = fs::read_to_string(repo_root().join("Cargo.toml")).expect("read Cargo.toml");
+    let cargo = fs::read_to_string(crate_root().join("Cargo.toml")).expect("read Cargo.toml");
 
     for dependency in ["libavif-sys", "libheif-sys", "libjxl-sys"] {
         assert!(
@@ -59,12 +64,12 @@ fn native_hdr_codec_wrapper_crates_have_build_scripts() {
 
 #[test]
 fn native_hdr_backends_are_wired_past_initial_stubs() {
-    let _hdr_dir = repo_root().join("src").join("hdr");
+    let _hdr_dir = crate_root().join("src").join("hdr");
     let avif = read_hdr_module("avif");
     let heif = read_hdr_module("heif");
     let jxl = read_hdr_module("jpegxl");
     let loader = read_loader_source();
-    let raw = fs::read_to_string(repo_root().join("src").join("raw_processor.rs"))
+    let raw = fs::read_to_string(crate_root().join("src").join("raw_processor.rs"))
         .expect("read raw processor");
 
     for (name, source) in [
@@ -109,7 +114,7 @@ fn native_hdr_backends_are_wired_past_initial_stubs() {
 
 #[test]
 fn gain_map_tmap_support_is_wired_for_modern_hdr_codecs() {
-    let hdr_dir = repo_root().join("src").join("hdr");
+    let hdr_dir = crate_root().join("src").join("hdr");
     let gain_map = fs::read_to_string(hdr_dir.join("gain_map.rs")).expect("read gain_map module");
     let avif = read_hdr_module("avif");
     let heif = read_hdr_module("heif");
@@ -134,7 +139,7 @@ fn gain_map_tmap_support_is_wired_for_modern_hdr_codecs() {
 }
 
 fn read_hdr_module(name: &str) -> String {
-    let dir = repo_root().join("src").join("hdr").join(name);
+    let dir = crate_root().join("src").join("hdr").join(name);
     if dir.is_dir() {
         let mut out = String::new();
         for entry in walkdir::WalkDir::new(&dir)
@@ -148,7 +153,7 @@ fn read_hdr_module(name: &str) -> String {
         return out;
     }
     fs::read_to_string(
-        repo_root()
+        crate_root()
             .join("src")
             .join("hdr")
             .join(format!("{name}.rs")),
@@ -157,7 +162,7 @@ fn read_hdr_module(name: &str) -> String {
 }
 
 fn read_loader_source() -> String {
-    let loader_dir = repo_root().join("src").join("loader");
+    let loader_dir = crate_root().join("src").join("loader");
     let mut out = String::new();
     for entry in walkdir::WalkDir::new(loader_dir) {
         let entry = entry.unwrap();

@@ -325,12 +325,11 @@ pub(crate) struct DelayedFallbackJob {
     pub(crate) hdr_target_capacity: f32,
     pub(crate) hdr_tone_map: HdrToneMapSettings,
     pub(crate) raw_open_prefetch: Arc<super::raw_prefetch::RawOpenPrefetch>,
-    pub(crate) wgpu_device: Option<wgpu::Device>,
-    pub(crate) wgpu_queue: Option<wgpu::Queue>,
+    // nsh-image-viewer: GPU path ported to siv-render — wgpu device/queue/pipeline-cache
+    // handles removed from core; only the pure device-id/backend bookkeeping remains.
     pub(crate) wgpu_device_id_at_spawn: u64,
     pub(crate) wgpu_is_opengl: bool,
     pub(crate) wgpu_device_id_live: Arc<AtomicU64>,
-    pub(crate) wgpu_pipeline_cache: Option<std::sync::Arc<wgpu::PipelineCache>>,
     pub(crate) hdr_callback_upload_active_live: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) embedded_iso_gain_map_sdr_master_live: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) hdr_pending_gpu_writes: Option<Arc<crate::hdr::renderer::HdrPendingWorkQueues>>,
@@ -386,12 +385,11 @@ pub struct ImageLoader {
     /// User setting: show embedded ISO gain-map SDR master on SDR monitors (skip HDR GPU pre-upload).
     pub(crate) embedded_iso_gain_map_sdr_master: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) hdr_pending_gpu_writes: Option<Arc<crate::hdr::renderer::HdrPendingWorkQueues>>,
-    pub(crate) wgpu_device: Option<wgpu::Device>,
-    pub(crate) wgpu_queue: Option<wgpu::Queue>,
+    // nsh-image-viewer: GPU path ported to siv-render — wgpu device/queue/pipeline-cache
+    // handles removed from core; device-id / opengl bookkeeping stays for profile epochs.
     /// Live epoch; compare before background GPU upload and on the main thread at registration.
     pub(crate) wgpu_device_id: Arc<AtomicU64>,
     pub(crate) wgpu_is_opengl: bool,
-    pub(crate) wgpu_pipeline_cache: Option<std::sync::Arc<wgpu::PipelineCache>>,
     pub(crate) output_mode_bits: Arc<AtomicU32>,
     /// Dedicated OS threads running [`LoadIntent::Current`] decode (bounded — see
     /// [`crate::loader::MAX_CURRENT_IMAGE_OS_THREADS`]).
