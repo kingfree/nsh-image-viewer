@@ -552,6 +552,12 @@ mod tests {
 
     #[test]
     fn outcomes_map_to_notes_removal_and_alerts() {
+        // Asserts English copy; serialise with the other tests that change the
+        // process-global rust-i18n locale (i18n / audio / hotkeys tests).
+        let _guard = crate::i18n::LOCALE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rust_i18n::set_locale("en");
         let src = PathBuf::from("C:/pics/a.jpg");
         let dest = PathBuf::from("C:/out/a.jpg");
         match effect_for_outcome(
