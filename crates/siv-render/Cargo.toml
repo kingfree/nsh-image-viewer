@@ -1,0 +1,12 @@
+[package]
+name = "siv-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nsh-gpu.workspace = true
+parking_lot = "0.13"
+crossbeam-channel = "0.5"
+bytemuck = "1.25"

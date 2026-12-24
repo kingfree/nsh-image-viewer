@@ -1,0 +1,10 @@
+[package]
+name = "siv-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nsh-core.workspace = true
+nsh-base.workspace = true

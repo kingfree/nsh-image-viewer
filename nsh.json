@@ -1,0 +1,13 @@
+{
+  "name": "nsh-image-viewer",
+  "id": "com.nshimageviewer.app",
+  "version": "0.1.0",
+  "build": 1,
+  "rust": "app",
+  "root": "App",
+  "window": {
+    "title": "nsh-image-viewer",
+    "defaultSize": { "width": 1200, "height": 800 },
+    "minSize": { "width": 640, "height": 400 }
+  }
+}
