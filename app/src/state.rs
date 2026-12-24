@@ -143,6 +143,9 @@ pub struct AppState {
     /// The focusable tree list (embedded sidebar or detached window), focused
     /// when the user clicks in the tree so arrow keys drive it.
     pub tree_list_ref: ElementRef,
+    /// The focusable image list below / beside the tree (embedded sidebar or
+    /// detached window), focused on a row click so arrows / Enter drive it.
+    pub image_list_ref: ElementRef,
     /// Long-lived task owner for workers started from dialog / row listeners.
     /// Plain `spawn` tasks end with the listener's owner (a dialog's `when`
     /// branch is disposed as soon as the dialog closes), so file ops, print
@@ -311,6 +314,21 @@ pub struct AppState {
     pub tree_error: Signal<Option<String>>,
     /// Divider drag start: (start width, start pointer x in the sidebar row).
     pub tree_drag: Rc<Cell<Option<(f32, f32)>>>,
+
+    // --- Directory-tree image list + thumbnails (tree_list.rs / thumbs.rs).
+    /// Selected folder's image rows, sort state, loading / error (see tree_list.rs).
+    pub image_list: Signal<crate::tree_list::ImageListState>,
+    /// Row index range the virtual list reported as viewable (thumbnail requests).
+    pub image_list_visible: Signal<Option<(usize, usize)>>,
+    /// Keyboard focus is in the image list (arrows / Enter / F5 drive the list
+    /// instead of the folder tree; only while `tree_focused` is also set).
+    pub image_list_focused: Signal<bool>,
+    /// Generation of the active listing task (stale worker results are dropped).
+    pub image_list_gen: Rc<Cell<u64>>,
+    /// Bumped whenever a thumbnail lands in the cache (rows rebuild reactively).
+    pub thumb_rev: Signal<u64>,
+    /// Engine-side thumbnail hub: worker pool + bounded LRU cache.
+    pub thumbs: Rc<RefCell<crate::thumbs::ThumbHub>>,
 }
 
 impl AppState {
@@ -320,17 +338,27 @@ impl AppState {
         bridge: CanvasBridge,
         root_ref: ElementRef,
         tree_list_ref: ElementRef,
+        image_list_ref: ElementRef,
         locale: Signal<&'static str>,
         wake_tx: UnboundedSender<()>,
         saver: Option<Sender<Settings>>,
     ) -> Self {
         let status = tr(&locale, "status.open_dir_hint");
         let (bg_owner, ()) = nsh_core::element::create_root(|| {});
+        // Thumbnail hub (2 decode workers + LRU); workers wake the engine pump.
+        let thumbs = {
+            let tx = wake_tx.clone();
+            let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+                let _ = tx.send(());
+            });
+            Self::new_thumb_hub(wake)
+        };
         Self {
             bridge,
             window,
             root_ref,
             tree_list_ref,
+            image_list_ref,
             bg_owner,
             canvas_metrics: Rc::new(Cell::new(None)),
             viewer: Rc::new(RefCell::new(None)),
@@ -430,6 +458,12 @@ impl AppState {
             tree_busy: signal(false),
             tree_error: signal(None),
             tree_drag: Rc::new(Cell::new(None)),
+            image_list: signal(crate::tree_list::ImageListState::default()),
+            image_list_visible: signal(None),
+            image_list_focused: signal(false),
+            image_list_gen: Rc::new(Cell::new(0)),
+            thumb_rev: signal(0),
+            thumbs,
         }
     }
 
@@ -652,9 +686,12 @@ impl AppState {
         // View-local points; the viewer's `PanBy` takes logical points too.
         let pos = (event.position.x.0, event.position.y.0);
         self.pointer.set(Some(pos));
-        // Clicking the canvas leaves the directory tree's keyboard focus.
+        // Clicking the canvas leaves the directory tree / image list keyboard focus.
         if self.tree_focused.get_untracked() {
             self.tree_focused.set(false);
+        }
+        if self.image_list_focused.get_untracked() {
+            self.image_list_focused.set(false);
         }
         if let Some(chord) = KeyChord::from_mouse(MouseButton::Left, &event.modifiers) {
             if self.hotkey_action(chord) == Some(AppAction::SelectPixelRegion) {
@@ -782,6 +819,8 @@ impl AppState {
             }
             AppAction::RefreshFileList => {
                 self.send_command(ViewerCommand::Refresh);
+                // Keep the directory-tree image list in sync with the refreshed gallery.
+                self.refresh_image_list();
                 self.note("Refreshing file list…");
             }
             AppAction::ToggleFullscreen => {

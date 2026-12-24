@@ -238,8 +238,10 @@ impl AppState {
     /// signals, persists viewer-side setting changes, and re-arms timers.
     pub fn pump_and_sync(&self) {
         // Directory-tree workers share this wake channel: drain their results and
-        // forward open requests before the viewer's own pump.
+        // forward open requests before the viewer's own pump (the image list's
+        // thumbnail workers are drained too).
         self.pump_tree();
+        self.pump_thumbs();
         let cycle = {
             let mut slot = self.viewer.borrow_mut();
             let Some(core) = slot.as_mut() else {

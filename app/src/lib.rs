@@ -39,6 +39,8 @@ mod platform;
 pub mod print_ui;
 pub mod settings_ui;
 mod state;
+pub mod thumbs;
+pub mod tree_list;
 pub mod tree_ui;
 mod ui;
 mod viewer;
@@ -100,6 +102,8 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
     let root_ref = element_ref();
     // Focusable directory-tree list ref (embedded sidebar; see tree_ui.rs).
     let tree_ref = element_ref();
+    // Focusable image-list ref (embedded sidebar, below the tree; see tree_list.rs).
+    let image_list_ref = element_ref();
 
     // Engine-thread wake channel: the viewer's `wake` callback (worker
     // threads) and every handler send on the unbounded side; the pump task
@@ -108,7 +112,16 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
     // Debounced YAML saver thread (settings are loaded on a blocking worker
     // in `start_viewer`; never on the engine thread).
     let saver = persist::spawn_saver();
-    let state = AppState::new(window, bridge, root_ref, tree_ref, locale, wake_tx, saver);
+    let state = AppState::new(
+        window,
+        bridge,
+        root_ref,
+        tree_ref,
+        image_list_ref,
+        locale,
+        wake_tx,
+        saver,
+    );
 
     // Startup language (system -> shipped locale) and appearance.
     state.apply_initial_preferences();
