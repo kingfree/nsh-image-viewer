@@ -485,3 +485,110 @@ same `tokens()` roles):**
 - **Limits.** The sidebar divider is pointer-drag only (no keyboard resize); the tree list's row
   recycle uses `dynamic` per cell (visible cells rebuilt on snapshot change — fine for dozens of rows,
   revisit if the tree grows to thousands of visible rows); icon glyphs are Unicode (no SVG icon set).
+
+## 9. Appearance runtime (VeloFiles port)
+
+The Appearance (Font & UI) tab and the token runtime are ported from VeloFiles (MIT, see
+`THIRD-PARTY-NOTICES.md`). The palette math lives in `crates/siv-ui/src/appearance.rs`
+(`build_palette`, `build_theme`, accent presets, custom-hex derivation, surface tinting,
+monochrome palette, hex normalization) and is applied with `siv_ui::theme::apply_appearance`:
+
+```rust
+use siv_ui::theme::{self, Accent, Appearance, ColorStyle, Scheme, WindowBackdrop};
+theme::apply_appearance(Appearance {
+    scheme: Scheme::DarkGray,          // System | Light | Dark | DarkGray
+    accent: Accent::Rose,              // System | Blue | Purple | Green | Orange | Rose | Slate | Custom
+    custom_hex: "#e11d48".into(),
+    style: ColorStyle::Ambient,        // Vibrant | Ambient | Soft | Monochrome
+    backdrop: WindowBackdrop::Window,  // None (solid) | Window (Mica) | Sidebar (Mica Alt) | Popover (Acrylic)
+    system_accent_hex: Some("#1179be".into()), // HKCU\...\DWM\AccentColor on a worker; None -> blue
+    font_family: None,                 // None = platform UI font, Some("Consolas") = installed family
+});
+theme::apply_font_size(theme::FontSize::Px(14.0)); // or FontSize::System (follows OS text scale)
+```
+
+- **Base palettes** (`appearance.rs`): the VeloFiles `BASE_LIGHT`, `BASE_DARK` and
+  `DARK_GRAY_SURFACE` mapped onto our tokens; their `sidebar` is our `header`, `sidebar-accent`
+  our `toolbar`. Viewer-only roles (canvas, OSD, HUD, tiles, debug, scrollbars) sit alongside.
+- **Accent**: six presets with light/dark `primary`, `primary-foreground`, `accent`, `ring`;
+  `System` derives from the Windows accent hex (blue preset when unknown); `Custom` derives through
+  `derive_accent_palette_from_hex` (darkens bright colors for light surfaces, lightens deep colors
+  for dark surfaces, picks contrasting ink). `primary-hover/active`, `secondary-hover/active`,
+  `destructive-hover/active`, `danger` and `selection` are derived in `finish_palette`.
+- **Color style**: `Vibrant` keeps neutral surfaces; `Ambient` tints background/header/card/
+  popover/secondary/muted/muted-foreground/toolbar/border/input with the accent's clamped tint;
+  `Soft` uses the same tint at 35 % strength and a softened seed; `Monochrome` ignores the accent
+  and uses grayscale highlights (`#18181b` light / `#f4f4f5` dark).
+- **Dark gray**: the dark half of the palette uses the slate-gray surfaces (`#26282c` background,
+  `#2f3237` card, `#383c42` popover, `#434850` border); the scheme still renders as dark.
+- **Window backdrop**: `desktop::Backdrop` on the main window (`Window` = Mica /
+  `DWMWA_SYSTEMBACKDROP_TYPE` 2, `Sidebar` = Mica Alt 4, `Popover` = Acrylic 3, `None` = 1;
+  Windows 11 22H2+; older systems stay solid). Transitions are staged like VeloFiles: native
+  material first behind the opaque shell, translucent tokens after ~70 ms; reversing makes the
+  shell opaque first, then clears the DWM attribute. While translucent, `background` (0.72),
+  `card` (0.84), `popover` (0.96), `header` (0.55), `toolbar` (0.66), `statusbar` (0.60),
+  `muted` (0.62) and `secondary` (0.70) carry alpha so the sidebar, panels and bars reveal the
+  material; text, borders, accents and the image `canvas` stay opaque (the image is judged against
+  a stable backdrop).
+- **`theme.json`** is the generated first frame for the default appearance (dark, vibrant,
+  system accent → blue preset, solid); the test `theme_json_is_the_default_dark_appearance`
+  keeps it equal to `build_theme(Appearance::default())`.
+- **Typography**: `FontSize::Px(px)` scales by `px / 14` (presets 12/13/14/15/16/18; persisted
+  values up to 32 still apply); `FontSize::System` passes `None` to `set_font_scale`. Installed
+  families come from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts` on a blocking
+  worker (`app/src/system_appearance.rs`, face entries collapsed to families, deduped, sorted;
+  246 families on the test machine) and apply through the `font-sans` token.
+- **Settings** (`siv_core::settings::Settings`): `theme` (`dark_gray` / alias `dark-gray`),
+  `accent_color`, `custom_accent_color`, `color_style`, `window_backdrop`,
+  `font_size_follow_system`, with serde defaults so older YAML files load unchanged and invalid
+  values normalize back to the defaults.
+- **UI** (`app/src/settings_ui/appearance.rs` + `siv_ui::choice`): theme chips, accent rows
+  (system hex from the registry, six preset swatches in a three-column grid, custom row with an
+  inline hex editor that applies valid `#RGB`/`#RRGGBB` input live and shows an error line while
+  invalid), four color-style cards with palette-preview dots, window-material chips and the
+  Font & size section (reset, System default / Installed fonts chips, searchable 168 pt font list
+  with specimen rows and refresh, − / badge / + stepper, size preset chips, live preview card).
+
+**Screenshots** (captured from the running app at 200 % scaling, 1200×800 logical window):
+`app-appearance-dark-gray-rose-ambient-top.png` / `-typography.png`,
+`app-appearance-light-purple-vibrant-top.png` / `-typography.png`,
+`app-appearance-dark-green-soft-top.png` / `-styles.png`,
+`app-appearance-dark-custom-monochrome.png`,
+`app-appearance-light-blue-vibrant-yahei16.png`, `app-appearance-light-fonts-picker.png`,
+`app-appearance-en-dark-gray-purple-vibrant.png` (English locale),
+`app-appearance-mica-dark-gray-ambient.png` (sidebar over Mica),
+`app-appearance-solid-dark-gray-ambient.png` (same look, solid: sidebar pixel `#2e3a47` vs
+`#2c3744` with Mica; DWM attribute 2 vs 1), `app-appearance-mica-alt-dark-purple.png`
+(attribute 4), `app-appearance-acrylic-light-orange-soft.png` (attribute 3),
+`app-appearance-mica-live-settings.png` (Mica chosen live in the panel),
+`app-appearance-custom-hex-live-mica.png` (`#22c55e` typed live over Mica).
+
+**Finishing checklist (Appearance tab, run against the screenshots above):**
+
+- **Radius — passed.** Chips/cards use `radius` (6) and `radius_lg` (8), nested inputs/buttons
+  use `radius` / `radius_sm` (4), dots are intentional circles (`rounded_full`).
+- **Typography — passed.** text-xs / text-sm only (plus the `section_heading` eyebrow); family and
+  size follow the live tokens; preview shows the active family and size; font rows render their
+  own family with an "Aa 中文" specimen; counts use tabular figures.
+- **Spacing — passed.** 4/8/12/16 pt gaps throughout; section = eyebrow → caption → controls
+  (8 pt inside, 16 pt between sections); card padding 12, chips padding 10×2, picker padding 8.
+- **Alignment — passed.** Every section starts on the same content spine; accent swatches form
+  a 3 × 2 grid with equal widths (122 pt) and 8 pt gaps; color-style cards and the system/custom
+  rows span the full content width; the size stepper and badge are end-aligned; the preview card
+  shares the cards' 12 pt inset.
+- **Color and surfaces — passed.** Feature code uses only `tokens()` and `siv_ui::choice`
+  controls (no raw colors; accent preview dots come from `theme::accent_swatch` /
+  `theme::style_swatches`); selected = accent wash + primary border + ✓; error = `danger`;
+  monochrome note is muted caption; light and dark both checked.
+- **Hover / pressed / focus — passed.** Chips, swatch rows, cards, font rows and buttons use
+  `motion::hover_colors` with accent/muted washes and press scale; focus-visible uses the ring
+  token (+2 pt outside, −2 pt inset on scrolling font rows); disabled controls dim to 0.45.
+- **Other states — passed.** Selected (✓ + wash), disabled (reset and refresh), loading
+  ("正在读取系统已安装字体…"), empty ("未找到包含…的系统字体。"), invalid hex error, custom
+  editor open state; the picker expands inline under the chips.
+- **Accessibility — partial notes.** Chips/cards/rows are `nsh_base::button`s (role, accessible
+  name from the label); swatch dots are decorative; the badge/counter is visible text. The 246
+  font rows are created at once inside the scroll area (NSH `each` without virtualisation) —
+  cheap, but noted for very large font collections.
+- **Platforms — desktop passed.** Windows 11 backdrop materials verified live (DWM attribute
+  2/3/4/1); fonts and the system accent are read from the registry off the engine thread.

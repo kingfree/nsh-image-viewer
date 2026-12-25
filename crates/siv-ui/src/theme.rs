@@ -15,7 +15,6 @@
 
 use std::cell::RefCell;
 
-use nsh_base::Theme;
 use nsh_core::element::{AdaptiveColor, Tokens as CoreTokens};
 use nsh_core::geometry::{Points, px};
 use nsh_core::platform::Appearance as NshAppearance;
@@ -386,6 +385,7 @@ pub fn radius_xl() -> Points {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_base::Theme;
 
     /// Every colour token the controls read must exist in theme.json; a typo
     /// silently falls back to the wrong colour at run time, so the test lists
