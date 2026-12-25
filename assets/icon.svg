@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- nsh-image-viewer app icon: eight rounded colour-wheel segments, each filled with its own
+     light-to-deep gradient, around a dark glass hub with a lens. 512 viewBox, transparent
+     outside the soft drop shadow. Rasterised by scripts/icon-tool (see its header). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#000000" stop-opacity="0.46"/>
+      <stop offset="0.72" stop-color="#000000" stop-opacity="0.42"/>
+      <stop offset="0.86" stop-color="#000000" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="plate" gradientUnits="userSpaceOnUse" cx="256" cy="256" r="228">
+      <stop offset="0" stop-color="#2A3350"/>
+      <stop offset="0.55" stop-color="#171C2E"/>
+      <stop offset="1" stop-color="#0A0D17"/>
+    </radialGradient>
+    <linearGradient id="seg-rose" gradientUnits="userSpaceOnUse" x1="256" y1="142" x2="256" y2="34">
+      <stop offset="0" stop-color="#FFB3E0"/>
+      <stop offset="0.46" stop-color="#FF59A8"/>
+      <stop offset="1" stop-color="#BC1672"/>
+    </linearGradient>
+    <linearGradient id="seg-vermilion" gradientUnits="userSpaceOnUse" x1="336.6" y1="175.4" x2="413" y2="99">
+      <stop offset="0" stop-color="#FFC29E"/>
+      <stop offset="0.46" stop-color="#FF6247"/>
+      <stop offset="1" stop-color="#C4172E"/>
+    </linearGradient>
+    <linearGradient id="seg-amber" gradientUnits="userSpaceOnUse" x1="370" y1="256" x2="478" y2="256">
+      <stop offset="0" stop-color="#FFEEA6"/>
+      <stop offset="0.46" stop-color="#FFB21C"/>
+      <stop offset="1" stop-color="#DB6A00"/>
+    </linearGradient>
+    <linearGradient id="seg-lime" gradientUnits="userSpaceOnUse" x1="336.6" y1="336.6" x2="413" y2="413">
+      <stop offset="0" stop-color="#F0FFA8"/>
+      <stop offset="0.46" stop-color="#A6DE2A"/>
+      <stop offset="1" stop-color="#2E9A2E"/>
+    </linearGradient>
+    <linearGradient id="seg-emerald" gradientUnits="userSpaceOnUse" x1="256" y1="370" x2="256" y2="478">
+      <stop offset="0" stop-color="#B5FFCC"/>
+      <stop offset="0.46" stop-color="#2FD277"/>
+      <stop offset="1" stop-color="#088C4E"/>
+    </linearGradient>
+    <linearGradient id="seg-aqua" gradientUnits="userSpaceOnUse" x1="175.4" y1="336.6" x2="99" y2="413">
+      <stop offset="0" stop-color="#B0F5FF"/>
+      <stop offset="0.46" stop-color="#22C3EC"/>
+      <stop offset="1" stop-color="#0C6FCE"/>
+    </linearGradient>
+    <linearGradient id="seg-azure" gradientUnits="userSpaceOnUse" x1="142" y1="256" x2="34" y2="256">
+      <stop offset="0" stop-color="#BEC9FF"/>
+      <stop offset="0.46" stop-color="#5C7CFF"/>
+      <stop offset="1" stop-color="#2A39C4"/>
+    </linearGradient>
+    <linearGradient id="seg-violet" gradientUnits="userSpaceOnUse" x1="175.4" y1="175.4" x2="99" y2="99">
+      <stop offset="0" stop-color="#E6BBFF"/>
+      <stop offset="0.46" stop-color="#A45CFF"/>
+      <stop offset="1" stop-color="#5E22C6"/>
+    </linearGradient>
+    <linearGradient id="outer-rim" gradientUnits="userSpaceOnUse" x1="60" y1="48" x2="452" y2="464">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="0.36" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="0.66" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.14"/>
+    </linearGradient>
+    <radialGradient id="hub" gradientUnits="userSpaceOnUse" cx="256" cy="256" r="110" fx="228" fy="222">
+      <stop offset="0" stop-color="#38446A"/>
+      <stop offset="0.42" stop-color="#1C2338"/>
+      <stop offset="1" stop-color="#080B14"/>
+    </radialGradient>
+    <linearGradient id="hub-rim" gradientUnits="userSpaceOnUse" x1="160" y1="150" x2="356" y2="366">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.50"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+    <radialGradient id="lens" gradientUnits="userSpaceOnUse" cx="256" cy="256" r="74" fx="234" fy="228">
+      <stop offset="0" stop-color="#F2FBFF"/>
+      <stop offset="0.18" stop-color="#A6DCFF"/>
+      <stop offset="0.44" stop-color="#3F8DF7"/>
+      <stop offset="0.74" stop-color="#1B3BB5"/>
+      <stop offset="1" stop-color="#0A1550"/>
+    </radialGradient>
+    <radialGradient id="pupil" gradientUnits="userSpaceOnUse" cx="256" cy="256" r="40">
+      <stop offset="0" stop-color="#0A1236"/>
+      <stop offset="0.62" stop-color="#050A1E"/>
+      <stop offset="1" stop-color="#111C4E"/>
+    </radialGradient>
+    <linearGradient id="lens-rim" gradientUnits="userSpaceOnUse" x1="196" y1="190" x2="318" y2="324">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="0.45" stop-color="#BFE3FF" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#9FD0FF" stop-opacity="0.35"/>
+    </linearGradient>
+    <radialGradient id="gloss" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dot" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#9FF3FF"/>
+      <stop offset="0.55" stop-color="#3FB6FF" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#3FB6FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- soft drop shadow so the wheel keeps a silhouette on light taskbars -->
+  <circle cx="256" cy="264" r="238" fill="url(#shadow)"/>
+
+  <!-- dark glass carrier plate (shows through the gaps between segments) -->
+  <circle cx="256" cy="256" r="228" fill="url(#plate)"/>
+
+  <!-- colour wheel: 8 annular segments (45 deg apart), constant 11 px channels between them, outer r 222, inner r 118, corner r 18 -->
+  <g id="wheel">
+    <path id="wedge-rose" d="M 195.2 42.5 A 222 222 0 0 1 316.8 42.5 L 328.5 66.7 A 18 18 0 0 1 302.2 130.1 L 281.6 140.8 A 118 118 0 0 0 230.4 140.8 L 209.8 130.1 A 18 18 0 0 1 183.5 66.7 Z" fill="url(#seg-rose)"/>
+    <path id="wedge-vermilion" d="M 364 62.1 A 222 222 0 0 1 449.9 148 L 441.1 173.4 A 18 18 0 0 1 377.7 199.7 L 355.6 192.7 A 118 118 0 0 0 319.3 156.4 L 312.3 134.3 A 18 18 0 0 1 338.6 70.9 Z" fill="url(#seg-vermilion)"/>
+    <path id="wedge-amber" d="M 469.5 195.2 A 222 222 0 0 1 469.5 316.8 L 445.3 328.5 A 18 18 0 0 1 381.9 302.2 L 371.2 281.6 A 118 118 0 0 0 371.2 230.4 L 381.9 209.8 A 18 18 0 0 1 445.3 183.5 Z" fill="url(#seg-amber)"/>
+    <path id="wedge-lime" d="M 449.9 364 A 222 222 0 0 1 364 449.9 L 338.6 441.1 A 18 18 0 0 1 312.3 377.7 L 319.3 355.6 A 118 118 0 0 0 355.6 319.3 L 377.7 312.3 A 18 18 0 0 1 441.1 338.6 Z" fill="url(#seg-lime)"/>
+    <path id="wedge-emerald" d="M 316.8 469.5 A 222 222 0 0 1 195.2 469.5 L 183.5 445.3 A 18 18 0 0 1 209.8 381.9 L 230.4 371.2 A 118 118 0 0 0 281.6 371.2 L 302.2 381.9 A 18 18 0 0 1 328.5 445.3 Z" fill="url(#seg-emerald)"/>
+    <path id="wedge-aqua" d="M 148 449.9 A 222 222 0 0 1 62.1 364 L 70.9 338.6 A 18 18 0 0 1 134.3 312.3 L 156.4 319.3 A 118 118 0 0 0 192.7 355.6 L 199.7 377.7 A 18 18 0 0 1 173.4 441.1 Z" fill="url(#seg-aqua)"/>
+    <path id="wedge-azure" d="M 42.5 316.8 A 222 222 0 0 1 42.5 195.2 L 66.7 183.5 A 18 18 0 0 1 130.1 209.8 L 140.8 230.4 A 118 118 0 0 0 140.8 281.6 L 130.1 302.2 A 18 18 0 0 1 66.7 328.5 Z" fill="url(#seg-azure)"/>
+    <path id="wedge-violet" d="M 62.1 148 A 222 222 0 0 1 148 62.1 L 173.4 70.9 A 18 18 0 0 1 199.7 134.3 L 192.7 156.4 A 118 118 0 0 0 156.4 192.7 L 134.3 199.7 A 18 18 0 0 1 70.9 173.4 Z" fill="url(#seg-violet)"/>
+  </g>
+
+  <!-- glassy highlight along the outer rim + shadow line under the hub -->
+  <circle cx="256" cy="256" r="219.2" fill="none" stroke="url(#outer-rim)" stroke-width="5"/>
+  <circle cx="256" cy="256" r="111.5" fill="none" stroke="#000000" stroke-opacity="0.35" stroke-width="3"/>
+
+  <!-- hub: dark glass with a rim light -->
+  <circle cx="256" cy="256" r="109" fill="url(#hub)"/>
+  <circle cx="256" cy="256" r="108" fill="none" stroke="url(#hub-rim)" stroke-width="2"/>
+
+  <!-- lens motif: glass dome, aperture pupil, gloss and catch-light -->
+  <g id="lens">
+    <circle cx="256" cy="256" r="74" fill="url(#lens)"/>
+    <circle cx="256" cy="256" r="73" fill="none" stroke="url(#lens-rim)" stroke-width="2.5"/>
+    <circle cx="256" cy="256" r="40" fill="url(#pupil)"/>
+    <circle cx="256" cy="256" r="40" fill="none" stroke="#7FB8FF" stroke-opacity="0.35" stroke-width="2"/>
+    <circle cx="256" cy="256" r="15" fill="url(#dot)"/>
+    <ellipse cx="231" cy="222" rx="30" ry="17" transform="rotate(-36 231 222)" fill="url(#gloss)"/>
+    <circle cx="215" cy="243" r="5.5" fill="#FFFFFF" fill-opacity="0.75"/>
+  </g>
+</svg>
