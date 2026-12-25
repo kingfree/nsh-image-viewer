@@ -61,7 +61,7 @@
 
 说明：SMB 回环延迟极低，无法体现广域网/高延迟 NAS 的差异；在真实千兆/高 RTT NAS 上，
 4 MiB 顺序预读、`LARGE_FETCH` 目录枚举、EXIF 预览与缩略图磁盘缓存的相对收益会更大。
-基准脚本：`scripts/compare-runtime.ps1`、`scripts/bench-nas.ps1`（见仓库脚本）。
+基准脚本：`scripts/compare-runtime.ps1`、`scripts/bench-startup.ps1`（见仓库脚本）。
 
 ## 4. 后续可选项（按收益排序）
 

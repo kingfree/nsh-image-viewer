@@ -98,35 +98,35 @@ What NSH does for a Rust-root app:
   `singleInstance`).
 - Compiles `.nsh\out\nsh-image-viewer.iss` with Inno Setup 6 when `ISCC.exe` is found.
 
-### Measured build times and outputs (4.0.0, build 1, 2026-12-25)
+### Measured build times and outputs (4.1.0, build 1, 2026-12-25)
 
-| Step | Cold worktree (final 4.0.0 build) | Warm rebuild |
-|---|---|---|
-| Rust description crate (`nsh` skips the runner build, `describe` profile) | 2m 16s | — |
-| Windows runner (`runner` profile, fat LTO, 1 CGU) | 24m 31s | cached when nothing changed |
-| Package directory + zip + updater archive | 2.4 s | 2.4 s |
-| Inno Setup installer (`ISCC.exe`) | 59.7 s | ~20 s |
-| **`nsh package --target windows` total** | **~27m** | — |
-| Signing manifest (`nsh update-manifest`) | <1 s | <1 s |
+| Step | Final 4.1.0 build |
+|---|---:|
+| Rust description crate (`nsh` skips the runner build, `describe` profile) | 1m 32s |
+| Windows runner (`runner` profile, fat LTO, 1 CGU) | 18m 27s |
+| Package directory + zip + versioned updater archive | 2.5 s |
+| Inno Setup installer (`ISCC.exe`) | 43.3 s |
+| Signed update manifest (`nsh update-manifest`) | <1 s |
 
-Outputs in `.nsh/out/` (all git-ignored), final 4.0.0 build:
+Outputs in `.nsh/out/` (all git-ignored), final 4.1.0 build:
 
 | File | Size (bytes) | Notes |
-|---|---|---|
-| `nsh-image-viewer/` | 84,024,733 | Directory, ready to copy/run |
-| `nsh-image-viewer/nsh-image-viewer.exe` | 61,157,888 | 58.3 MiB; stripped of debuginfo (0 `.debug_*` sections); PE32+ x64 GUI |
+|---|---:|---|
+| `nsh-image-viewer/` | 84,437,917 | Directory, ready to copy/run |
+| `nsh-image-viewer/nsh-image-viewer.exe` | 61,571,072 | 58.7 MiB; stripped of debuginfo (0 `.debug_*` sections); PE32+ x64 GUI |
 | `nsh-image-viewer/dxcompiler.dll` | 22,462,304 | Bundled by NSH (wgpu DX12 compiler) + 3 license files |
-| `nsh-image-viewer/nsh/icon.ico` | 145,269 | Multi-size gradient icon (also embedded in the exe) |
-| `nsh-image-viewer/nsh/assets/nsh-updater.json` | — | Updater feed config (github `kingfree/nsh-image-viewer`, version 4.0.0, public key) |
-| `nsh-image-viewer/nsh/app.json` | — | {"name":"nsh-image-viewer","id":"com.nshimageviewer.app","version":"4.0.0",...,"singleInstance":true} |
-| `nsh-image-viewer/vcomp140.dll` | 193,152 | Added by the release script (MSVC OpenMP runtime); absent from plain `nsh package` |
-| `nsh-image-viewer.zip` | 32,081,257 | 30.6 MiB; top-level `nsh-image-viewer/` folder; sha256 `c78588c0…` |
-| `nsh-image-viewer-4.0.0-windows-x86_64.zip` | 32,081,257 | Updater archive rebuilt by the script from the fixed-up staging dir; sha256 `f1da25b6…` |
-| `latest.json` / `latest.json.sig` | 3,112 / 89 | Signed update manifest |
-| `nsh-image-viewer-setup.exe` | 23,936,730 | 22.8 MiB; per-user Inno Setup installer, includes `vcomp140.dll`; sha256 `8073ecd9…` |
+| `nsh-image-viewer/nsh/icon.ico` | 103,046 | Multi-size gradient icon (also embedded in the exe) |
+| `nsh-image-viewer/nsh/assets/nsh-updater.json` | 181 | Updater feed config (github `kingfree/nsh-image-viewer`, version 4.1.0, public key) |
+| `nsh-image-viewer/nsh/app.json` | 234 | version 4.1.0, singleInstance true |
+| `nsh-image-viewer/vcomp140.dll` | 193,152 | Added by the release script (MSVC OpenMP runtime) |
+| `nsh-image-viewer.zip` | 32,257,430 | 30.8 MiB; portable archive; sha256 `D78F8F71…` |
+| `nsh-image-viewer-4.1.0-windows-x86_64.zip` | 32,257,430 | Updater archive rebuilt by the script from the fixed-up staging dir; sha256 `70C23372…` |
+| `latest.json` / `latest.json.sig` | 7,720 / 89 | Signed update manifest |
+| `nsh-image-viewer-setup.exe` | 24,020,038 | 22.9 MiB; per-user Inno Setup installer with localized shortcuts; sha256 `DC154191…` |
 
 See [`docs/OPTIMIZATION.md`](OPTIMIZATION.md) for the size/startup/memory comparison against
-upstream v3.1.7, the stripping check and the list of port improvements.
+upstream v3.1.7 and [`docs/RESEARCH-NAS-LOADING.md`](RESEARCH-NAS-LOADING.md) for the open-source
+viewer research, NAS optimizations and real NAS measurements.
 
 ## What is in the package / self-containedness
 

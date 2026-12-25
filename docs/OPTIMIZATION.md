@@ -1,4 +1,4 @@
-# Optimization notes — upstream v3.1.7 vs nsh-image-viewer v4.0.0
+# Optimization notes — upstream v3.1.7 vs nsh-image-viewer v4.1.0
 
 Measured on 2026-12-25 on the same Windows x64 machine (DX12 GPU), from the final
 release artifacts in `.nsh/out` and the upstream v3.1.7 release archive
@@ -7,11 +7,15 @@ measurements and will drift with hardware, GPU drivers and cold/warm file cache.
 
 ## Size
 
-| Artifact | Upstream v3.1.7 | nsh-image-viewer v4.0.0 | Delta |
+> v4.1.0 adds lazy GPU pipeline compilation and NAS/remote loading optimizations; see
+> [`docs/RESEARCH-NAS-LOADING.md`](RESEARCH-NAS-LOADING.md) for the research, the changes and real NAS
+> measurements. The cold-start and memory tables below were measured for v4.0.0/v4.0.1.
+
+| Artifact | Upstream v3.1.7 | nsh-image-viewer v4.1.0 | Delta |
 |---|---:|---:|---:|
-| Main executable | 45,997,568 B (43.9 MiB) | 61,157,888 B (58.3 MiB) | +33% |
-| Portable archive | 17,955,374 B (17.1 MiB) | 32,081,257 B (30.6 MiB) | +79% |
-| Installer | — (zip only) | 23,936,730 B (22.8 MiB) | new |
+| Main executable | 45,997,568 B (43.9 MiB) | 61,571,072 B (58.7 MiB) | +34% |
+| Portable archive | 17,955,374 B (17.1 MiB) | 32,257,430 B (30.8 MiB) | +80% |
+| Installer | — (zip only) | 24,020,038 B (22.9 MiB) | new |
 | Extra runtime in the package | `vcomp140.dll` (193,152 B) | `dxcompiler.dll` (22,462,304 B) + `vcomp140.dll` | +22.5 MB |
 
 The port's archive is larger mainly because the NSH runtime and `dxcompiler.dll`
