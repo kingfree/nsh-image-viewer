@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The settings panel shell: a compact floating modal panel matching
-//! upstream's F1 panel (580 pt wide, title bar with a close button, a 132 pt
-//! vertical tab sidebar and a scrollable content column), plus the compact
-//! setting row and section helpers the 10 settings pages are built from.
+//! The settings panel shell: a floating modal panel (roomy 820 pt wide so
+//! setting rows and every hotkey row — label, chord badges, buttons — fit on
+//! one line; title bar with a close button, a 150 pt vertical tab sidebar and
+//! a scrollable content column), plus the compact setting row and section
+//! helpers the 10 settings pages are built from.
 //!
 //! Mount it inside when(open, ..) like nsh_base::dialog; leaving it out (or
 //! Escape / backdrop press / the close button calling on_close) closes it.
@@ -19,12 +20,13 @@ use crate::tabs::vertical_tabs;
 use crate::text;
 use crate::theme::tokens;
 
-/// Default panel width in points (upstream SETTINGS_WINDOW_DEFAULT_WIDTH).
-pub const SETTINGS_WIDTH: f32 = 580.0;
-/// Default panel height in points (fits the nine settings tabs).
-pub const SETTINGS_HEIGHT: f32 = 460.0;
-/// Width of the tab sidebar in points (upstream SETTINGS_TAB_SIDEBAR_WIDTH).
-pub const SETTINGS_SIDEBAR_WIDTH: f32 = 132.0;
+/// Default panel width in points. Wider than upstream's 580 pt so the hotkey
+/// rows (label + chord badges + buttons) and the settings rows stay on one line.
+pub const SETTINGS_WIDTH: f32 = 820.0;
+/// Default panel height in points (fits the ten settings tabs with room to breathe).
+pub const SETTINGS_HEIGHT: f32 = 540.0;
+/// Width of the tab sidebar in points.
+pub const SETTINGS_SIDEBAR_WIDTH: f32 = 150.0;
 
 /// The settings panel: title bar, vertical tab list, scrollable content.
 /// tabs are (id, label) pairs; selected is the current tab id; content is

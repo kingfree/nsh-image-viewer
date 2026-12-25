@@ -202,13 +202,14 @@ fn hotkey_row(state: AppState, desc: &'static ActionDescriptor) -> impl IntoElem
     let s_set_press = state.clone();
     let s_reset = state.clone();
 
+    // One row per action, never wrapped: the label takes the remaining width
+    // (single line, truncated), the chord badges sit in a fixed column, then
+    // the Set key button and reset icon.
     view()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .gap_x(px(8.0))
-        .gap_y(px(4.0))
-        .min_h(px(32.0))
+        .min_h(px(34.0))
         .py_1()
         .px_1()
         .border_b_1()
@@ -216,41 +217,40 @@ fn hotkey_row(state: AppState, desc: &'static ActionDescriptor) -> impl IntoElem
         .child(
             label(move || tr(&s_label.locale, &action_label_key(id_str)))
                 .text_sm()
-                .flex_1()
-                .min_w(px(130.0)),
+                .flex_shrink_0()
+                .style_with(move |s| {
+                    s.w(px(170.0 * font_scale().clamp(1.0, 1.3)))
+                })
+                .number_of_lines(1)
+                .truncate(),
         )
         .child(
             view()
                 .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
                 .items_center()
+                .justify_end()
                 .gap_1()
                 .flex_wrap()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(each(
-                            move || keys_for(&s_keys.hotkey_draft.get(), id_str),
-                            |k| k.clone(),
-                            |k, _| {
-                                view().child(badge(
-                                    move || k.get(),
-                                    BadgeVariant::Neutral,
-                                    BadgeSize::Small,
-                                ))
-                            },
+                .child(each(
+                    move || keys_for(&s_keys.hotkey_draft.get(), id_str),
+                    |k| k.clone(),
+                    |k, _| {
+                        view().child(badge(
+                            move || k.get(),
+                            BadgeVariant::Neutral,
+                            BadgeSize::Small,
                         ))
-                        .child(when(
-                            move || keys_for(&s_keys_cond.hotkey_draft.get(), id_str).is_empty(),
-                            move || {
-                                let s = s_keys_cond.clone();
-                                caption(move || tr(&s.locale, "hotkeys.no_keys"))
-                            },
-                        )),
-                )
-
+                    },
+                ))
+                .child(when(
+                    move || keys_for(&s_keys_cond.hotkey_draft.get(), id_str).is_empty(),
+                    move || {
+                        let s = s_keys_cond.clone();
+                        caption(move || tr(&s.locale, "hotkeys.no_keys"))
+                    },
+                )),
         )
         .child(
             button(

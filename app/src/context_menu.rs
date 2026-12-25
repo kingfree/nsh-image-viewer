@@ -455,6 +455,30 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
                 .checked(state.osd_visible.get_untracked())
                 .on_select(move || s.dispatch(AppAction::ToggleOSD))
         }
+        "toggle_directory_tree_nav" => {
+            let s = state.clone();
+            plain
+                .checked(state.tree_open.get_untracked())
+                .on_select(move || s.dispatch(AppAction::ToggleDirectoryTreeNav))
+        }
+        "toggle_slideshow" => {
+            let s = state.clone();
+            plain
+                .checked(state.slideshow_running.get_untracked())
+                .on_select(move || s.dispatch(AppAction::ToggleAutoSwitch))
+        }
+        "music_prev" => {
+            let s = state.clone();
+            plain.on_select(move || s.dispatch(AppAction::MusicPrev))
+        }
+        "music_play_pause" => {
+            let s = state.clone();
+            plain.on_select(move || s.dispatch(AppAction::MusicPlayPause))
+        }
+        "music_next" => {
+            let s = state.clone();
+            plain.on_select(move || s.dispatch(AppAction::MusicNext))
+        }
         _ => {
             let app_action = desc
                 .and_then(|d| d.hotkey_action)
@@ -463,15 +487,29 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
             plain.on_select(move || s.dispatch(app_action))
         }
     };
-    let item = if builtin_requires_image(id) && !has_image {
+    let no_fullscreen = id == "exit_fullscreen" && !state.fullscreen.get_untracked();
+    let item = if (builtin_requires_image(id) && !has_image) || no_fullscreen {
         item.disabled(true)
     } else {
         item
     };
-    Some(if action_id.is_empty() {
-        item
+    // Hotkey-model actions show the user's current chord; shell shortcuts
+    // outside the model (background music) show their fixed default chord.
+    let shortcut = if action_id.is_empty() {
+        match id {
+            "music_prev" => crate::keys::default_menu_shortcut_for(AppAction::MusicPrev),
+            "music_play_pause" => {
+                crate::keys::default_menu_shortcut_for(AppAction::MusicPlayPause)
+            }
+            "music_next" => crate::keys::default_menu_shortcut_for(AppAction::MusicNext),
+            _ => None,
+        }
     } else {
-        shortcut_builder(state, item, action_id)
+        state.hotkey_shortcut_for(action_id)
+    };
+    Some(match shortcut {
+        Some(keys) => item.shortcut(&keys),
+        None => item,
     })
 }
 
@@ -482,7 +520,11 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
 pub fn builtin_requires_image(id: &str) -> bool {
     matches!(
         id,
-        "copy_path"
+        "prev_image"
+            | "next_image"
+            | "first_image"
+            | "last_image"
+            | "copy_path"
             | "copy_file"
             | "copy_to"
             | "cut_to"
@@ -502,6 +544,8 @@ pub fn builtin_requires_image(id: &str) -> bool {
             | "print_current"
             | "print_visible"
             | "set_wallpaper"
+            | "toggle_slideshow"
+            | "select_pixel_region"
     )
 }
 

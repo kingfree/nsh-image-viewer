@@ -67,12 +67,98 @@ mod tests {
             );
         }
 
-        assert!(
-            builtin_descriptors()
+        // Every hotkey-launchable action is reachable from the right-click menu
+        // (including navigation and slideshow controls), enabled out of the box.
+        for desc in builtin_descriptors() {
+            let entry = cfg
+                .items
                 .iter()
-                .all(|desc| desc.hotkey_action != Some(HotkeyActionId::NextImage)),
-            "navigation hotkeys must not be context-menu candidates"
-        );
+                .find(|item| item.builtin_id.as_deref() == Some(desc.id))
+                .unwrap_or_else(|| panic!("default config lacks {}", desc.id));
+            assert!(entry.enabled, "{} should be enabled by default", desc.id);
+            assert_eq!(entry.enabled, desc.default_enabled, "{}", desc.id);
+        }
+    }
+
+    #[test]
+    fn default_layout_groups_cover_every_builtin_once_in_logical_order() {
+        use crate::context_menu::model::CONTEXT_MENU_DEFAULT_GROUPS;
+        let grouped: Vec<&str> = CONTEXT_MENU_DEFAULT_GROUPS
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .collect();
+        let mut sorted_grouped = grouped.clone();
+        sorted_grouped.sort_unstable();
+        sorted_grouped.dedup();
+        assert_eq!(sorted_grouped.len(), grouped.len(), "duplicate id in groups");
+        let mut descriptor_ids: Vec<&str> =
+            builtin_descriptors().iter().map(|d| d.id).collect();
+        descriptor_ids.sort_unstable();
+        assert_eq!(sorted_grouped, descriptor_ids);
+
+        let cfg = default_context_menu_config_file();
+        let ordered_ids: Vec<&str> = cfg
+            .items
+            .iter()
+            .filter(|item| item.kind == ContextMenuItemKind::Builtin)
+            .filter_map(|item| item.builtin_id.as_deref())
+            .collect();
+        assert_eq!(ordered_ids, grouped);
+
+        let separators = cfg
+            .items
+            .iter()
+            .filter(|item| item.kind == ContextMenuItemKind::Separator)
+            .count();
+        assert_eq!(separators + 1, CONTEXT_MENU_DEFAULT_GROUPS.len());
+    }
+
+    #[test]
+    fn migration_from_v1_rebuilds_logical_order_and_keeps_custom_entries() {
+        use crate::context_menu::model::{CommandTemplate, ContextMenuCommand};
+        let mut items = vec![
+            ContextMenuEntry::builtin("copy_path", false),
+            ContextMenuEntry::builtin("rotate_ccw", true),
+        ];
+        items.push(ContextMenuEntry {
+            kind: ContextMenuItemKind::Custom,
+            enabled: true,
+            builtin_id: None,
+            label: "Open in Editor".to_string(),
+            command: Some(ContextMenuCommand::CommandLine {
+                template: CommandTemplate::new("\"C:/Tools/Edit.exe\" \"%1\"".to_string()),
+            }),
+        });
+        let cfg = ContextMenuConfigFile { version: 1, items };
+        let validated = validate_context_menu_config(&cfg).config;
+        assert_eq!(cfg.version, 1);
+        assert_eq!(validated.version, 2);
+        let defaults = default_context_menu_config_file();
+        let default_builtins: Vec<_> = defaults
+            .items
+            .iter()
+            .filter(|item| item.kind == ContextMenuItemKind::Builtin)
+            .filter_map(|item| item.builtin_id.clone())
+            .collect();
+        let builtins: Vec<_> = validated
+            .items
+            .iter()
+            .filter(|item| item.kind == ContextMenuItemKind::Builtin)
+            .filter_map(|item| item.builtin_id.clone())
+            .collect();
+        assert_eq!(builtins, default_builtins);
+        let custom = validated
+            .items
+            .iter()
+            .find(|item| item.kind == ContextMenuItemKind::Custom)
+            .expect("custom entry survives migration");
+        assert_eq!(custom.label, "Open in Editor");
+        // The migrated layout enables the new default entries (all enabled).
+        assert!(validated
+            .items
+            .iter()
+            .filter(|item| item.kind == ContextMenuItemKind::Builtin)
+            .all(|item| item.enabled));
     }
 
     #[test]
@@ -137,54 +223,33 @@ mod tests {
     }
 
     #[test]
-    fn validation_upgrade_inherits_enabled_status() {
-        // Test when copy_path is disabled
+    fn current_version_config_keeps_order_and_disabled_flags() {
         let cfg = ContextMenuConfigFile {
-            version: 1,
+            version: 2,
             items: vec![
+                ContextMenuEntry::builtin("rotate_cw", true),
                 ContextMenuEntry::builtin("copy_path", false),
-                ContextMenuEntry::builtin("delete", true), // prevent fallback to defaults
             ],
         };
         let validated = validate_context_menu_config(&cfg);
-        let copy_to = validated
+        let first = validated
             .config
             .items
             .iter()
-            .find(|item| item.builtin_id.as_deref() == Some("copy_to"))
+            .find(|item| item.builtin_id.as_deref() == Some("rotate_cw"))
             .unwrap();
-        let cut_to = validated
+        let second = validated
             .config
             .items
             .iter()
-            .find(|item| item.builtin_id.as_deref() == Some("cut_to"))
+            .find(|item| item.builtin_id.as_deref() == Some("copy_path"))
             .unwrap();
-        assert!(!copy_to.enabled);
-        assert!(!cut_to.enabled);
-
-        // Test when copy_path is enabled
-        let cfg = ContextMenuConfigFile {
-            version: 1,
-            items: vec![
-                ContextMenuEntry::builtin("copy_path", true),
-                ContextMenuEntry::builtin("delete", true),
-            ],
-        };
-        let validated = validate_context_menu_config(&cfg);
-        let copy_to = validated
-            .config
-            .items
-            .iter()
-            .find(|item| item.builtin_id.as_deref() == Some("copy_to"))
-            .unwrap();
-        let cut_to = validated
-            .config
-            .items
-            .iter()
-            .find(|item| item.builtin_id.as_deref() == Some("cut_to"))
-            .unwrap();
-        assert!(copy_to.enabled);
-        assert!(cut_to.enabled);
+        assert!(first.enabled);
+        assert!(!second.enabled);
+        // Saved order is preserved; missing built-ins are appended after it.
+        assert_eq!(validated.config.items[0].builtin_id.as_deref(), Some("rotate_cw"));
+        assert_eq!(validated.config.items[1].builtin_id.as_deref(), Some("copy_path"));
+        assert!(validated.config.items.len() > 2);
     }
 
     #[test]

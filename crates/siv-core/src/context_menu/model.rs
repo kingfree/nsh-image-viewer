@@ -19,12 +19,15 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const CONTEXT_MENU_FILE_NAME: &str = "siv_context_menu.yaml";
-pub const CONTEXT_MENU_FILE_VERSION: u32 = 1;
+pub const CONTEXT_MENU_FILE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinActionSource {
     ExistingContextMenuOnly,
     HotkeyAction(HotkeyActionId),
+    /// Keyboard shortcut implemented by the app shell outside the persisted
+    /// hotkey model (background music transport), named by its app action.
+    ShellShortcut(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,177 +41,148 @@ pub struct ContextMenuBuiltinDescriptor {
     pub default_enabled: bool,
 }
 
+const fn existing_builtin(
+    id: &'static str,
+    label_key: &'static str,
+) -> ContextMenuBuiltinDescriptor {
+    ContextMenuBuiltinDescriptor {
+        id,
+        label_key,
+        source: BuiltinActionSource::ExistingContextMenuOnly,
+        hotkey_action: None,
+        default_enabled: true,
+    }
+}
+
+const fn hotkey_builtin(
+    id: &'static str,
+    label_key: &'static str,
+    action: HotkeyActionId,
+) -> ContextMenuBuiltinDescriptor {
+    ContextMenuBuiltinDescriptor {
+        id,
+        label_key,
+        source: BuiltinActionSource::HotkeyAction(action),
+        hotkey_action: Some(action),
+        default_enabled: true,
+    }
+}
+
+const fn shell_builtin(
+    id: &'static str,
+    label_key: &'static str,
+    action: &'static str,
+) -> ContextMenuBuiltinDescriptor {
+    ContextMenuBuiltinDescriptor {
+        id,
+        label_key,
+        source: BuiltinActionSource::ShellShortcut(action),
+        hotkey_action: None,
+        default_enabled: true,
+    }
+}
+
+/// Default menu layout, in logical groups (browse -> view -> file -> tools ->
+/// background music -> app). Every keyboard-launchable action is present and
+/// enabled out of the box so the mouse can reach it; separators sit between
+/// groups. The Context Menu settings tab can still hide or reorder entries.
+pub const CONTEXT_MENU_DEFAULT_GROUPS: &[&[&str]] = &[
+    // Browse / navigation.
+    &[
+        "prev_image",
+        "next_image",
+        "first_image",
+        "last_image",
+        "goto_image",
+    ],
+    // View / zoom / transform / display.
+    &[
+        "zoom_in",
+        "zoom_out",
+        "zoom_reset",
+        "toggle_scale_mode",
+        "rotate_ccw",
+        "rotate_cw",
+        "hdr_exposure_down",
+        "hdr_exposure_up",
+        "toggle_osd",
+        "toggle_fullscreen",
+        "exit_fullscreen",
+    ],
+    // File / clipboard / print / metadata.
+    &[
+        "copy_path",
+        "copy_file",
+        "copy_to",
+        "cut_to",
+        "delete_to_recycle_bin",
+        "permanent_delete",
+        "print_current",
+        "print_visible",
+        "set_wallpaper",
+        "view_exif",
+        "view_xmp",
+    ],
+    // Tools: folder, tree, refresh, slideshow, pixel region, tray.
+    &[
+        "pick_directory",
+        "toggle_directory_tree_nav",
+        "refresh_file_list",
+        "toggle_slideshow",
+        "select_pixel_region",
+        "toggle_tray",
+    ],
+    // Background music transport (app-level shortcuts outside the hotkey model).
+    &["music_prev", "music_play_pause", "music_next"],
+    // App.
+    &["open_settings"],
+];
+
+/// Every built-in entry, in the default logical order.
 pub const CONTEXT_MENU_BUILTINS: &[ContextMenuBuiltinDescriptor] = &[
-    ContextMenuBuiltinDescriptor {
-        id: "copy_path",
-        label_key: "ctx.copy_path",
-        source: BuiltinActionSource::ExistingContextMenuOnly,
-        hotkey_action: None,
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "copy_file",
-        label_key: "ctx.copy_file",
-        source: BuiltinActionSource::ExistingContextMenuOnly,
-        hotkey_action: None,
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "copy_to",
-        label_key: "ctx.copy_to",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::CopyTo),
-        hotkey_action: Some(HotkeyActionId::CopyTo),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "cut_to",
-        label_key: "ctx.cut_to",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::CutTo),
-        hotkey_action: Some(HotkeyActionId::CutTo),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "view_exif",
-        label_key: "ctx.view_exif",
-        source: BuiltinActionSource::ExistingContextMenuOnly,
-        hotkey_action: None,
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "view_xmp",
-        label_key: "ctx.view_xmp",
-        source: BuiltinActionSource::ExistingContextMenuOnly,
-        hotkey_action: None,
-        default_enabled: true,
-    },
-    // nsh-image-viewer: the functions of the former bottom-right quick guide live in the
-    // context menu by default (goto, settings, zoom in/out/reset, fit/original toggle).
-    ContextMenuBuiltinDescriptor {
-        id: "goto_image",
-        label_key: "hotkeys.action.toggle_goto",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleGoto),
-        hotkey_action: Some(HotkeyActionId::ToggleGoto),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "open_settings",
-        label_key: "hotkeys.action.toggle_settings",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleSettings),
-        hotkey_action: Some(HotkeyActionId::ToggleSettings),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "zoom_in",
-        label_key: "hotkeys.action.zoom_in",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ZoomIn),
-        hotkey_action: Some(HotkeyActionId::ZoomIn),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "zoom_out",
-        label_key: "hotkeys.action.zoom_out",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ZoomOut),
-        hotkey_action: Some(HotkeyActionId::ZoomOut),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "zoom_reset",
-        label_key: "hotkeys.action.zoom_reset",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ZoomReset),
-        hotkey_action: Some(HotkeyActionId::ZoomReset),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "toggle_scale_mode",
-        label_key: "hotkeys.action.toggle_scale_mode",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleScaleMode),
-        hotkey_action: Some(HotkeyActionId::ToggleScaleMode),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "toggle_osd",
-        label_key: "hotkeys.action.toggle_osd",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleOsd),
-        hotkey_action: Some(HotkeyActionId::ToggleOsd),
-        default_enabled: false,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "rotate_ccw",
-        label_key: "ctx.rotate_ccw",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::RotateCcw),
-        hotkey_action: Some(HotkeyActionId::RotateCcw),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "rotate_cw",
-        label_key: "ctx.rotate_cw",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::RotateCw),
-        hotkey_action: Some(HotkeyActionId::RotateCw),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "hdr_exposure_up",
-        label_key: "hotkeys.action.hdr_exposure_up",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::HdrExposureUp),
-        hotkey_action: Some(HotkeyActionId::HdrExposureUp),
-        default_enabled: false,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "hdr_exposure_down",
-        label_key: "hotkeys.action.hdr_exposure_down",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::HdrExposureDown),
-        hotkey_action: Some(HotkeyActionId::HdrExposureDown),
-        default_enabled: false,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "delete_to_recycle_bin",
-        label_key: "hotkeys.action.delete_to_recycle_bin",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::DeleteToRecycleBin),
-        hotkey_action: Some(HotkeyActionId::DeleteToRecycleBin),
-        default_enabled: false,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "permanent_delete",
-        label_key: "hotkeys.action.permanent_delete",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::PermanentDelete),
-        hotkey_action: Some(HotkeyActionId::PermanentDelete),
-        default_enabled: false,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "print_current",
-        label_key: "ctx.print_full",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::PrintCurrent),
-        hotkey_action: Some(HotkeyActionId::PrintCurrent),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "print_visible",
-        label_key: "ctx.print_visible",
-        source: BuiltinActionSource::ExistingContextMenuOnly,
-        hotkey_action: None,
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "set_wallpaper",
-        label_key: "ctx.set_wallpaper",
-        source: BuiltinActionSource::ExistingContextMenuOnly,
-        hotkey_action: None,
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "toggle_fullscreen",
-        label_key: "hotkeys.action.toggle_fullscreen",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleFullscreen),
-        hotkey_action: Some(HotkeyActionId::ToggleFullscreen),
-        default_enabled: true,
-    },
-    ContextMenuBuiltinDescriptor {
-        id: "exit_fullscreen",
-        label_key: "hotkeys.action.exit_fullscreen",
-        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ExitFullscreen),
-        hotkey_action: Some(HotkeyActionId::ExitFullscreen),
-        default_enabled: false,
-    },
+    // Browse / navigation.
+    hotkey_builtin("prev_image", "hotkeys.action.prev_image", HotkeyActionId::PrevImage),
+    hotkey_builtin("next_image", "hotkeys.action.next_image", HotkeyActionId::NextImage),
+    hotkey_builtin("first_image", "hotkeys.action.first_image", HotkeyActionId::FirstImage),
+    hotkey_builtin("last_image", "hotkeys.action.last_image", HotkeyActionId::LastImage),
+    hotkey_builtin("goto_image", "ctx.goto_image", HotkeyActionId::ToggleGoto),
+    // View / zoom / transform / display.
+    hotkey_builtin("zoom_in", "hotkeys.action.zoom_in", HotkeyActionId::ZoomIn),
+    hotkey_builtin("zoom_out", "hotkeys.action.zoom_out", HotkeyActionId::ZoomOut),
+    hotkey_builtin("zoom_reset", "hotkeys.action.zoom_reset", HotkeyActionId::ZoomReset),
+    hotkey_builtin("toggle_scale_mode", "hotkeys.action.toggle_scale_mode", HotkeyActionId::ToggleScaleMode),
+    hotkey_builtin("rotate_ccw", "ctx.rotate_ccw", HotkeyActionId::RotateCcw),
+    hotkey_builtin("rotate_cw", "ctx.rotate_cw", HotkeyActionId::RotateCw),
+    hotkey_builtin("hdr_exposure_down", "hotkeys.action.hdr_exposure_down", HotkeyActionId::HdrExposureDown),
+    hotkey_builtin("hdr_exposure_up", "hotkeys.action.hdr_exposure_up", HotkeyActionId::HdrExposureUp),
+    hotkey_builtin("toggle_osd", "hotkeys.action.toggle_osd", HotkeyActionId::ToggleOsd),
+    hotkey_builtin("toggle_fullscreen", "hotkeys.action.toggle_fullscreen", HotkeyActionId::ToggleFullscreen),
+    hotkey_builtin("exit_fullscreen", "hotkeys.action.exit_fullscreen", HotkeyActionId::ExitFullscreen),
+    // File / clipboard / print / metadata.
+    existing_builtin("copy_path", "ctx.copy_path"),
+    existing_builtin("copy_file", "ctx.copy_file"),
+    hotkey_builtin("copy_to", "ctx.copy_to", HotkeyActionId::CopyTo),
+    hotkey_builtin("cut_to", "ctx.cut_to", HotkeyActionId::CutTo),
+    hotkey_builtin("delete_to_recycle_bin", "hotkeys.action.delete_to_recycle_bin", HotkeyActionId::DeleteToRecycleBin),
+    hotkey_builtin("permanent_delete", "hotkeys.action.permanent_delete", HotkeyActionId::PermanentDelete),
+    hotkey_builtin("print_current", "ctx.print_full", HotkeyActionId::PrintCurrent),
+    existing_builtin("print_visible", "ctx.print_visible"),
+    existing_builtin("set_wallpaper", "ctx.set_wallpaper"),
+    existing_builtin("view_exif", "ctx.view_exif"),
+    existing_builtin("view_xmp", "ctx.view_xmp"),
+    // Tools: folder, tree, refresh, slideshow, pixel region, tray.
+    hotkey_builtin("pick_directory", "hotkeys.action.pick_directory", HotkeyActionId::PickDirectory),
+    hotkey_builtin("toggle_directory_tree_nav", "hotkeys.action.toggle_directory_tree_nav", HotkeyActionId::ToggleDirectoryTreeNav),
+    hotkey_builtin("refresh_file_list", "hotkeys.action.refresh_file_list", HotkeyActionId::RefreshFileList),
+    hotkey_builtin("toggle_slideshow", "hotkeys.action.toggle_slideshow", HotkeyActionId::ToggleSlideshow),
+    hotkey_builtin("select_pixel_region", "hotkeys.action.select_pixel_region", HotkeyActionId::SelectPixelRegion),
+    hotkey_builtin("toggle_tray", "hotkeys.action.toggle_tray", HotkeyActionId::ToggleTray),
+    // Background music transport.
+    shell_builtin("music_prev", "ctx.music_prev", "MusicPrev"),
+    shell_builtin("music_play_pause", "ctx.music_play_pause", "MusicPlayPause"),
+    shell_builtin("music_next", "ctx.music_next", "MusicNext"),
+    // App.
+    hotkey_builtin("open_settings", "hotkeys.action.toggle_settings", HotkeyActionId::ToggleSettings),
 ];
 
 pub fn builtin_descriptors() -> &'static [ContextMenuBuiltinDescriptor] {
@@ -221,24 +195,15 @@ pub fn builtin_descriptor(id: &str) -> Option<&'static ContextMenuBuiltinDescrip
 
 #[cfg(test)]
 pub fn hotkey_actions_allowed_in_context_menu() -> Vec<HotkeyActionId> {
-    vec![
-        HotkeyActionId::ZoomIn,
-        HotkeyActionId::ZoomOut,
-        HotkeyActionId::ZoomReset,
-        HotkeyActionId::ToggleScaleMode,
-        HotkeyActionId::ToggleOsd,
-        HotkeyActionId::RotateCcw,
-        HotkeyActionId::RotateCw,
-        HotkeyActionId::HdrExposureUp,
-        HotkeyActionId::HdrExposureDown,
-        HotkeyActionId::DeleteToRecycleBin,
-        HotkeyActionId::PermanentDelete,
-        HotkeyActionId::PrintCurrent,
-        HotkeyActionId::ToggleFullscreen,
-        HotkeyActionId::ExitFullscreen,
-        HotkeyActionId::CopyTo,
-        HotkeyActionId::CutTo,
-    ]
+    // Every persisted hotkey action is reachable from the context menu; Quit
+    // is handled separately (always appended at the bottom of the menu).
+    let mut actions: Vec<HotkeyActionId> = crate::hotkeys::model::all_action_descriptors()
+        .iter()
+        .map(|d| d.id)
+        .collect();
+    #[cfg(not(target_os = "windows"))]
+    actions.retain(|id| !matches!(id, HotkeyActionId::Quit));
+    actions
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -383,14 +348,14 @@ impl CommandTemplate {
 
 pub fn default_context_menu_config_file() -> ContextMenuConfigFile {
     let mut items = Vec::new();
-    for desc in CONTEXT_MENU_BUILTINS {
-        if matches!(
-            desc.id,
-            "view_exif" | "rotate_ccw" | "print_current" | "set_wallpaper" | "toggle_fullscreen"
-        ) {
+    for (group_index, group) in CONTEXT_MENU_DEFAULT_GROUPS.iter().enumerate() {
+        if group_index > 0 {
             items.push(ContextMenuEntry::separator());
         }
-        items.push(ContextMenuEntry::builtin(desc.id, desc.default_enabled));
+        for id in *group {
+            let enabled = builtin_descriptor(id).map(|d| d.default_enabled).unwrap_or(true);
+            items.push(ContextMenuEntry::builtin(id, enabled));
+        }
     }
     ContextMenuConfigFile {
         version: CONTEXT_MENU_FILE_VERSION,

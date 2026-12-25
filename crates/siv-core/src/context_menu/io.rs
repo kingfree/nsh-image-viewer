@@ -17,6 +17,7 @@
 use crate::context_menu::model::{
     CONTEXT_MENU_FILE_NAME, ContextMenuConfigFile, default_context_menu_config_file,
 };
+use crate::context_menu::validate::validate_context_menu_config;
 use std::path::PathBuf;
 
 pub fn context_menu_path() -> PathBuf {
@@ -35,7 +36,15 @@ pub fn load_or_init_context_menu_file() -> Result<ContextMenuConfigFile, String>
         return Ok(defaults);
     }
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    serde_yaml::from_str::<ContextMenuConfigFile>(&text).map_err(|e| e.to_string())
+    let loaded =
+        serde_yaml::from_str::<ContextMenuConfigFile>(&text).map_err(|e| e.to_string())?;
+    let validated = validate_context_menu_config(&loaded).config;
+    if validated != loaded {
+        // Migrated to the current layout/version (or repaired): persist the
+        // normalized config so the settings list and the menu stay in sync.
+        let _ = save_context_menu_file(&validated);
+    }
+    Ok(validated)
 }
 
 pub fn save_context_menu_file(config: &ContextMenuConfigFile) -> Result<(), String> {

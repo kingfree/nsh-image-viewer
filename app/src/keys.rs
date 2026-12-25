@@ -612,6 +612,17 @@ pub fn default_action(chord: KeyChord) -> Option<AppAction> {
         .map(|(_, action)| *action)
 }
 
+/// Shortcut column text for an app action's default keyboard chord, used by
+/// context-menu entries for shell shortcuts outside the persisted hotkey model
+/// (background music transport).
+pub fn default_menu_shortcut_for(action: AppAction) -> Option<String> {
+    DEFAULT_BINDINGS
+        .iter()
+        .filter(|(_, bound)| *bound == action)
+        .filter_map(|(chord, _)| core_chord_string(*chord))
+        .find_map(|text| menu_shortcut_text(&text))
+}
+
 // ---------------------------------------------------------------------------
 // Hotkey-config bridge (siv_core::hotkeys <-> the app's key chords/actions)
 // ---------------------------------------------------------------------------

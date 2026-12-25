@@ -25,7 +25,50 @@ pub struct ContextMenuValidationOutput {
     pub config: ContextMenuConfigFile,
 }
 
+/// Validates a loaded/draft context-menu config.
+///
+/// Configs from before v2 (the logical, hotkey-complete default layout) are
+/// migrated to the current default groups and visibility; valid custom
+/// entries from the old file are kept at the end so nothing the user added is
+/// lost. v2+ configs keep their saved order and enabled flags, with any
+/// missing built-ins appended in descriptor order.
 pub fn validate_context_menu_config(config: &ContextMenuConfigFile) -> ContextMenuValidationOutput {
+    if config.version < CONTEXT_MENU_FILE_VERSION {
+        let mut items = crate::context_menu::model::default_context_menu_config_file().items;
+        let mut has_custom = false;
+        for item in &config.items {
+            if item.kind != ContextMenuItemKind::Custom {
+                continue;
+            }
+            let label = item.label.trim();
+            let Some(command) = item.command.as_ref() else {
+                continue;
+            };
+            if label.is_empty() || !command.is_valid() {
+                continue;
+            }
+            if !has_custom {
+                has_custom = true;
+                if !matches!(items.last(), Some(last) if last.kind == ContextMenuItemKind::Separator) {
+                    items.push(ContextMenuEntry::separator());
+                }
+            }
+            items.push(ContextMenuEntry {
+                kind: ContextMenuItemKind::Custom,
+                enabled: item.enabled,
+                builtin_id: None,
+                label: label.to_string(),
+                command: Some(command.clone()),
+            });
+        }
+        return ContextMenuValidationOutput {
+            config: ContextMenuConfigFile {
+                version: CONTEXT_MENU_FILE_VERSION,
+                items,
+            },
+        };
+    }
+
     let mut items = Vec::new();
     let mut seen_builtins = HashSet::new();
 
@@ -42,16 +85,6 @@ pub fn validate_context_menu_config(config: &ContextMenuConfigFile) -> ContextMe
                     continue;
                 }
                 items.push(ContextMenuEntry::builtin(desc.id, item.enabled));
-
-                // Upgrade path: if we encounter copy_file or copy_path, insert copy_to and cut_to immediately after
-                if desc.id == "copy_file" || desc.id == "copy_path" {
-                    if seen_builtins.insert("copy_to") {
-                        items.push(ContextMenuEntry::builtin("copy_to", item.enabled));
-                    }
-                    if seen_builtins.insert("cut_to") {
-                        items.push(ContextMenuEntry::builtin("cut_to", item.enabled));
-                    }
-                }
             }
             ContextMenuItemKind::Separator => items.push(ContextMenuEntry::separator()),
             ContextMenuItemKind::Custom => {
