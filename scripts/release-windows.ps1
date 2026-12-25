@@ -55,10 +55,14 @@ param(
   [switch]$SkipPackage,
   [switch]$SkipInstaller,
   [switch]$SkipZip,
+  [switch]$SkipManifest,
   [string]$OutDir = "",
   [string]$CertSubject = "",
   [string]$PfxPath = "",
-  [string]$TimestampUrl = "http://timestamp.digicert.com"
+  [string]$TimestampUrl = "http://timestamp.digicert.com",
+  [string]$UpdateKey = "",
+  [string]$Tag = "",
+  [string]$NotesFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,7 +71,17 @@ Set-Location -LiteralPath $Root
 
 $Meta = Get-Content -Raw -Encoding UTF8 (Join-Path $Root "nsh.json") | ConvertFrom-Json
 $Name = $Meta.name
+$Version = $Meta.version
 if (-not $OutDir) { $OutDir = Join-Path $Root ".nsh\out" }
+if (-not $Tag) { $Tag = "v$Version" }
+$GhRepo = ""
+if ($Meta.updater -and $Meta.updater.github) { $GhRepo = $Meta.updater.github }
+if (-not $NotesFile) { $NotesFile = Join-Path $Root "RELEASE_NOTES.md" }
+if (-not $UpdateKey) {
+  # The signing key is kept outside the repository (the .pub is in nsh.json).
+  $keyCandidate = Join-Path (Split-Path -Parent $Root) "keys\update.secret"
+  if (Test-Path -LiteralPath $keyCandidate) { $UpdateKey = $keyCandidate }
+}
 
 Write-Host "== nsh-image-viewer Windows release ($Name $($Meta.version) build $($Meta.build))"
 
@@ -80,9 +94,11 @@ $AppDir = Join-Path $OutDir $Name
 $Exe = Join-Path $AppDir "$Name.exe"
 if (-not (Test-Path -LiteralPath $Exe)) { throw "Packaged executable not found: $Exe" }
 
-# A user's settings file must never ship (it is written next to the exe).
-$StaleSettings = Join-Path $AppDir "siv_settings.yaml"
-if (Test-Path -LiteralPath $StaleSettings) { Remove-Item -LiteralPath $StaleSettings -Force }
+# Strip user data, logs, crash reports and updater leftovers written next to the exe
+# (a user's settings/hotkeys/context-menu files must never ship).
+foreach ($pattern in @("siv_settings.yaml", "siv_hotkeys.yaml", "siv_context_menu.yaml", "siv_log.txt", "crash_report.txt", "*.log", ".nsh-updater-*")) {
+  Get-ChildItem -LiteralPath $AppDir -Filter $pattern -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+}
 
 # 1. MSVC OpenMP runtime imported by LibRaw.
 & (Join-Path $PSScriptRoot "ci\copy-vcomp140.ps1") -StagingDir $AppDir -Arch x64
@@ -154,6 +170,35 @@ if (-not $SkipZip) {
     [System.IO.Compression.ZipFile]::CreateFromDirectory($AppDir, $Zip, [System.IO.Compression.CompressionLevel]::Optimal, $true)
   }
   Write-Host "   zip: $Zip"
+  # The archive the in-app updater installs (same staged directory, versioned name).
+  $UpdaterZip = Join-Path $OutDir "$Name-$Version-windows-x86_64.zip"
+  if (Test-Path -LiteralPath $UpdaterZip) { Remove-Item -LiteralPath $UpdaterZip -Force }
+  if (Test-Path -LiteralPath $Tar) {
+    & $Tar -a -c -f $UpdaterZip -C $OutDir $Name
+    if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to create $UpdaterZip (exit $LASTEXITCODE)" }
+  } else {
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($AppDir, $UpdaterZip, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+  }
+  Write-Host "   updater archive: $UpdaterZip"
+}
+
+# 3b. Signed update manifest (latest.json + latest.json.sig) for in-app updates.
+if (-not $SkipManifest) {
+  $UpdaterZip = Join-Path $OutDir "$Name-$Version-windows-x86_64.zip"
+  if (-not $GhRepo) {
+    Write-Warning "update manifest skipped: nsh.json has no updater.github"
+  } elseif (-not $UpdateKey -or -not (Test-Path -LiteralPath $UpdateKey)) {
+    Write-Warning "update manifest skipped: update signing key not found (pass -UpdateKey)"
+  } elseif (-not (Test-Path -LiteralPath $UpdaterZip)) {
+    Write-Warning "update manifest skipped: $UpdaterZip not found (run without -SkipZip)"
+  } elseif (-not (Test-Path -LiteralPath $NotesFile)) {
+    Write-Warning "update manifest skipped: notes file not found: $NotesFile"
+  } else {
+    $BaseUrl = "https://github.com/$GhRepo/releases/download/$Tag"
+    Write-Host "   update manifest: $Name-$Version-windows-x86_64.zip -> $BaseUrl"
+    & nsh update-manifest $UpdaterZip --notes $NotesFile --key $UpdateKey --base-url $BaseUrl --entry $Root -o $OutDir
+    if ($LASTEXITCODE -ne 0) { throw "nsh update-manifest failed with exit code $LASTEXITCODE" }
+  }
 }
 
 # 4. Rebuild the Inno Setup installer from the generated .iss.
@@ -185,7 +230,7 @@ if (-not $SkipInstaller -and (Test-Path -LiteralPath $Iss)) {
 # 5. Summary.
 Write-Host ""
 Write-Host "Release artifacts in ${OutDir}:"
-$targets = @($AppDir, (Join-Path $OutDir "$Name.zip"), $Setup)
+$targets = @($AppDir, (Join-Path $OutDir "$Name.zip"), (Join-Path $OutDir "$Name-$Version-windows-x86_64.zip"), (Join-Path $OutDir "latest.json"), (Join-Path $OutDir "latest.json.sig"), $Setup)
 foreach ($t in $targets) {
   if (Test-Path -LiteralPath $t) {
     $item = Get-Item -LiteralPath $t
