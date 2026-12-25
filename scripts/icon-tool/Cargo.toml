@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Standalone icon generator for nsh-image-viewer (not part of the app workspace).
+# Usage: cargo run --release --manifest-path scripts/icon-tool/Cargo.toml
+[package]
+name = "icon-tool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"
+
+[workspace]
+
+[dependencies]
+resvg = { version = "=0.48.1", default-features = false }
+usvg = { version = "=0.48.1", default-features = false }
+tiny-skia = "=0.12.0"
+png = "=0.18.1"
+jpeg-encoder = "=0.6.1"
