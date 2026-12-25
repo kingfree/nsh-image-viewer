@@ -13,13 +13,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nsh_core::desktop::{WindowAttributes, WindowFrame};
 use nsh_core::element::{NativeEvent, blocking, set_timeout, spawn};
-use nsh_core::geometry::{Bounds, Points};
+use nsh_core::geometry::{Bounds, Points, px};
 use siv_core::settings::Settings;
 use siv_ui::theme::{Accent, ColorStyle, WindowBackdrop};
 use siv_viewer::{
-    CanvasMetrics, ScaleMode as ViewerScaleMode, ViewerCommand, ViewerConfig, ViewerCore,
-    ViewerSnapshot,
+    CanvasMetrics, LoadingStage, ScaleMode as ViewerScaleMode, ViewerCommand, ViewerConfig,
+    ViewerCore, ViewerSnapshot,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -61,10 +62,108 @@ pub struct PersistState {
     last_key: Option<PersistKey>,
 }
 
+/// Whether a renderer `frame_stats` payload reports a finished frame that
+/// drew the current image (full image, preview, or tiles) and is complete
+/// enough to show: no upload still pending, or a downscaled preview drawn
+/// while the full tiles / refinement continue in the background. Cold start
+/// reveals the window on the first such frame.
+fn frame_draws_image(data: &nsh_core::JsonValue, preview_stage: bool) -> bool {
+    let drawn = data.get("drawn").and_then(|v| v.as_bool()).unwrap_or(false);
+    let tiles = ["tiles_drawn", "hdr_tiles_drawn"]
+        .iter()
+        .filter_map(|key| data.get(*key).and_then(|v| v.as_u64()))
+        .sum::<u64>();
+    let pending_uploads = data
+        .get("pending_uploads")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    (drawn || tiles > 0) && (pending_uploads == 0 || (preview_stage && drawn))
+}
+
 impl AppState {
     // ------------------------------------------------------------------
     // Startup / pump loop
     // ------------------------------------------------------------------
+
+    /// Cold-start gate: parks the main window just off-screen (visible to
+    /// NSH, so it paints and the GPU canvas initializes while the launch /
+    /// resume image decodes and uploads) instead of showing it empty. The
+    /// window opens without taking the foreground (`activate: false`), so
+    /// parking does not disturb the app the user is in. `finish_boot` arms
+    /// the gate; `reveal_startup_window` centers the window on the primary
+    /// display once the first image frame is drawn, failed, or there is
+    /// nothing to load. A timeout is the safety net.
+    pub fn park_window_for_startup(&self) {
+        self.startup_reveal_pending.set(true);
+        self.startup_reveal_armed.set(false);
+        self.startup_window_parked.set(true);
+        self.startup_first_frame_drawn.set(false);
+        self.window.set_bounds(WindowFrame {
+            x: Some(px(-32000.0)),
+            y: Some(px(-100.0)),
+            width: None,
+            height: None,
+            animated: None,
+        });
+    }
+
+    /// Moves a parked startup window to the center of the primary display
+    /// (idempotent). Used by `reveal_startup_window` and `show_main_window`.
+    pub(crate) fn bring_parked_window_on_screen(&self) {
+        if !self.startup_window_parked.replace(false) {
+            return;
+        }
+        let primary = nsh_core::element::desktop::displays()
+            .into_iter()
+            .find(|display| display.primary)
+            .map(|display| display.id);
+        self.window.center(primary);
+    }
+
+    /// Shows the main window after the startup gate opened (idempotent): the
+    /// parked window is centered on the primary display, activated and
+    /// focused. By then the render thread has drawn the first image frame
+    /// (preview or full), so the window never appears empty.
+    pub fn reveal_startup_window(&self, reason: &str) {
+        if !self.startup_reveal_pending.replace(false) {
+            return;
+        }
+        log::info!(target: "app.viewer", "startup reveal: {reason}");
+        self.bring_parked_window_on_screen();
+        self.hidden_to_tray.set(false);
+        let mut attrs = WindowAttributes::default();
+        attrs.activate = Some(true);
+        self.window.set(attrs);
+        self.window.show();
+        self.window.focus();
+        self.root_ref.focus();
+    }
+
+    /// Opens the startup gate for outcomes that do not wait for a rendered
+    /// image: the first load failed (show the error), or there is nothing to
+    /// load (empty viewer). A loading image waits for the renderer's
+    /// `frame_stats` with the first drawn frame instead.
+    fn maybe_reveal_startup_window(&self, _when: &str) {
+        if !self.startup_reveal_pending.get() || !self.startup_reveal_armed.get() {
+            return;
+        }
+        let (stage, count, scanning) = {
+            let slot = self.viewer.borrow();
+            let Some(core) = slot.as_ref() else {
+                return;
+            };
+            let snap = core.snapshot();
+            (snap.loading.stage, snap.count, snap.scanning)
+        };
+        let reason = match stage {
+            LoadingStage::Failed => Some("first image failed"),
+            _ if count == 0 && !scanning => Some("nothing to load"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            self.reveal_startup_window(reason);
+        }
+    }
 
     /// Starts the engine-side viewer pump loop and loads `siv_settings.yaml`
     /// on a blocking worker thread; when it arrives, `finish_boot` builds the
@@ -248,6 +347,17 @@ impl AppState {
                 }
             }
         }
+
+        // Startup reveal gate: launch/resume opens are issued. Reveal now if
+        // nothing is loading, else as soon as the first snapshot has pixels.
+        self.startup_reveal_armed.set(true);
+        self.maybe_reveal_startup_window("boot");
+        let state = self.clone();
+        set_timeout(Duration::from_secs(15), move || {
+            if state.startup_reveal_pending.get() {
+                state.reveal_startup_window("timeout (first image still loading)");
+            }
+        });
     }
 
     /// Drains viewer work (non-blocking), mirrors a changed snapshot into the
@@ -276,6 +386,8 @@ impl AppState {
             self.sync_settings_from_core(&settings);
             self.maybe_persist_from_core(&settings);
         }
+        // Show the main window once the startup image is on screen.
+        self.maybe_reveal_startup_window("snapshot");
         // Always re-arm: a timer can fire a hair early without the tick
         // advancing anything, and the next deadline is then the same instant.
         self.schedule_timers();
@@ -491,6 +603,23 @@ impl AppState {
             return;
         }
         let was_renderer_ready = event.name.as_ref() == "renderer_ready";
+        // Cold start: reveal the parked window once a rendered frame actually
+        // drew the first image (full image, preview, or tiles) with no upload
+        // still pending. The render thread has finished that frame; the
+        // window paints it on its next tick, so give it a moment before
+        // centering the window on screen.
+        if event.name.as_ref() == "frame_stats"
+            && self.startup_reveal_pending.get()
+            && self.startup_reveal_armed.get()
+            && !self.startup_first_frame_drawn.get()
+            && frame_draws_image(&event.data, self.stage.get_untracked() == LoadingStage::Preview)
+        {
+            self.startup_first_frame_drawn.set(true);
+            let state = self.clone();
+            set_timeout(Duration::from_millis(40), move || {
+                state.reveal_startup_window("first image frame drawn");
+            });
+        }
         self.send_command(ViewerCommand::RendererEvent {
             name: event.name.to_string(),
             data: event.data.clone(),
@@ -784,5 +913,71 @@ mod tests {
         assert_eq!(stored.as_deref(), Some(Path::new("C:/photos/2.jpg")));
         assert!(!remember_viewed_image(true, None, &mut stored));
         assert_eq!(stored.as_deref(), Some(Path::new("C:/photos/2.jpg")));
+    }
+
+    fn frame_stats(pairs: &[(&str, nsh_core::JsonValue)]) -> nsh_core::JsonValue {
+        nsh_core::JsonValue::Object(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn startup_reveal_waits_for_a_drawn_frame_with_uploads_done() {
+        // Renderer frames before the image is uploaded / drawn: keep waiting.
+        assert!(!frame_draws_image(&nsh_core::JsonValue::Null, false));
+        assert!(!frame_draws_image(
+            &frame_stats(&[
+                ("drawn", false.into()),
+                ("tiles_drawn", 0u64.into()),
+                ("pending_uploads", 0u64.into()),
+            ]),
+            false
+        ));
+        assert!(!frame_draws_image(
+            &frame_stats(&[
+                ("drawn", true.into()),
+                ("pending_uploads", 2u64.into()),
+            ]),
+            false
+        ));
+        // Full image drawn, nothing left to upload.
+        assert!(frame_draws_image(
+            &frame_stats(&[
+                ("drawn", true.into()),
+                ("pending_uploads", 0u64.into()),
+            ]),
+            false
+        ));
+        // A preview drawn while refinement / tile uploads still run may show.
+        assert!(frame_draws_image(
+            &frame_stats(&[
+                ("drawn", true.into()),
+                ("pending_uploads", 4u64.into()),
+            ]),
+            true
+        ));
+        // Tiles alone do not show while uploads are still pending.
+        assert!(!frame_draws_image(
+            &frame_stats(&[
+                ("drawn", false.into()),
+                ("tiles_drawn", 2u64.into()),
+                ("pending_uploads", 5u64.into()),
+            ]),
+            true
+        ));
+        // Tiled image: tiles drawn and uploads finished.
+        assert!(frame_draws_image(
+            &frame_stats(&[
+                ("drawn", false.into()),
+                ("tiles_drawn", 3u64.into()),
+                ("pending_uploads", 0u64.into()),
+            ]),
+            false
+        ));
+        // An empty payload never counts as a drawn image.
+        assert!(!frame_draws_image(&frame_stats(&[]), false));
     }
 }

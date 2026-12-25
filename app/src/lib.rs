@@ -95,6 +95,10 @@ pub fn App() -> impl IntoElement {
     let mut attributes = WindowAttributes::default();
     attributes.min_size = Some(Some(size(px(640.0), px(400.0))));
     attributes.close_on_press = Some(false);
+    // Cold start: the window is shown without taking the foreground while it
+    // is parked off-screen for the first image; `reveal_startup_window`
+    // activates it once the image is on screen.
+    attributes.activate = Some(false);
 
     app_window()
         .id("main")
@@ -131,6 +135,11 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
         saver,
     );
 
+    // Cold start: park the window just off-screen (it renders without taking
+    // the foreground) until the launch/resume image frame has actually been
+    // drawn by the GPU canvas, then center and activate it. No empty canvas
+    // flashes and no background app loses focus while the image loads.
+    state.park_window_for_startup();
     // Startup language (system -> shipped locale) and appearance.
     state.apply_initial_preferences();
     // Focus, window hooks, tray, single-instance / open-files listeners.

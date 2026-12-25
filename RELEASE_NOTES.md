@@ -1,6 +1,7 @@
 # nsh-image-viewer v4.0.1
 
 ## Fixes
+- **Cold start with an image**: opening an image from Explorer or the command line no longer shows an empty window while the picture decodes and uploads to the GPU. The window opens off-screen without taking focus and is centered on the primary display the moment the GPU canvas has drawn the first image frame (a downscaled/embedded preview when the format offers one); empty folders or failed loads reveal the window immediately. No background app loses focus while the image loads.
 - **Crash on opening the right-click menu**: fixed a panic (`MenuItem::shortcut: invalid keystroke "Ctrl+WheelDown"`) when a hotkey bound to the mouse wheel or to a key NSH spells differently was shown in the menu. Wheel/mouse bindings are now skipped and the next keyboard chord of the action is shown (e.g. `+` for zoom); `*`/`?`/`+` are rewritten to valid NSH keystrokes. v4.0.1 is the first public release (it continues the upstream SimpleImageViewer 3.x line): SimpleImageViewer v3.1.7 ported from egui/eframe to **Native Shell (NSH 0.11, Rust mode)** — GPL-3.0-only.
 
 ## Highlights

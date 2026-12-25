@@ -221,6 +221,17 @@ pub struct AppState {
     pub close_to_tray: Signal<bool>,
     /// The main window is hidden to the tray.
     pub hidden_to_tray: Signal<bool>,
+    /// Cold-start reveal gate: the main window opens hidden and is revealed
+    /// once the launch/resume image has pixels (preview or full), failed, or
+    /// there is nothing to load, so it never flashes an empty canvas.
+    /// Cleared by `reveal_startup_window` / `show_main_window` / `hide_to_tray`.
+    pub startup_reveal_pending: Rc<Cell<bool>>,
+    /// The launch/resume opens were issued (armed at the end of `finish_boot`).
+    pub startup_reveal_armed: Rc<Cell<bool>>,
+    /// The window is parked just off-screen while the first image frame renders.
+    pub startup_window_parked: Rc<Cell<bool>>,
+    /// The renderer reported a frame that drew the first image.
+    pub startup_first_frame_drawn: Rc<Cell<bool>>,
     /// Current folder shown in the status bar.
     pub folder: Signal<Option<String>>,
 
@@ -475,6 +486,10 @@ impl AppState {
             scheme: signal(ThemeMode::System),
             close_to_tray: signal(false),
             hidden_to_tray: signal(false),
+            startup_reveal_pending: Rc::new(Cell::new(false)),
+            startup_reveal_armed: Rc::new(Cell::new(false)),
+            startup_window_parked: Rc::new(Cell::new(false)),
+            startup_first_frame_drawn: Rc::new(Cell::new(false)),
             folder: signal(None),
             settings: signal_with(Settings::default(), SignalEquals::Never),
             font_size: signal(siv_core::settings::Settings::default().font_size),
@@ -1113,6 +1128,7 @@ impl AppState {
 
     /// Hides the main window to the tray.
     pub fn hide_to_tray(&self, why: &str) {
+        self.startup_reveal_pending.set(false);
         self.window.hide();
         self.hidden_to_tray.set(true);
         self.note(why);
@@ -1121,6 +1137,8 @@ impl AppState {
     /// Brings the main window back from the tray and gives the root view the
     /// keyboard focus again.
     pub fn show_main_window(&self) {
+        self.startup_reveal_pending.set(false);
+        self.bring_parked_window_on_screen();
         self.window.show();
         self.window.focus();
         self.hidden_to_tray.set(false);

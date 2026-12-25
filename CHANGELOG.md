@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [4.0.1] - 2026-12-25
 
 ### Fixed
+- Cold start with an image showed an empty window for up to a second (decode + GPU canvas initialization + upload). The window now opens parked off-screen, renders without activating, and is centered and focused only after the GPU canvas has drawn the first image frame (or preview); empty folders and failed loads reveal it immediately.
 - Opening the right-click menu could crash the app when a hotkey bound to the mouse wheel (e.g. `Ctrl+WheelDown` for zoom in) or to a key NSH spells differently (`*`, `+`, `?`) was displayed in the shortcut column. Menu items now skip wheel/mouse chords, use the next keyboard binding of the action, and format shortcuts as valid NSH keystrokes.
 
 ## [4.0.0] - 2026-12-25
