@@ -1,0 +1,13 @@
+# nsh-image-viewer — headless file-browser model: path breadcrumbs/autocomplete, navigation
+# history, file kinds/icons, directory listing/sort/filter and the ReadDirectoryChangesW watcher.
+# GPL-3.0-only (see LICENSE). Ported/adapted from VeloFiles (MIT).
+[package]
+name = "siv-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+siv_core = { package = "siv-core", path = "../siv-core" }
+log = "0.4"
