@@ -10,6 +10,7 @@
 
 pub mod appearance;
 pub mod button;
+pub mod choice;
 pub mod dialog;
 pub mod input;
 pub mod list;
@@ -55,6 +56,7 @@ impl ControlSize {
 pub mod prelude {
     pub use crate::ControlSize;
     pub use crate::button::{ButtonVariant, button, button_with_icon, icon_button};
+    pub use crate::choice::{choice_chip, color_dot, font_row, option_card, swatch_chip};
     pub use crate::dialog::{alert_dialog, modal_dialog};
     pub use crate::input::{number_input, text_input, text_input_uncontrolled};
     pub use crate::list::{list_row, list_row_meta, tree_row};
@@ -77,5 +79,5 @@ pub mod prelude {
     };
     pub use crate::theme::{self, Accent, Appearance, ColorStyle, FontSize, Scheme, WindowBackdrop};
     pub use crate::toggle::{checkbox, checkbox_with_indeterminate, switch};
-    pub use nsh_base::SelectItem;
+    pub use nsh_base::{ButtonElement, SelectItem};
 }

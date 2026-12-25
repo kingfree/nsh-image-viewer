@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use nsh_core::element::{NativeEvent, blocking, set_timeout, spawn};
 use nsh_core::geometry::{Bounds, Points};
 use siv_core::settings::Settings;
+use siv_ui::theme::{Accent, ColorStyle, WindowBackdrop};
 use siv_viewer::{
     CanvasMetrics, ScaleMode as ViewerScaleMode, ViewerCommand, ViewerConfig, ViewerCore,
     ViewerSnapshot,
@@ -157,8 +158,17 @@ impl AppState {
         }
         let theme = ThemeMode::from_app_theme(settings.theme);
         self.scheme.set(theme);
-        siv_ui::theme::apply_scheme(theme.to_scheme());
-        self.apply_canvas_background();
+        self.accent.set(Accent::parse(&settings.accent_color));
+        let custom_accent = siv_ui::theme::normalize_hex_color(&settings.custom_accent_color)
+            .unwrap_or_else(|| siv_ui::theme::DEFAULT_CUSTOM_ACCENT_HEX.to_string());
+        self.custom_accent.set(custom_accent.clone());
+        self.custom_accent_draft.set(custom_accent);
+        self.color_style.set(ColorStyle::parse(&settings.color_style));
+        let backdrop = WindowBackdrop::parse(&settings.window_backdrop);
+        self.window_backdrop.set(backdrop);
+        self.apply_window_backdrop(backdrop, false);
+        self.apply_appearance_now();
+        self.load_system_accent();
         self.osd_visible.set(settings.show_osd);
         self.close_to_tray.set(settings.minimize_to_tray_on_close);
         *self.last_image_dir.borrow_mut() = settings.last_image_dir.clone();
@@ -166,6 +176,8 @@ impl AppState {
 
         // Settings document + interface font (siv-ui theme scale/family).
         self.font_size.set(settings.font_size);
+        self.font_size_follow_system
+            .set(settings.font_size_follow_system);
         self.font_family.set(settings.font_family.clone());
         self.font_family_draft.set(if settings.font_family == "System Default" {
             String::new()
@@ -670,6 +682,11 @@ impl AppState {
         settings.audio_device = doc.audio_device;
         settings.font_family = doc.font_family;
         settings.font_size = doc.font_size;
+        settings.font_size_follow_system = doc.font_size_follow_system;
+        settings.accent_color = doc.accent_color;
+        settings.custom_accent_color = doc.custom_accent_color;
+        settings.color_style = doc.color_style;
+        settings.window_backdrop = doc.window_backdrop;
         settings.show_pixel_inspector = doc.show_pixel_inspector;
         settings.hdr_native_surface_enabled = doc.hdr_native_surface_enabled;
         settings.hdr_exposure_ev_native = doc.hdr_exposure_ev_native;

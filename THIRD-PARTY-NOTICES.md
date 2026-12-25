@@ -8,6 +8,7 @@ and bundles or links the following third-party components:
 | Component | Used for | License (upstream) |
 |---|---|---|
 | SimpleImageViewer (z16166) | Ported core: loader, HDR decode/tone-map, PSD/PSB, scanner, settings, audio, hotkeys, prints | GPL-3.0-only |
+| VeloFiles (shixiaozhong, https://github.com/shixiaozhong/VeloFiles) | Appearance settings design and ported palette/typography logic in `siv-ui` and the Appearance tab (themes, accent colors, color styles, window backdrop, font size presets) | MIT |
 | Native Shell (NSH) 0.11 crates, nsh-gpu, nsh-engine | UI runtime, GPU views, platform backend | Apache-2.0 |
 | wgpu 30 / naga / wgpu-core / wgpu-hal | GPU rendering and compute | MIT / Apache-2.0 |
 | libtiff, libwebp, zstd, lzma, lerc, libdeflate, zlib-ng | TIFF / WebP / compression codecs | BSD-style / Zlib / MIT / Apache-2.0 |

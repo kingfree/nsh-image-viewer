@@ -12,12 +12,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
-use nsh_core::desktop::WindowMode;
+use nsh_core::desktop::{WindowAttributes, WindowMode};
 use nsh_core::element::desktop::{WindowRef, popup_menu_at, quit};
 use nsh_core::element::{
     Appearance, ContextMenuEvent, ElementRef, KeyEvent, MouseButton, MouseEvent, Owner,
-    PressEvent, Signal, SignalEquals, WheelEvent, file_dialog, signal, signal_with, spawn,
+    PressEvent, Signal, SignalEquals, WheelEvent, file_dialog, set_timeout, signal, signal_with,
+    spawn,
 };
 use siv_core::context_menu::model::{
     ContextMenuConfigFile, default_context_menu_config_file,
@@ -25,6 +27,7 @@ use siv_core::context_menu::model::{
 use siv_core::hotkeys::model::{HotkeyActionId, HotkeyConfigFile, default_hotkey_config_file};
 use siv_core::settings::Settings;
 use siv_core::theme::AppTheme;
+use siv_ui::theme::{Accent, ColorStyle, FontSize, WindowBackdrop};
 use siv_viewer::{
     CanvasMetrics, HdrInfo, ImageMode, LoadingStage, PsdInfo, RawInfo, ViewerCommand, ViewerCore,
 };
@@ -48,20 +51,22 @@ use crate::osd::{ImageOsdMode, OsdFrame, OsdLines, ScaleMode, format_osd_lines};
 use crate::settings_ui::SettingsTab;
 use crate::viewer::PersistState;
 
-/// The app's theme choice (upstream `theme: dark | light | system`).
+/// The app's theme choice (upstream `theme: dark | light | system`, plus
+/// `dark_gray` ported from VeloFiles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     System,
     Dark,
     Light,
+    DarkGray,
 }
 
 impl ThemeMode {
-    /// The NSH appearance this choice shows.
+    /// The NSH appearance this choice shows (dark gray renders as dark).
     pub fn appearance(self) -> Appearance {
         match self {
             ThemeMode::System => Appearance::System,
-            ThemeMode::Dark => Appearance::Dark,
+            ThemeMode::Dark | ThemeMode::DarkGray => Appearance::Dark,
             ThemeMode::Light => Appearance::Light,
         }
     }
@@ -72,6 +77,7 @@ impl ThemeMode {
             ThemeMode::System => siv_ui::theme::Scheme::System,
             ThemeMode::Dark => siv_ui::theme::Scheme::Dark,
             ThemeMode::Light => siv_ui::theme::Scheme::Light,
+            ThemeMode::DarkGray => siv_ui::theme::Scheme::DarkGray,
         }
     }
 
@@ -81,6 +87,7 @@ impl ThemeMode {
             ThemeMode::System => "theme.system",
             ThemeMode::Dark => "theme.dark",
             ThemeMode::Light => "theme.light",
+            ThemeMode::DarkGray => "theme.dark_gray",
         }
     }
 
@@ -90,6 +97,7 @@ impl ThemeMode {
             AppTheme::Dark => ThemeMode::Dark,
             AppTheme::Light => ThemeMode::Light,
             AppTheme::System => ThemeMode::System,
+            AppTheme::DarkGray => ThemeMode::DarkGray,
         }
     }
 
@@ -99,6 +107,16 @@ impl ThemeMode {
             ThemeMode::Dark => AppTheme::Dark,
             ThemeMode::Light => AppTheme::Light,
             ThemeMode::System => AppTheme::System,
+            ThemeMode::DarkGray => AppTheme::DarkGray,
+        }
+    }
+
+    /// Whether this choice shows the dark palette (for the canvas clear color).
+    pub fn is_dark(self) -> bool {
+        match self {
+            ThemeMode::Dark | ThemeMode::DarkGray => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => nsh_core::element::dark(),
         }
     }
 }
@@ -205,6 +223,32 @@ pub struct AppState {
     /// Interface text size in px (12-32) and font family, mirrored to siv-ui.
     pub font_size: Signal<f32>,
     pub font_family: Signal<String>,
+    // --- Appearance preferences (ported from VeloFiles' appearance settings).
+    /// Follow the OS text scale instead of `font_size`.
+    pub font_size_follow_system: Signal<bool>,
+    /// Accent color source (system / preset / custom).
+    pub accent: Signal<Accent>,
+    /// Applied custom accent (`#rrggbb`).
+    pub custom_accent: Signal<String>,
+    /// Text in the custom hex field (may be invalid while typing).
+    pub custom_accent_draft: Signal<String>,
+    /// Color style (vibrant / ambient / soft / monochrome).
+    pub color_style: Signal<ColorStyle>,
+    /// User-selected window backdrop (Mica / Mica Alt / Acrylic / solid).
+    pub window_backdrop: Signal<WindowBackdrop>,
+    /// Native backdrop currently set on the window (staged transitions).
+    pub native_backdrop: Rc<Cell<WindowBackdrop>>,
+    /// Whether shell surfaces are translucent over the active backdrop.
+    pub surface_translucent: Signal<bool>,
+    /// Windows accent color read from the registry (`#rrggbb`), when known.
+    pub system_accent_hex: Signal<Option<String>>,
+    /// Installed system font families (enumerated on a worker).
+    pub system_fonts: Signal<Vec<String>>,
+    pub system_fonts_loaded: Signal<bool>,
+    pub system_fonts_loading: Signal<bool>,
+    /// Font picker expansion + search text (Font & size section).
+    pub font_picker_open: Signal<bool>,
+    pub font_search: Signal<String>,
     /// Selected settings tab.
     pub settings_tab: Signal<SettingsTab>,
     /// Typed custom font family draft (Font & UI tab).
@@ -387,6 +431,20 @@ impl AppState {
             settings: signal_with(Settings::default(), SignalEquals::Never),
             font_size: signal(siv_core::settings::Settings::default().font_size),
             font_family: signal(siv_core::settings::Settings::default().font_family),
+            font_size_follow_system: signal(false),
+            accent: signal(Accent::System),
+            custom_accent: signal(siv_ui::theme::DEFAULT_CUSTOM_ACCENT_HEX.to_string()),
+            custom_accent_draft: signal(siv_ui::theme::DEFAULT_CUSTOM_ACCENT_HEX.to_string()),
+            color_style: signal(ColorStyle::Vibrant),
+            window_backdrop: signal(WindowBackdrop::None),
+            native_backdrop: Rc::new(Cell::new(WindowBackdrop::None)),
+            surface_translucent: signal(false),
+            system_accent_hex: signal(None),
+            system_fonts: signal(Vec::new()),
+            system_fonts_loaded: signal(false),
+            system_fonts_loading: signal(false),
+            font_picker_open: signal(false),
+            font_search: signal(String::new()),
             settings_tab: signal(SettingsTab::Library),
             font_family_draft: signal(String::new()),
             hotkey_config: signal(default_hotkey_config_file()),
@@ -1040,11 +1098,10 @@ impl AppState {
         self.queue_save_settings();
     }
 
-    /// Switches dark / light / follow-system.
+    /// Switches the theme preference (follow system / light / dark / dark gray).
     pub fn set_scheme(&self, scheme: ThemeMode) {
         self.scheme.set(scheme);
-        siv_ui::theme::apply_scheme(scheme.to_scheme());
-        self.apply_canvas_background();
+        self.apply_appearance_now();
         self.note(format!("Theme → {scheme:?}"));
         self.queue_save_settings();
     }
@@ -1067,9 +1124,220 @@ impl AppState {
     /// Applies the startup appearance (siv-ui dark default) before the saved
     /// settings arrive; `finish_boot` applies the persisted theme and language.
     pub fn apply_initial_preferences(&self) {
-        siv_ui::theme::apply_scheme(self.scheme.get_untracked().to_scheme());
+        self.apply_appearance_now();
     }
 
+    /// The appearance the theme runtime should show now (translucent shell
+    /// surfaces only while a window backdrop is active and revealed).
+    pub fn appearance(&self) -> siv_ui::theme::Appearance {
+        let backdrop = if self.surface_translucent.get() {
+            self.window_backdrop.get()
+        } else {
+            WindowBackdrop::None
+        };
+        siv_ui::theme::Appearance {
+            scheme: self.scheme.get().to_scheme(),
+            accent: self.accent.get(),
+            custom_hex: self.custom_accent.get(),
+            style: self.color_style.get(),
+            backdrop,
+            system_accent_hex: self.system_accent_hex.get(),
+            font_family: crate::settings_ui::appearance::resolve_family(&self.font_family.get()),
+        }
+    }
+
+    /// Builds and installs the appearance tokens now (the signal effects also
+    /// do this on every change; calling it directly keeps handlers immediate).
+    pub fn apply_appearance_now(&self) {
+        siv_ui::theme::apply_appearance(self.appearance());
+        self.apply_canvas_background();
+    }
+
+    /// Selects an accent color source (system / preset / custom); `Custom`
+    /// uses the last valid custom hex.
+    pub fn set_accent(&self, accent: Accent) {
+        self.accent.set(accent);
+        self.update_settings(|d| d.accent_color = accent.as_str().to_string());
+        self.apply_appearance_now();
+        self.note(format!("Accent → {}", accent.as_str()));
+    }
+
+    /// Applies a custom accent hex (`#RGB` / `#RRGGBB`) and selects it;
+    /// invalid text leaves the accent unchanged and returns false.
+    pub fn set_custom_accent(&self, raw: &str) -> bool {
+        let Some(hex) = siv_ui::theme::normalize_hex_color(raw) else {
+            return false;
+        };
+        self.custom_accent.set(hex.clone());
+        self.accent.set(Accent::Custom);
+        self.update_settings(|d| {
+            d.accent_color = Accent::Custom.as_str().to_string();
+            d.custom_accent_color = hex.clone();
+        });
+        self.apply_appearance_now();
+        self.note(format!("Accent → custom {hex}"));
+        true
+    }
+
+    /// Selects the color style (vibrant / ambient / soft / monochrome).
+    pub fn set_color_style(&self, style: ColorStyle) {
+        self.color_style.set(style);
+        self.update_settings(|d| d.color_style = style.as_str().to_string());
+        self.apply_appearance_now();
+        self.note(format!("Color style → {}", style.as_str()));
+    }
+
+    /// Chooses the window material (Mica / Mica Alt / Acrylic / solid). The
+    /// window effect stages the native backdrop and the translucent surfaces.
+    pub fn set_window_backdrop(&self, next: WindowBackdrop) {
+        if self.window_backdrop.get_untracked() == next {
+            return;
+        }
+        self.window_backdrop.set(next);
+        self.update_settings(|d| d.window_backdrop = next.as_str().to_string());
+        self.note(format!("Window backdrop → {}", next.as_str()));
+    }
+
+    fn set_native_backdrop(&self, backdrop: WindowBackdrop) {
+        self.native_backdrop.set(backdrop);
+        let nsh = match backdrop {
+            WindowBackdrop::None => nsh_core::desktop::Backdrop::None,
+            WindowBackdrop::Window => nsh_core::desktop::Backdrop::Window,
+            WindowBackdrop::Sidebar => nsh_core::desktop::Backdrop::Sidebar,
+            WindowBackdrop::Popover => nsh_core::desktop::Backdrop::Popover,
+        };
+        let mut attributes = WindowAttributes::default();
+        attributes.backdrop = Some(nsh);
+        self.window.set(attributes);
+    }
+
+    /// Staged backdrop transition (ported from VeloFiles
+    /// `applyWindowBackdropTransition`): when turning a material on, enable the
+    /// native backdrop behind the still-opaque shell and reveal translucent
+    /// surfaces after a short hold; when turning it off, make the shell opaque
+    /// first and clear the native backdrop once that frame can present.
+    pub fn apply_window_backdrop(&self, next: WindowBackdrop, animate: bool) {
+        let current = self.native_backdrop.get();
+        if current == next {
+            let translucent = next.is_translucent();
+            if self.surface_translucent.get_untracked() != translucent {
+                self.surface_translucent.set(translucent);
+            }
+            return;
+        }
+        if next == WindowBackdrop::None {
+            self.surface_translucent.set(false);
+            if animate {
+                let state = self.clone();
+                set_timeout(Duration::from_millis(70), move || {
+                    if state.window_backdrop.get_untracked() == WindowBackdrop::None {
+                        state.set_native_backdrop(WindowBackdrop::None);
+                    }
+                });
+            } else {
+                self.set_native_backdrop(WindowBackdrop::None);
+            }
+        } else if current == WindowBackdrop::None {
+            self.set_native_backdrop(next);
+            self.surface_translucent.set(false);
+            if animate {
+                let state = self.clone();
+                set_timeout(Duration::from_millis(70), move || {
+                    if state.window_backdrop.get_untracked() != WindowBackdrop::None {
+                        state.surface_translucent.set(true);
+                    }
+                });
+            } else {
+                self.surface_translucent.set(true);
+            }
+        } else {
+            self.set_native_backdrop(next);
+            self.surface_translucent.set(true);
+        }
+    }
+
+    /// Sets the numeric interface text size in points and stops following the
+    /// system text scale.
+    pub fn set_font_size(&self, px: f32) {
+        self.font_size.set(px);
+        self.font_size_follow_system.set(false);
+        self.update_settings(|d| {
+            d.font_size = px;
+            d.font_size_follow_system = false;
+        });
+    }
+
+    /// Follows the OS text scale instead of a numeric interface size.
+    pub fn set_font_size_follow_system(&self) {
+        self.font_size_follow_system.set(true);
+        self.update_settings(|d| d.font_size_follow_system = true);
+    }
+
+    /// Restores the default typography: platform UI font and the 14 px preset.
+    pub fn reset_typography(&self) {
+        let default_family = crate::settings_ui::appearance::SYSTEM_DEFAULT_FAMILY.to_string();
+        self.font_family.set(default_family.clone());
+        self.font_family_draft.set(String::new());
+        self.font_size.set(siv_ui::theme::DEFAULT_FONT_SIZE);
+        self.font_size_follow_system.set(false);
+        self.update_settings(|d| {
+            d.font_family = default_family;
+            d.font_size = siv_ui::theme::DEFAULT_FONT_SIZE;
+            d.font_size_follow_system = false;
+        });
+        self.apply_appearance_now();
+        self.note("Typography reset".to_string());
+    }
+
+    /// Expands / collapses the installed-fonts picker; expanding triggers the
+    /// first enumeration on a worker.
+    pub fn toggle_font_picker(&self) {
+        let next = !self.font_picker_open.get_untracked();
+        self.font_picker_open.set(next);
+        if next {
+            self.load_system_fonts(false);
+        }
+    }
+
+    /// Enumerates installed font families on a blocking worker (cached until
+    /// `force` refreshes the list).
+    pub fn load_system_fonts(&self, force: bool) {
+        if self.system_fonts_loading.get_untracked() {
+            return;
+        }
+        if !force && self.system_fonts_loaded.get_untracked() {
+            return;
+        }
+        self.system_fonts_loading.set(true);
+        let state = self.clone();
+        spawn(async move {
+            let result =
+                nsh_core::element::blocking(crate::system_appearance::enumerate_system_fonts).await;
+            match result {
+                Ok(fonts) => {
+                    state.system_fonts.set(fonts);
+                    state.system_fonts_loaded.set(true);
+                }
+                Err(err) => log::warn!(target: "app.theme", "enumerating system fonts failed: {err}"),
+            }
+            state.system_fonts_loading.set(false);
+        });
+    }
+
+    /// Reads the Windows accent color from the registry on a worker and keeps
+    /// the `system` accent swatch live.
+    pub fn load_system_accent(&self) {
+        let state = self.clone();
+        spawn(async move {
+            let hex = nsh_core::element::blocking(crate::system_appearance::read_system_accent_hex)
+                .await
+                .ok()
+                .flatten();
+            if hex.is_some() {
+                state.system_accent_hex.set(hex);
+            }
+        });
+    }
     /// Pushes the active theme's `canvas` token to the GPU renderer clear
     /// colour. `ViewerCore` always sends the fixed dark background, so the
     /// app re-applies this after the core's own `SetBackground` (at boot, on
@@ -1077,11 +1345,7 @@ impl AppState {
     /// legible in the light palette too.
     pub fn apply_canvas_background(&self) {
         let canvas = siv_ui::theme::tokens().canvas;
-        let dark = match self.scheme.get_untracked() {
-            ThemeMode::Dark => true,
-            ThemeMode::Light => false,
-            ThemeMode::System => nsh_core::element::dark(),
-        };
+        let dark = self.scheme.get_untracked().is_dark();
         let c = if dark { canvas.dark } else { canvas.light };
         let rgb = c.to_rgb();
         self.bridge.set_background([rgb.r, rgb.g, rgb.b, 1.0]);
@@ -1354,7 +1618,7 @@ mod tests {
 
     #[test]
     fn theme_mode_round_trips_app_theme() {
-        for mode in [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light] {
+        for mode in [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light, ThemeMode::DarkGray] {
             assert_eq!(ThemeMode::from_app_theme(mode.to_app_theme()), mode);
         }
         assert_eq!(ThemeMode::from_app_theme(AppTheme::Dark), ThemeMode::Dark);
