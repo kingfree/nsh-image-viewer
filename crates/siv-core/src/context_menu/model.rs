@@ -39,6 +39,14 @@ pub struct ContextMenuBuiltinDescriptor {
 }
 
 pub const CONTEXT_MENU_BUILTINS: &[ContextMenuBuiltinDescriptor] = &[
+    // nsh-image-viewer: toggles the one-line keyboard shortcut guide overlay.
+    ContextMenuBuiltinDescriptor {
+        id: "toggle_keyboard_hint",
+        label_key: "ctx.toggle_keyboard_hint",
+        source: BuiltinActionSource::ExistingContextMenuOnly,
+        hotkey_action: None,
+        default_enabled: true,
+    },
     ContextMenuBuiltinDescriptor {
         id: "copy_path",
         label_key: "ctx.copy_path",

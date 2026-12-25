@@ -446,6 +446,12 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
                 .checked(state.osd_visible.get_untracked())
                 .on_select(move || s.dispatch(AppAction::ToggleOSD))
         }
+        "toggle_keyboard_hint" => {
+            let s = state.clone();
+            plain
+                .checked(state.show_keyboard_hint.get_untracked())
+                .on_select(move || s.toggle_keyboard_hint())
+        }
         _ => {
             let app_action = desc
                 .and_then(|d| d.hotkey_action)

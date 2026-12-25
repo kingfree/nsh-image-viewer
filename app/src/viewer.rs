@@ -160,6 +160,9 @@ impl AppState {
         siv_ui::theme::apply_scheme(theme.to_scheme());
         self.apply_canvas_background();
         self.osd_visible.set(settings.show_osd);
+        self.show_keyboard_hint.set(settings.show_keyboard_hint);
+        self.hide_title_bar.set(settings.hide_title_bar);
+        self.apply_title_bar_mode();
         self.close_to_tray.set(settings.minimize_to_tray_on_close);
         *self.last_image_dir.borrow_mut() = settings.last_image_dir.clone();
         *self.last_viewed_image.borrow_mut() = settings.last_viewed_image.clone();
@@ -646,6 +649,8 @@ impl AppState {
         settings.theme = self.scheme.get_untracked().to_app_theme();
         settings.language = self.locale.get_untracked().to_string();
         settings.show_osd = self.osd_visible.get_untracked();
+        settings.show_keyboard_hint = self.show_keyboard_hint.get_untracked();
+        settings.hide_title_bar = self.hide_title_bar.get_untracked();
         settings.minimize_to_tray_on_close = self.close_to_tray.get_untracked();
         settings.recursive = self.recursive.get_untracked();
         settings.last_image_dir = self.last_image_dir.borrow().clone();

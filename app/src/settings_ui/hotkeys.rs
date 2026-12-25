@@ -83,6 +83,10 @@ pub fn hotkeys_tab(state: AppState) -> impl IntoElement + 'static {
     let s_active_hint = state.clone();
     let s_restore = state.clone();
     let s_apply = state.clone();
+    let s_tb_sec = state.clone();
+    let s_tb = state.clone();
+    let s_tb_help = state.clone();
+    let s_tb_lbl = state.clone();
 
     view()
         .flex_col()
@@ -169,6 +173,21 @@ pub fn hotkeys_tab(state: AppState) -> impl IntoElement + 'static {
                             },
                         )),
                 ),
+        ))
+        .child(settings_section(
+            move || tr(&s_tb_sec.locale, "titlebar.section"),
+            view().flex_col().gap_2().child(setting_row_help(
+                move || tr(&s_tb.locale, "titlebar.hide"),
+                move || tr(&s_tb_help.locale, "titlebar.hide_help"),
+                switch(
+                    move || s_tb.hide_title_bar.get(),
+                    "",
+                    move |on| s_tb.set_hide_title_bar(on),
+                )
+                .accessibility_label(move || {
+                    Some(SharedString::from(tr(&s_tb_lbl.locale, "titlebar.hide")))
+                }),
+            )),
         ))
 }
 

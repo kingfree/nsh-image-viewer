@@ -46,7 +46,7 @@ fn install_window_hooks(state: &AppState) {
 
     let s_mode = state.clone();
     state.window.on_mode_change(move |mode, _minimized| {
-        s_mode.sync_fullscreen_from_platform(mode == WindowMode::FullScreen);
+        s_mode.sync_window_mode(mode);
     });
 }
 

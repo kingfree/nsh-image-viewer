@@ -184,6 +184,16 @@ pub struct AppState {
     pub status: Signal<String>,
     /// OSD visibility (Tab toggles it, settings own its default).
     pub osd_visible: Signal<bool>,
+    /// One-line keyboard shortcut guide at the canvas' bottom-right (context menu toggle).
+    pub show_keyboard_hint: Signal<bool>,
+    /// Hide the system title bar; the app draws its own auto-revealing title bar.
+    pub hide_title_bar: Signal<bool>,
+    /// The overlay title bar is currently revealed (pointer at the top edge).
+    pub title_bar_visible: Signal<bool>,
+    /// The main window is maximized (maximize/restore glyph in the overlay title bar).
+    pub window_maximized: Signal<bool>,
+    /// Generation of the transient status note (older hide timers are ignored).
+    pub note_gen: std::cell::Cell<u64>,
     /// Whether the main window is full screen.
     pub fullscreen: Signal<bool>,
     /// Whether the settings panel is open (placeholder until the UI role
@@ -378,6 +388,11 @@ impl AppState {
             locale,
             status: signal(status),
             osd_visible: signal(true),
+            show_keyboard_hint: signal(true),
+            hide_title_bar: signal(false),
+            title_bar_visible: signal(false),
+            window_maximized: signal(false),
+            note_gen: std::cell::Cell::new(0),
             fullscreen: signal(false),
             settings_open: signal(false),
             scheme: signal(ThemeMode::System),
@@ -505,6 +520,15 @@ impl AppState {
         let message = message.into();
         log::info!(target: "app.action", "{}", message);
         self.status.set(message);
+        // Notes show as a hint line in the OSD stack and fade after a few seconds.
+        let generation = self.note_gen.get().wrapping_add(1);
+        self.note_gen.set(generation);
+        let s = self.clone();
+        self.set_bg_timeout(std::time::Duration::from_secs(4), move || {
+            if s.note_gen.get() == generation {
+                s.status.set(String::new());
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -691,6 +715,8 @@ impl AppState {
         // View-local points; the viewer's `PanBy` takes logical points too.
         let pos = (event.position.x.0, event.position.y.0);
         self.pointer.set(Some(pos));
+        // A press in the content below the overlay title bar hides its overlay.
+        self.title_bar_press_y(pos.1);
         // Clicking the canvas leaves the directory tree / image list keyboard focus.
         if self.tree_focused.get_untracked() {
             self.tree_focused.set(false);
@@ -726,6 +752,8 @@ impl AppState {
     pub fn on_mouse_move(&self, event: &MouseEvent) {
         let pos = (event.position.x.0, event.position.y.0);
         self.pointer.set(Some(pos));
+        // Pointer near the top edge reveals the hidden overlay title bar.
+        self.title_bar_pointer_y(pos.1);
         // Any pointer movement over the canvas wakes the music HUD (5 s idle hide).
         self.audio_activity();
         // Pixel inspector: sample the image pixel under the pointer (cheap:

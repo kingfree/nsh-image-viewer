@@ -40,6 +40,7 @@ pub mod print_ui;
 pub mod settings_ui;
 mod state;
 pub mod thumbs;
+mod title_bar;
 pub mod tree_list;
 pub mod tree_ui;
 mod ui;
@@ -162,6 +163,9 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
 
     let s_key = state.clone();
     let s_settings = state.clone();
+    let s_mouse = state.clone();
+    let s_bar_show = state.clone();
+    let s_bar = state.clone();
     view()
         .flex_1()
         .size_full()
@@ -176,11 +180,24 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
         .element_ref(&root_ref)
         .capture_keys(KeyCapture::All)
         .on_key_down(move |event: &KeyEvent| s_key.on_key_event(event))
+        // Pointer tracking for the auto-hiding overlay title bar (revealed at the top edge).
+        .on_mouse_move(move |event: &MouseEvent| {
+            s_mouse.title_bar_pointer_y(event.page_position.y.0);
+        })
         .child(ui::canvas_area(&state))
-        .child(ui::status_bar(&state))
         .child(when(
             move || s_settings.settings_open.get(),
             move || settings_ui::settings_panel_view(s_settings.clone()),
         ))
         .child(dialogs::mount_dialogs(state.clone()))
+        // The app's own title bar ("hide the system title bar"): overlays the top edge
+        // of the window while the pointer is near it; hidden while the settings panel is open.
+        .child(when(
+            move || {
+                s_bar_show.hide_title_bar.get()
+                    && s_bar_show.title_bar_visible.get()
+                    && !s_bar_show.settings_open.get()
+            },
+            move || title_bar::overlay(s_bar.clone()),
+        ))
 }

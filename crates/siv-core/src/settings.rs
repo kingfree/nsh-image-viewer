@@ -369,6 +369,13 @@ pub struct Settings {
     // Overlay (OSD)
     #[serde(default = "default_true")]
     pub show_osd: bool,
+    /// nsh-image-viewer: one-line keyboard shortcut guide at the canvas' bottom-right.
+    #[serde(default = "default_true")]
+    pub show_keyboard_hint: bool,
+    /// nsh-image-viewer: hide the system title bar; the app draws its own
+    /// overlay title bar that appears when the pointer moves to the top edge.
+    #[serde(default)]
+    pub hide_title_bar: bool,
     #[serde(default = "default_true")]
     pub show_music_osd: bool,
     #[serde(default)]
@@ -548,6 +555,8 @@ impl Default for Settings {
             resume_last_image: false,
             last_viewed_image: None,
             show_osd: true,
+            show_keyboard_hint: true,
+            hide_title_bar: false,
             show_music_osd: true,
             show_pixel_inspector: false,
             music_paused: false,

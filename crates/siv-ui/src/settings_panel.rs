@@ -184,8 +184,19 @@ pub fn setting_row(
                 .flex_1()
                 .min_w(px(112.0)),
         )
-        .child(view().flex_shrink_0().child(control))
+        .child(
+            // Fixed-width, right-aligned control column so listed settings line up in a grid.
+            view()
+                .w(px(SETTING_CONTROL_COLUMN))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(control),
+        )
 }
+
+/// Width of the control column in [`setting_row`] / [`setting_row_help`] (points).
+pub const SETTING_CONTROL_COLUMN: f32 = 220.0;
 
 /// A compact setting row with a help line under the label.
 pub fn setting_row_help(
@@ -219,5 +230,13 @@ pub fn setting_row_help(
                         .text_color(move || tokens().muted_foreground),
                 ),
         )
-        .child(view().flex_shrink_0().child(control))
+        .child(
+            // Fixed-width, right-aligned control column so listed settings line up in a grid.
+            view()
+                .w(px(SETTING_CONTROL_COLUMN))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(control),
+        )
 }
