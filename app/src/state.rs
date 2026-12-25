@@ -339,6 +339,8 @@ pub struct AppState {
     pub nav_editing: Signal<bool>,
     /// Text currently in the path input.
     pub nav_draft: Signal<String>,
+    /// Selection range of the path input (char indices; select-all when editing starts).
+    pub nav_select: Signal<(u32, u32)>,
     /// Autocomplete suggestions for the current draft (worker-scanned).
     pub nav_suggestions: Signal<Rc<[siv_browser::PathSuggestion]>>,
     /// Highlighted suggestion index (-1 = none / typed text wins).
@@ -500,6 +502,7 @@ impl AppState {
             nav_rev: signal(0),
             nav_editing: signal(false),
             nav_draft: signal(String::new()),
+            nav_select: signal((0, 0)),
             nav_suggestions: signal(Rc::from(Vec::new())),
             nav_suggest_index: signal(-1),
             nav_draft_gen: Rc::new(Cell::new(0)),

@@ -148,12 +148,20 @@ impl AppState {
             .browser_current_dir()
             .map(|dir| friendly_path(&dir))
             .unwrap_or_default();
-        self.nav_draft.set(draft);
+        let len = draft.chars().count() as u32;
+        self.nav_select.set((0, len));
         self.nav_error.set(None);
         self.nav_suggestions.set(Rc::from(Vec::new()));
         self.nav_suggest_index.set(-1);
         if !self.nav_editing.get_untracked() {
             self.nav_editing.set(true);
+        }
+        // Prime the suggestion scan with the current folder path so the dropdown shows
+        // matching sibling folders immediately (the typed folder name is the prefix).
+        if !draft.is_empty() {
+            self.on_nav_draft_change(&draft);
+        } else {
+            self.nav_draft.set(draft);
         }
     }
 
@@ -288,6 +296,9 @@ impl AppState {
         let selected = (selected >= 0).then_some(selected as usize);
         if let Some(next) = compute_tab_completion(&draft, &suggestions, selected) {
             self.on_nav_draft_change(&next);
+            // Continue typing at the end of the completed folder.
+            let end = next.chars().count() as u32;
+            self.nav_select.set((end, end));
         }
     }
 
@@ -379,13 +390,21 @@ pub fn navigation_bar(state: AppState) -> impl IntoElement + 'static {
     let s_fwd = state.clone();
     let s_up = state.clone();
     let s_refresh = state.clone();
-    let s_editing_bg = state.clone();
+    let s_bc_hide = state.clone();
+    let s_breadcrumb = state.clone();
+    let s_input_hide = state.clone();
+    let s_auto_focus = state.clone();
     let s_draft = state.clone();
+    let s_select = state.clone();
     let s_placeholder = state.clone();
     let s_change = state.clone();
     let s_submit = state.clone();
     let s_keypress = state.clone();
     let s_sugg_cond = state.clone();
+    // Element ref of the path input: the edit button focuses it after the input is shown
+    // (auto_focus follows the edit state, but a mouse press on the button would otherwise
+    // keep the button focused).
+    let input_ref = element_ref();
     let s_sugg_list = state.clone();
     let s_sugg_keys = state.clone();
     let s_err_cond = state.clone();
@@ -442,48 +461,62 @@ pub fn navigation_bar(state: AppState) -> impl IntoElement + 'static {
                 .border_color(move || tokens().input)
                 .bg(move || tokens().card)
                 .overflow_hidden()
-                .child(dynamic(move || -> AnyElement {
-                    if s_editing_bg.nav_editing.get() {
-                        let s_d = s_draft.clone();
-                        let s_p = s_placeholder.clone();
-                        let s_c = s_change.clone();
-                        let s_s = s_submit.clone();
-                        let s_k = s_keypress.clone();
-                        return view()
-                            .flex_row()
-                            .items_center()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(
-                                text_input(
-                                    move || s_d.nav_draft.get(),
-                                    move || tr(&s_p.locale, "browser.path_placeholder"),
-                                    ControlSize::Small,
-                                    move |value| s_c.on_nav_draft_change(value),
-                                )
-                                .auto_focus(true)
-                                .select_text_on_focus(true)
-                                .on_submit(move |text: &str| s_s.commit_nav_edit(text))
-                                .on_key_press(move |key: &str| {
-                                    if key == "Escape" {
-                                        s_k.cancel_nav_edit();
-                                    }
-                                }),
+                // The breadcrumb and the path input are both kept mounted (only one is
+                // visible) so the controlled input always shows the fresh draft text when
+                // inline editing starts again and auto-focus follows the edit state.
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .style_when(move || s_bc_hide.nav_editing.get(), |style| style.hidden())
+                        .child(breadcrumb_trail(s_breadcrumb.clone(), width)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .style_when(move || !s_input_hide.nav_editing.get(), |style| style.hidden())
+                        .child(
+                            text_input(
+                                move || s_draft.nav_draft.get(),
+                                move || tr(&s_placeholder.locale, "browser.path_placeholder"),
+                                ControlSize::Small,
+                                move |value| s_change.on_nav_draft_change(value),
                             )
-                            .into_element();
-                    }
-                    breadcrumb_trail(s_editing_bg.clone(), width).into_element()
-                })),
+                            .element_ref(&input_ref)
+                            .auto_focus(move || s_auto_focus.nav_editing.get())
+                            .select_text_on_focus(true)
+                            .selected_range(move || s_select.nav_select.get())
+                            .on_submit(move |text: &str| s_submit.commit_nav_edit(text))
+                            .on_key_press(move |key: &str| {
+                                if key == "Escape" {
+                                    s_keypress.cancel_nav_edit();
+                                }
+                            }),
+                        ),
+                ),
         )
         // Inline path editing trigger (Ctrl+L / Alt+D in the browser panel do the same).
         .child({
             let s_edit = state.clone();
+            let focus_ref = input_ref;
             icon_button(
                 "✎",
                 move || tr(&s_edit.locale, "browser.edit_path"),
                 ButtonVariant::Ghost,
                 ControlSize::Small,
-                move || s_edit.begin_nav_edit(),
+                move || {
+                    s_edit.begin_nav_edit();
+                    let r = focus_ref.clone();
+                    s_edit.spawn_task(async move {
+                        nsh_core::element::next_frame().await;
+                        r.focus();
+                    });
+                },
             )
         });
 
@@ -505,7 +538,18 @@ pub fn navigation_bar(state: AppState) -> impl IntoElement + 'static {
                 dynamic(move || -> AnyElement {
                     let suggestions = s.nav_suggestions.get();
                     let selected = s.nav_suggest_index.get();
-                    let mut col = view().flex_col().w_full().px_1().py_1().gap(px(1.0));
+                    let mut col = view()
+                        .flex_col()
+                        .w_full()
+                        .flex_shrink_0()
+                        .max_h(px(220.0))
+                        .overflow_hidden()
+                        .px_1()
+                        .py_1()
+                        .gap(px(1.0))
+                        .border_b_1()
+                        .border_color(move || tokens().border)
+                        .bg(move || tokens().popover);
                     for (index, suggestion) in suggestions.iter().enumerate() {
                         let glyph = match suggestion.kind {
                             SuggestionKind::Folder => "▣",
@@ -513,19 +557,29 @@ pub fn navigation_bar(state: AppState) -> impl IntoElement + 'static {
                             SuggestionKind::Recent => "◷",
                         };
                         let label_text = suggestion.label.clone();
-                        let detail_text = suggestion
-                            .detail
-                            .clone()
-                            .unwrap_or_else(|| friendly_path(&suggestion.path));
+                        // Drives and recent folders carry a detail line (mount / full path);
+                        // folder suggestions show just their name to stay readable in the
+                        // narrow sidebar.
+                        let detail_text = if suggestion.kind == SuggestionKind::Folder {
+                            None
+                        } else {
+                            Some(
+                                suggestion
+                                    .detail
+                                    .clone()
+                                    .unwrap_or_else(|| friendly_path(&suggestion.path)),
+                            )
+                        };
                         let is_selected = selected == index as i32;
                         let s_press = s_click.clone();
-                        let row = view()
+                        let mut row = view()
                             .flex_row()
                             .items_center()
                             .gap_2()
                             .w_full()
                             .h(px(26.0))
                             .px_2()
+                            .flex_shrink_0()
                             .rounded(px(tokens().radius_sm))
                             .cursor(Cursor::Pointer)
                             .bg(move || {
@@ -544,15 +598,18 @@ pub fn navigation_bar(state: AppState) -> impl IntoElement + 'static {
                                     .text_xs()
                                     .whitespace_nowrap()
                                     .truncate()
+                                    .min_w(px(0.0))
                                     .text_color(move || tokens().foreground),
-                            )
-                            .child(
-                                view().flex_1().min_w(px(0.0)).flex_row().justify_end().child(
+                            );
+                        if let Some(detail_text) = detail_text {
+                            row = row.child(
+                                view().flex_1().min_w(px(0.0)).overflow_hidden().flex_row().justify_end().child(
                                     caption(move || detail_text.clone())
                                         .whitespace_nowrap()
                                         .truncate(),
                                 ),
                             );
+                        }
                         col = col.child(row);
                     }
                     col.into_element()

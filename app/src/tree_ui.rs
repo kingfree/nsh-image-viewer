@@ -17,6 +17,10 @@
 //!
 //! TODO(thumbnails): non-raster formats (TIFF/AVIF/HEIF/JXL/EXR/HDR/PSD/RAW) show a neutral
 //! format badge this wave instead of upstream's `directory_tree_strip_cache` GPU previews.
+//!
+//! Ported/adapted from VeloFiles (https://github.com/shixiaozhong/VeloFiles, MIT):
+//! per-place sidebar glyphs (`file_icons::place_glyph`), Up / Back / Forward / copy-path
+//! shortcuts and the Explorer context menu on tree folders (`shell_menu.rs`).
 
 use std::cell::Cell;
 use std::path::PathBuf;
