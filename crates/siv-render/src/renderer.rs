@@ -557,7 +557,8 @@ impl GpuRenderer for CanvasRenderer {
         let mut rejected_jobs = 0usize;
         let mut events: Vec<(&'static str, JsonValue)> = Vec::new();
         let gpu = self.gpu.as_mut().expect("GPU state initialised above");
-        gpu.ensure_pipeline(frame.device(), format);
+        let gpu_device = frame.device().clone();
+        gpu.ensure_sdr_pipeline(&gpu_device, format);
         apply_commands(
             cmds,
             &mut self.background,
@@ -578,6 +579,14 @@ impl GpuRenderer for CanvasRenderer {
             &mut rejected,
             &mut rejected_jobs,
         );
+        // A transition (possibly started by the commands above) draws through
+        // the transition pipeline of the frame format and builds snapshots in
+        // Rgba8Unorm; compile those pipelines on first use only.
+        if self.transition.is_some() {
+            gpu.ensure_sdr_pipeline(&gpu_device, wgpu::TextureFormat::Rgba8Unorm);
+            gpu.ensure_hdr_pipeline(&gpu_device, wgpu::TextureFormat::Rgba8Unorm);
+            gpu.ensure_transition_pipeline(&gpu_device, format);
+        }
 
         // ---- 1b. Run GPU compute jobs (submission order, bounded per frame) ----
         // Device/Queue are cheap handles; cloning them avoids borrowing the
@@ -719,6 +728,13 @@ impl GpuRenderer for CanvasRenderer {
         } else {
             plan_quads(gpu, &self.scene, canvas_px, scale)
         };
+        // HDR planes / tiles compile the HDR pipeline on first use.
+        if planned
+            .iter()
+            .any(|quad| matches!(quad.bind, BindRef::Hdr(_) | BindRef::HdrTile(_)))
+        {
+            gpu.ensure_hdr_pipeline(&gpu_device, format);
+        }
         if let Some(transition) = &transition_frame {
             frame.queue().write_buffer(
                 &gpu.transition_uniform_buf,
@@ -2485,28 +2501,13 @@ impl GpuState {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let mut pipelines = HashMap::new();
-        for format in [
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureFormat::Rgba8Unorm,
-        ] {
-            pipelines.insert(
-                format,
-                create_pipeline(
-                    device,
-                    &pipeline_layout,
-                    &shader,
-                    format,
-                    SDR_BLEND,
-                    true,
-                    pipeline_cache.as_ref(),
-                ),
-            );
-        }
-        let hdr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("siv-canvas-hdr"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("hdr.wgsl"))),
-        });
+        // Pipelines are created lazily by `ensure_*_pipeline` for the format
+        // and feature actually used: a cold start compiles only the SDR
+        // pipeline of the swapchain format (HDR, transition and snapshot
+        // pipelines are compiled on first use). wgpu's pipeline cache is a
+        // no-op on DX12, so eager compilation of every pipeline here made
+        // first-frame startup take most of a second.
+        let pipelines = HashMap::new();
         let hdr_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("siv-canvas-hdr"),
@@ -2539,26 +2540,7 @@ impl GpuState {
             bind_group_layouts: &[Some(&hdr_bind_group_layout)],
             immediate_size: 0,
         });
-        let mut hdr_pipelines = HashMap::new();
-        for format in [
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureFormat::Rgba8Unorm,
-        ] {
-            hdr_pipelines.insert(
-                format,
-                create_pipeline(
-                    device,
-                    &hdr_pipeline_layout,
-                    &hdr_shader,
-                    format,
-                    // Upstream tone-map pipeline blends straight (non-premultiplied)
-                    // encoded colour with ALPHA_BLENDING; match it.
-                    wgpu::BlendState::ALPHA_BLENDING,
-                    true,
-                    pipeline_cache.as_ref(),
-                ),
-            );
-        }
+        let hdr_pipelines = HashMap::new();
         let sampler = |label: &str, filter: wgpu::FilterMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -2577,10 +2559,6 @@ impl GpuState {
         ];
 
         // ---- transition pass ----
-        let transition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("siv-canvas-transition"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("transition.wgsl"))),
-        });
         let transition_uniform_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("siv-canvas-transition-uniform"),
@@ -2605,25 +2583,7 @@ impl GpuState {
                 ],
                 immediate_size: 0,
             });
-        let mut transition_pipelines = HashMap::new();
-        for format in [
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureFormat::Rgba8Unorm,
-        ] {
-            transition_pipelines.insert(
-                format,
-                create_pipeline(
-                    device,
-                    &transition_pipeline_layout,
-                    &transition_shader,
-                    format,
-                    SDR_BLEND,
-                    // Fullscreen triangle from @builtin(vertex_index): no vertex buffers.
-                    false,
-                    pipeline_cache.as_ref(),
-                ),
-            );
-        }
+        let transition_pipelines = HashMap::new();
         let transition_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("siv-canvas-transition-uniform"),
             size: std::mem::size_of::<TransitionUniform>() as u64,
@@ -2934,56 +2894,79 @@ impl GpuState {
             pipeline_cache::save_pipeline_cache_in_background(cache, path);
         }
     }
-    /// Build the pipeline for `format` if it is one of the two 8-bit UNORM
-    /// formats NSH's frames use (BGRA on Windows, RGBA elsewhere).
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> bool {
+    fn is_frame_format(format: wgpu::TextureFormat) -> bool {
+        matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+        )
+    }
+
+    /// Build the SDR pipeline for `format` (BGRA on Windows, RGBA elsewhere)
+    /// if it does not exist yet. `false` for formats the shader does not target.
+    fn ensure_sdr_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> bool {
         if self.pipelines.contains_key(&format) {
             return true;
         }
-        match format {
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => {
-                let pipeline = create_pipeline(
-                    device,
-                    &self.pipeline_layout,
-                    &self.shader,
-                    format,
-                    SDR_BLEND,
-                    true,
-                    self.pipeline_cache.as_ref(),
-                );
-                self.pipelines.insert(format, pipeline);
-                let hdr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("siv-canvas-hdr"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("hdr.wgsl"))),
-                });
-                let hdr_pipeline = create_pipeline(
-                    device,
-                    &self.hdr_pipeline_layout,
-                    &hdr_shader,
-                    format,
-                    wgpu::BlendState::ALPHA_BLENDING,
-                    true,
-                    self.pipeline_cache.as_ref(),
-                );
-                self.hdr_pipelines.insert(format, hdr_pipeline);
-                let transition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("siv-canvas-transition"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("transition.wgsl"))),
-                });
-                let transition_pipeline = create_pipeline(
-                    device,
-                    &self.transition_pipeline_layout,
-                    &transition_shader,
-                    format,
-                    SDR_BLEND,
-                    false,
-                    self.pipeline_cache.as_ref(),
-                );
-                self.transition_pipelines.insert(format, transition_pipeline);
-                true
-            }
-            _ => false,
+        if !Self::is_frame_format(format) {
+            return false;
         }
+        let pipeline = create_pipeline(
+            device,
+            &self.pipeline_layout,
+            &self.shader,
+            format,
+            SDR_BLEND,
+            true,
+            self.pipeline_cache.as_ref(),
+        );
+        self.pipelines.insert(format, pipeline);
+        true
+    }
+
+    /// Build the HDR tone-map pipeline for `format` on first use (HDR planes,
+    /// HDR tiles, or an HDR transition snapshot).
+    fn ensure_hdr_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.hdr_pipelines.contains_key(&format) || !Self::is_frame_format(format) {
+            return;
+        }
+        let hdr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("siv-canvas-hdr"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("hdr.wgsl"))),
+        });
+        let hdr_pipeline = create_pipeline(
+            device,
+            &self.hdr_pipeline_layout,
+            &hdr_shader,
+            format,
+            // Upstream tone-map pipeline blends straight (non-premultiplied)
+            // encoded colour with ALPHA_BLENDING; match it.
+            wgpu::BlendState::ALPHA_BLENDING,
+            true,
+            self.pipeline_cache.as_ref(),
+        );
+        self.hdr_pipelines.insert(format, hdr_pipeline);
+    }
+
+    /// Build the transition pass pipeline for `format` on first use.
+    fn ensure_transition_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.transition_pipelines.contains_key(&format) || !Self::is_frame_format(format) {
+            return;
+        }
+        let transition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("siv-canvas-transition"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("transition.wgsl"))),
+        });
+        let transition_pipeline = create_pipeline(
+            device,
+            &self.transition_pipeline_layout,
+            &transition_shader,
+            format,
+            SDR_BLEND,
+            // Fullscreen triangle from @builtin(vertex_index): no vertex buffers.
+            false,
+            self.pipeline_cache.as_ref(),
+        );
+        self.transition_pipelines.insert(format, transition_pipeline);
     }
 
     fn make_hdr_bind_group(

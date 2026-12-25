@@ -258,6 +258,17 @@ The installed files included `vcomp140.dll`, `dxcompiler.dll` and `nsh/`; the in
 exe launched, wrote `siv_settings.yaml` beside itself, and the uninstaller removed the app
 files.
 
+### Localized shortcuts
+
+`scripts/release-windows.ps1` patches the generated `.iss` before ISCC runs: the Start Menu
+and desktop shortcuts are named by the system UI language (`GetUserDefaultUILanguage` in
+`[Code]`, selected through `Check:` functions) — **图片查看器** for Chinese Simplified
+(`0x0804`, `0x1004`), **圖片查看器** for Chinese Traditional Taiwan (`0x0404`), **圖片檢視器**
+for Chinese Traditional Hong Kong/Macau (`0x0C04`, `0x1404`), and **Image Viewer** for every
+other language. Setup also deletes the old `nsh-image-viewer.lnk` shortcuts left by earlier
+versions. The script stays ASCII-only; the Chinese names are built from code points and
+written into the UTF-8 (BOM) `.iss`.
+
 ### MSIX (`--format msix`) — not self-contained as generated
 
 `nsh package --target windows --format msix` writes `.nsh/out/nsh-image-viewer.msix`

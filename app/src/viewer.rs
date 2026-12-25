@@ -62,6 +62,13 @@ pub struct PersistState {
     last_key: Option<PersistKey>,
 }
 
+/// Milliseconds since the startup clock was first read (`App()` entry), for
+/// cold-start timeline logs.
+pub(crate) fn startup_mark() -> u128 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis()
+}
+
 /// Whether a renderer `frame_stats` payload reports a finished frame that
 /// drew the current image (full image, preview, or tiles) and is complete
 /// enough to show: no upload still pending, or a downscaled preview drawn
@@ -129,6 +136,7 @@ impl AppState {
             return;
         }
         log::info!(target: "app.viewer", "startup reveal: {reason}");
+        log::debug!(target: "app.startup", "reveal ({reason}) at +{} ms", startup_mark());
         self.bring_parked_window_on_screen();
         self.hidden_to_tray.set(false);
         let mut attrs = WindowAttributes::default();
@@ -234,6 +242,7 @@ impl AppState {
         hotkeys: siv_core::hotkeys::model::HotkeyConfigFile,
         ctx_config: siv_core::context_menu::model::ContextMenuConfigFile,
     ) {
+        log::debug!(target: "app.startup", "finish_boot start at +{} ms", startup_mark());
         let metrics = self.current_canvas_metrics();
         let tx = self.wake_tx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -351,6 +360,7 @@ impl AppState {
         // Startup reveal gate: launch/resume opens are issued. Reveal now if
         // nothing is loading, else as soon as the first snapshot has pixels.
         self.startup_reveal_armed.set(true);
+        log::debug!(target: "app.startup", "finish_boot opens issued at +{} ms", startup_mark());
         self.maybe_reveal_startup_window("boot");
         let state = self.clone();
         set_timeout(Duration::from_secs(15), move || {
@@ -547,7 +557,17 @@ impl AppState {
                 self.update_hover_pixel(pos);
             }
         }
+        let previous_stage = self.stage.get_untracked();
         set_changed(&self.stage, snap.loading.stage);
+        if previous_stage != snap.loading.stage {
+            log::debug!(
+                target: "app.startup",
+                "stage {:?} -> {:?} at +{} ms",
+                previous_stage,
+                snap.loading.stage,
+                startup_mark()
+            );
+        }
         set_changed(&self.error, snap.error.clone());
         set_changed(&self.scanning, snap.scanning);
         set_changed(&self.refresh_scanning, snap.refresh_scanning);
@@ -603,6 +623,14 @@ impl AppState {
             return;
         }
         let was_renderer_ready = event.name.as_ref() == "renderer_ready";
+        if matches!(event.name.as_ref(), "renderer_ready" | "image_uploaded") {
+            log::debug!(
+                target: "app.startup",
+                "renderer event {} at +{} ms",
+                event.name,
+                startup_mark()
+            );
+        }
         // Cold start: reveal the parked window once a rendered frame actually
         // drew the first image (full image, preview, or tiles) with no upload
         // still pending. The render thread has finished that frame; the

@@ -462,7 +462,7 @@ fn upload_inputs(
 
 /// Encode the compute passes for a fully uploaded job and return its output.
 fn dispatch_job(
-    gpu: &JobGpu,
+    gpu: &mut JobGpu,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
@@ -471,7 +471,13 @@ fn dispatch_job(
 ) -> Result<CompletedJob, &'static str> {
     match (state, job) {
         (StagingState::Raw { raw }, GpuJob::RawDemosaic(j)) => {
-            let texture = gpu.raw.encode(device, queue, encoder, j, &raw.view);
+            // Compute pipelines are compiled the first time their job kind is
+            // actually dispatched, never at startup (they are expensive DXC
+            // compiles that most launches never need).
+            let raw_gpu = gpu
+                .raw
+                .get_or_insert_with(|| RawDemosaicGpu::new(device));
+            let texture = raw_gpu.encode(device, queue, encoder, j, &raw.view);
             Ok(CompletedJob {
                 id: j.output,
                 kind: GpuJobKind::RawDemosaic,
@@ -482,9 +488,10 @@ fn dispatch_job(
             })
         }
         (StagingState::Gain { sdr, gain }, GpuJob::GainMapCompose(j)) => {
-            let texture = gpu
+            let gain_gpu = gpu
                 .gain
-                .encode(device, queue, encoder, j, &sdr.view, &gain.view);
+                .get_or_insert_with(|| GainMapComposeGpu::new(device));
+            let texture = gain_gpu.encode(device, queue, encoder, j, &sdr.view, &gain.view);
             Ok(CompletedJob {
                 id: j.output,
                 kind: GpuJobKind::GainMapCompose,
@@ -511,7 +518,10 @@ fn dispatch_job(
                     });
                 }
             }
-            let texture = gpu.psd.encode(
+            let psd_gpu = gpu
+                .psd
+                .get_or_insert_with(|| PsdBlendGpu::new(device, queue));
+            let texture = psd_gpu.encode(
                 device,
                 queue,
                 encoder,
@@ -533,22 +543,24 @@ fn dispatch_job(
     }
 }
 
-/// Pipelines for every job kind plus the staging of the front job.
+/// Compute pipelines per job kind (built lazily on first dispatch) plus the
+/// staging of the front job.
 pub(crate) struct JobGpu {
-    raw: RawDemosaicGpu,
-    psd: PsdBlendGpu,
-    gain: GainMapComposeGpu,
+    raw: Option<RawDemosaicGpu>,
+    psd: Option<PsdBlendGpu>,
+    gain: Option<GainMapComposeGpu>,
     staging: Option<Staging>,
 }
 
 impl JobGpu {
-    /// Create all compute pipelines, layouts and buffers (called in
+    /// No pipelines are compiled yet: each job kind's pipelines are built the
+    /// first time a job of that kind is dispatched (called in
     /// `GpuRenderer::prepare`, one set per device).
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    pub fn new(_device: &wgpu::Device, _queue: &wgpu::Queue) -> Self {
         Self {
-            raw: RawDemosaicGpu::new(device),
-            psd: PsdBlendGpu::new(device, queue),
-            gain: GainMapComposeGpu::new(device),
+            raw: None,
+            psd: None,
+            gain: None,
             staging: None,
         }
     }

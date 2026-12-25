@@ -212,11 +212,77 @@ if (-not $SkipInstaller -and (Test-Path -LiteralPath $Iss)) {
   ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
   if ($Iscc) {
     Write-Host "   Inno Setup: $Iscc"
-    # Show the GPL-3.0 license page in the installer.
     $issText = Get-Content -Raw -Encoding UTF8 $Iss
+    $issChanged = $false
+    # Show the GPL-3.0 license page in the installer.
     $licenseFile = Join-Path $AppDir "LICENSE"
     if (($issText -notmatch '(?m)^LicenseFile=') -and (Test-Path -LiteralPath $licenseFile)) {
       $issText = $issText -replace '(?m)^(WizardStyle=modern)\r?$', ("$1" + "`r`nLicenseFile=" + $licenseFile)
+      $issChanged = $true
+    }
+    # Localized Start Menu / desktop shortcuts by system UI language:
+    #   Simplified Chinese, Traditional Chinese (TW), Traditional Chinese (HK/MO)
+    #   and Image Viewer for all other languages.
+    # Keep this script ASCII-only: the Chinese names are assembled from code points
+    # here and written into the generated UTF-8 (BOM) .iss.
+    if ($issText -notmatch 'NshShortcutLang') {
+      $zhCn = -join ([char[]](0x56FE, 0x7247, 0x67E5, 0x770B, 0x5668))
+      $zhTw = -join ([char[]](0x5716, 0x7247, 0x67E5, 0x770B, 0x5668))
+      $zhHk = -join ([char[]](0x5716, 0x7247, 0x6AA2, 0x8996, 0x5668))
+      $appId = 'com.nshimageviewer.app'
+      $iconLines = New-Object System.Collections.Generic.List[string]
+      $iconLines.Add('[Icons]')
+      foreach ($variant in @(
+        @{ Title = 'Image Viewer'; Check = 'NshShortcutOther' },
+        @{ Title = $zhCn; Check = 'NshShortcutZhCn' },
+        @{ Title = $zhTw; Check = 'NshShortcutZhTw' },
+        @{ Title = $zhHk; Check = 'NshShortcutZhHk' }
+      )) {
+        $title = $variant.Title
+        $check = $variant.Check
+        $iconLines.Add('Name: "{autoprograms}\' + $title + '"; Filename: "{app}\' + $Name + '.exe"; AppUserModelID: "' + $appId + '"; Check: ' + $check)
+        $iconLines.Add('Name: "{autodesktop}\' + $title + '"; Filename: "{app}\' + $Name + '.exe"; AppUserModelID: "' + $appId + '"; Tasks: desktopicon; Check: ' + $check)
+      }
+      $iconsStart = $issText.IndexOf('[Icons]')
+      $iconsEnd = if ($iconsStart -ge 0) { $issText.IndexOf("`n[", $iconsStart) } else { -1 }
+      if ($iconsStart -lt 0 -or $iconsEnd -lt 0) { throw "generated .iss has no [Icons] section: $Iss" }
+      $issText = $issText.Substring(0, $iconsStart) + ($iconLines -join "`r`n") + "`r`n" + $issText.Substring($iconsEnd + 1)
+      # Remove the pre-localization shortcut names left by older versions.
+      $deleteStart = $issText.IndexOf('[InstallDelete]')
+      $filesStart = if ($deleteStart -ge 0) { $issText.IndexOf('[Files]', $deleteStart) } else { -1 }
+      if ($deleteStart -ge 0 -and $filesStart -gt $deleteStart) {
+        $oldLinks = 'Type: files; Name: "{autoprograms}\' + $Name + '.lnk"' + "`r`n" + 'Type: files; Name: "{autodesktop}\' + $Name + '.lnk"' + "`r`n"
+        $issText = $issText.Substring(0, $filesStart) + $oldLinks + $issText.Substring($filesStart)
+      }
+      $codeLines = @(
+        '; nsh-image-viewer: localized shortcut name by system UI language.',
+        'function GetUserDefaultUILanguage(): DWORD;',
+        "  external 'GetUserDefaultUILanguage@kernel32.dll stdcall';",
+        '',
+        'function NshShortcutLang(): Integer;',
+        'var',
+        '  Lang: DWORD;',
+        'begin',
+        '  Lang := GetUserDefaultUILanguage() and $FFFF;',
+        '  if (Lang = $0804) or (Lang = $1004) then',
+        '    Result := 1',
+        '  else if Lang = $0404 then',
+        '    Result := 2',
+        '  else if (Lang = $0C04) or (Lang = $1404) then',
+        '    Result := 3',
+        '  else',
+        '    Result := 0;',
+        'end;',
+        'function NshShortcutZhCn(): Boolean; begin Result := NshShortcutLang() = 1; end;',
+        'function NshShortcutZhTw(): Boolean; begin Result := NshShortcutLang() = 2; end;',
+        'function NshShortcutZhHk(): Boolean; begin Result := NshShortcutLang() = 3; end;',
+        'function NshShortcutOther(): Boolean; begin Result := NshShortcutLang() = 0; end;',
+        ''
+      ) -join "`r`n"
+      $issText = $issText.TrimEnd() + "`r`n" + $codeLines
+      $issChanged = $true
+    }
+    if ($issChanged) {
       Set-Content -LiteralPath $Iss -Value $issText -Encoding UTF8
     }
     & $Iscc /Q "/O$OutDir" $Iss

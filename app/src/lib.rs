@@ -65,6 +65,7 @@ fn native(registry: &mut Registry) {
 /// the desktops, the app's screen off them.
 #[component]
 pub fn App() -> impl IntoElement {
+    log::debug!(target: "app.startup", "App() entry at +{} ms", viewer::startup_mark());
     // Crash diagnostics first: Windows SEH capture + panic hook that writes a report
     // next to the executable (upstream src/startup/panic.rs essentials).
     crash::install();
@@ -110,6 +111,7 @@ pub fn App() -> impl IntoElement {
 /// Builds the main window's content. Runs once while the window is built;
 /// `current_window()` here is the main window's ref.
 fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoElement {
+    log::debug!(target: "app.startup", "app_content start at +{} ms", viewer::startup_mark());
     let window = nsh_core::element::desktop::current_window();
     let root_ref = element_ref();
     // Focusable directory-tree list ref (embedded sidebar; see tree_ui.rs).

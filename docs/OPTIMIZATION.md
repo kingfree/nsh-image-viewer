@@ -60,6 +60,58 @@ decode/preload/render worker threads and NSH UI tree before the window is shown.
 memory is ~96 MB lower despite the extra worker threads, since the egui/eframe/wgpu-fork
 stack is gone.
 
+### Cold start with an image (v4.0.1)
+
+v4.0.0 showed the main window as soon as NSH's first UI frame was ready (about 0.3–0.5 s)
+while the GPU canvas was still initializing and uploading, so the window was visible with an
+empty dark canvas for roughly another second. The startup timeline (debug logs, release build,
+`screenshot.jpg` 3840×2064) showed where the time went:
+
+| Step | Time from `App()` entry (v4.0.0) |
+|---|---:|
+| Settings load + `ViewerCore` created, launch file opened | 12–16 ms |
+| Image decoded and installed in the viewer (`Loading → Ready`) | 72 ms |
+| GPU renderer ready (`renderer_ready`: device + pipelines) | ~900–1,660 ms |
+| Texture upload + first drawn frame → window shown | +30–100 ms |
+
+Decoding is not the bottleneck (5 MB 9000×6750 JPEG decodes in ~90 ms). The cost was **eager
+GPU pipeline compilation on the first frame**: `GpuState::new` built SDR, HDR and transition
+pipelines for both BGRA and RGBA formats, `ensure_pipeline` built three more for the active
+format (nine render pipelines total), and `JobGpu::new` built every RAW demosaic, PSD blend
+and gain-map compute pipeline — all through naga → HLSL → DXC (`dxcompiler.dll`). wgpu's
+`PipelineCache` is a no-op stub on DX12, so none of that work could be cached between launches.
+
+v4.0.1 fixes both sides of the problem:
+
+1. **Lazy pipelines.** Only the SDR render pipeline of the swapchain format is compiled for the
+   first frame. HDR pipelines compile when an HDR plane/tile is first drawn, transition and
+   snapshot pipelines when a transition first runs (snapshot target `Rgba8Unorm` included), and
+   RAW/PSD/gain-map compute pipelines when a job of that kind is first dispatched. Typical
+   launches now compile 1 render pipeline and 0 compute pipelines instead of 9 + all compute
+   pipelines.
+2. **No empty window.** The window is parked just off-screen until the image is actually on
+   screen: it is created with `activate: false` (so it renders and initializes the GPU canvas
+   without taking the foreground) and is centered on the primary display, activated and focused
+   when the renderer's `frame_stats` reports a frame that drew the image (`drawn` or tiles)
+   with no uploads pending — or a drawn preview frame when the format provides a
+   downscaled/embedded preview, in which case the window opens on the blurred preview while
+   refinement continues. Empty folders, invalid paths and failed loads are centered before
+   their first show, so no off-screen window is ever seen. A 15 s timeout is the safety net.
+
+Measured on the same machine with a direct release build (`cargo build --release`, no fat LTO;
+the fat-LTO packaged runner is at least as fast). "On screen" is the first time the window is
+visible inside the display area; the first on-screen frame was checked with a screen capture
+taken ~0.15–0.2 s after the window arrived:
+
+| Launch target | v4.0.0 window visible (empty canvas) | v4.0.1 window appears (image already drawn) | v4.0.1 `renderer_ready` / reveal |
+|---|---:|---:|---:|
+| `screenshot.jpg` 3840×2064, 756 KB | ~0.95 s | **0.46 s** | +185 ms / +252 ms |
+| `big.jpg` 9000×6750, 5.0 MB (tiled) | ~1.34–2.83 s | **0.43 s** | +220 ms / +297 ms |
+| empty folder / invalid path | 0.27 s | **0.27 s** (normal empty viewer) | — |
+
+(The window is parked off-screen in the meantime; no empty window is shown and the
+foreground app is not disturbed.)
+
 ## What changed in the port
 
 - **Shell**: egui/eframe/egui-wgpu replaced by NSH 0.11 (Rust mode): Win32 native window,

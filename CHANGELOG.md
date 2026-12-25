@@ -4,8 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [4.0.1] - 2026-12-25
 
+### Changed
+- Installer-created Start Menu and desktop shortcuts use a localized name based on the system UI language: 图片查看器 (zh-CN), 圖片查看器 (zh-TW), 圖片檢視器 (zh-HK/MO), Image Viewer (others). Old `nsh-image-viewer` shortcuts are removed during setup.
+
 ### Fixed
 - Cold start with an image showed an empty window for up to a second (decode + GPU canvas initialization + upload). The window now opens parked off-screen, renders without activating, and is centered and focused only after the GPU canvas has drawn the first image frame (or preview); empty folders and failed loads reveal it immediately.
+- First-frame GPU setup compiled every render pipeline (SDR, HDR and transition for both BGRA and RGBA formats, several redundantly) and every RAW/PSD/gain-map compute pipeline eagerly, taking ~0.9–1.5 s on DX12 (wgpu's pipeline cache is a no-op there). Only the SDR pipeline for the swapchain format is compiled at startup now; HDR, transition/snapshot and compute pipelines are created lazily on first use. Window with the first image on screen: ~0.45 s from process launch (was ~1 s+ with an empty window).
 - Opening the right-click menu could crash the app when a hotkey bound to the mouse wheel (e.g. `Ctrl+WheelDown` for zoom in) or to a key NSH spells differently (`*`, `+`, `?`) was displayed in the shortcut column. Menu items now skip wheel/mouse chords, use the next keyboard binding of the action, and format shortcuts as valid NSH keystrokes.
 
 ## [4.0.0] - 2026-12-25
