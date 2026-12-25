@@ -43,6 +43,7 @@ pub mod thumbs;
 pub mod tree_list;
 pub mod tree_ui;
 mod ui;
+pub mod updater;
 mod viewer;
 
 pub use actions::AppAction;

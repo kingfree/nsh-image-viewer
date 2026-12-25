@@ -184,6 +184,8 @@ impl AppState {
         *self.hotkey_map.borrow_mut() = crate::keys::runtime_map_with_music(&hotkeys);
         self.ctx_config.set(ctx_config.clone());
         self.ctx_draft.set(ctx_config);
+        // In-app updates: one silent check per launch (packaged builds only).
+        self.updater_auto_check();
 
         {
             let slot = self.viewer.borrow();

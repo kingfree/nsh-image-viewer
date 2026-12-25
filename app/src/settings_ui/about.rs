@@ -9,6 +9,7 @@ use siv_ui::theme::tokens;
 
 use crate::i18n::tr;
 use crate::state::AppState;
+use crate::updater::UpdatePhase;
 
 /// Upstream project page.
 pub const UPSTREAM_URL: &str = "https://github.com/z16166/SimpleImageViewer";
@@ -98,4 +99,138 @@ pub fn about_tab(state: AppState) -> impl IntoElement + 'static {
                 .child(muted(move || tr(&s_upstream.locale, "about.upstream")).text_sm())
                 .child(caption(move || tr(&s_upstream.locale, "about.nsh_note"))),
         ))
+        .child(updates_section(state.clone()))
+}
+
+/// The update status line for the current phase (`crate::updater`).
+fn update_status_text(s: &AppState) -> String {
+    match s.updater.phase.get() {
+        UpdatePhase::Idle | UpdatePhase::Unavailable => tr(&s.locale, "update.unavailable"),
+        UpdatePhase::Checking => tr(&s.locale, "update.checking"),
+        UpdatePhase::UpToDate => tr(&s.locale, "update.up_to_date"),
+        UpdatePhase::Available => rust_i18n::t!(
+            "update.available",
+            version = s.updater.available_version.get()
+        )
+        .into_owned(),
+        UpdatePhase::Downloading => {
+            rust_i18n::t!("update.downloading", percent = format!("{:.0}", s.updater.progress.get()))
+                .into_owned()
+        }
+        UpdatePhase::Installing => tr(&s.locale, "update.installing"),
+        UpdatePhase::Error => rust_i18n::t!(
+            "update.error",
+            error = s.updater.error.get().unwrap_or_default()
+        )
+        .into_owned(),
+    }
+}
+
+/// In-app update controls (About tab): status, release notes, progress bar,
+/// "Check for updates" and "Download and restart" (or "Open download page").
+fn updates_section(state: AppState) -> impl IntoElement + 'static {
+    let s_status = state.clone();
+    let s_notes_show = state.clone();
+    let s_notes = state.clone();
+    let s_bar = state.clone();
+    let s_pct = state.clone();
+    let s_check = state.clone();
+    let s_action = state.clone();
+    let s_action2 = state.clone();
+    let s_kind = state.clone();
+    let s_sec = state.clone();
+    let s_note = state.clone();
+
+    settings_section(
+        move || tr(&s_sec.locale, "update.section"),
+        view()
+            .flex_col()
+            .gap_3()
+            .child(muted(move || update_status_text(&s_status)).text_sm())
+            .child(when(
+                move || {
+                    s_notes_show.updater.phase.get() == UpdatePhase::Available
+                        && !s_notes_show.updater.notes.get().is_empty()
+                },
+                move || {
+                    let s = s_notes.clone();
+                    view()
+                        .p_3()
+                        .rounded(px(tokens().radius))
+                        .border_1()
+                        .border_color(move || tokens().border)
+                        .bg(move || tokens().muted)
+                        .child(muted(move || s.updater.notes.get()).text_xs())
+                },
+            ))
+            .child(when(
+                move || s_bar.updater.phase.get() == UpdatePhase::Downloading,
+                move || {
+                    let s = s_bar.clone();
+                    let sp = s_pct.clone();
+                    view()
+                        .flex_col()
+                        .gap_1()
+                        .child(progress_bar(
+                            move || sp.updater.progress.get(),
+                            ProgressKind::Determinate,
+                            None,
+                        ))
+                        .child(caption(move || {
+                            rust_i18n::t!(
+                                "update.downloading",
+                                percent = format!("{:.0}", s.updater.progress.get())
+                            )
+                            .into_owned()
+                        }))
+                },
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(button_with_icon(
+                        "⟳",
+                        move || tr(&s_check.locale, "update.check"),
+                        ButtonVariant::Secondary,
+                        ControlSize::Small,
+                        move || s_check.updater_check(true),
+                    ))
+                    .child(when(
+                        move || {
+                            s_kind.updater.phase.get() == UpdatePhase::Available
+                                && s_kind.updater.can_install.get()
+                        },
+                        move || {
+                            let s = s_action.clone();
+                            button_with_icon(
+                                "⬇",
+                                move || tr(&s.locale, "update.download_restart"),
+                                ButtonVariant::Primary,
+                                ControlSize::Small,
+                                move || s.updater_download_and_install(),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            s_kind.updater.phase.get() == UpdatePhase::Available
+                                && !s_kind.updater.can_install.get()
+                        },
+                        move || {
+                            let s = s_action2.clone();
+                            button_with_icon(
+                                "↗",
+                                move || tr(&s.locale, "update.open_page"),
+                                ButtonVariant::Primary,
+                                ControlSize::Small,
+                                move || s.updater_open_download_page(),
+                            )
+                        },
+                    )),
+            )
+            .child(caption(move || tr(&s_note.locale, "update.auto_note"))),
+    )
 }

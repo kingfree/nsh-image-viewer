@@ -329,6 +329,10 @@ pub struct AppState {
     pub thumb_rev: Signal<u64>,
     /// Engine-side thumbnail hub: worker pool + bounded LRU cache.
     pub thumbs: Rc<RefCell<crate::thumbs::ThumbHub>>,
+
+    // --- In-app updater (updater.rs).
+    /// Update phase, available version/notes, progress and pending download.
+    pub updater: crate::updater::UpdaterRuntime,
 }
 
 impl AppState {
@@ -464,6 +468,7 @@ impl AppState {
             image_list_gen: Rc::new(Cell::new(0)),
             thumb_rev: signal(0),
             thumbs,
+            updater: crate::updater::UpdaterRuntime::new(),
         }
     }
 

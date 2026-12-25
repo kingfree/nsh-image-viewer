@@ -19,6 +19,9 @@ siv-ui = { path = "../crates/siv-ui" }
 siv-extras = { path = "../crates/siv-extras" }
 siv-tree = { path = "../crates/siv-tree" }
 tokio = { version = "1", features = ["sync"] }
+# In-app updates (updater.rs): signed manifest check, verified download, install.
+nsh-updater = "0.11.0"
+ureq = { version = "~3.5.2", features = ["platform-verifier", "socks-proxy"] }
 # Directory-tree image-list thumbnails (thumbs.rs): same feature set as siv-core's `image`
 # dependency (unified by cargo, no extra crates); decodes common raster formats on workers.
 image = { version = "0.25", default-features = false, features = [
