@@ -114,6 +114,31 @@ pub(crate) fn extract_exif_thumbnail_probed(
     extract_exif_thumbnail_from_mmap_probed(&mmap, path)
 }
 
+/// Largest prefix scanned for the TIFF header / `Exif\0\0` signature.
+const EXIF_TIFF_SCAN_BYTES: u64 = 256 * 1024;
+
+/// File offset of the TIFF header that EXIF thumbnail offsets are relative to.
+///
+/// JPEG files start with SOI, then usually an APP1 `Exif\0\0` segment; the
+/// `JPEGInterchangeFormat` offset is relative to the TIFF header inside that
+/// segment, not to the start of the file. Standalone TIFF/EXIF blocks start
+/// with the TIFF header itself (base 0).
+fn find_tiff_header_base<R: BufRead + Read + Seek>(reader: &mut R) -> Option<u64> {
+    let mut head = Vec::new();
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader
+        .by_ref()
+        .take(EXIF_TIFF_SCAN_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    if head.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || head.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]) {
+        return Some(0);
+    }
+    head.windows(6)
+        .position(|window| window == b"Exif\0\0")
+        .map(|index| (index + 6) as u64)
+}
+
 fn extract_exif_thumbnail_from_reader<R: BufRead + Read + Seek>(
     reader: &mut R,
     path: &Path,
@@ -170,66 +195,70 @@ fn extract_exif_thumbnail_from_reader<R: BufRead + Read + Seek>(
         );
     }
 
-    if reader.seek(SeekFrom::Start(off as u64)).is_err() {
-        return (
-            None,
-            ExifThumbProbe::SeekFailed,
-            ExifThumbProbeDetail {
-                offset: Some(off),
-                len: Some(len),
-                ..ExifThumbProbeDetail::default()
-            },
-        );
+    // EXIF offsets are relative to the TIFF header. Try the container-adjusted
+    // offset first (JPEG APP1 / Exif block), then the raw offset for containers
+    // where the EXIF block itself starts at byte 0.
+    let base = find_tiff_header_base(reader);
+    let mut candidates: Vec<u64> = Vec::new();
+    if let Some(base) = base {
+        let adjusted = base.saturating_add(u64::from(off));
+        candidates.push(adjusted);
+    }
+    if !candidates.contains(&u64::from(off)) {
+        candidates.push(u64::from(off));
     }
 
-    // Allocate only after confirming a thumbnail exists; grow via read (no zero-fill).
-    let mut blob = Vec::with_capacity(len_usize);
-    let mut limited = reader.take(len_usize as u64);
-    match limited.read_to_end(&mut blob) {
-        Ok(n) if n == len_usize => {}
-        _ => {
-            return (
-                None,
-                ExifThumbProbe::ReadFailed,
-                ExifThumbProbeDetail {
-                    offset: Some(off),
-                    len: Some(len),
-                    ..ExifThumbProbeDetail::default()
-                },
-            );
+    let mut last_probe = ExifThumbProbe::SeekFailed;
+    for candidate in candidates {
+        if reader.seek(SeekFrom::Start(candidate)).is_err() {
+            last_probe = ExifThumbProbe::SeekFailed;
+            continue;
+        }
+        // Allocate only after confirming a thumbnail exists; grow via read (no zero-fill).
+        let mut blob = Vec::with_capacity(len_usize);
+        let mut limited = (&mut *reader).take(len_usize as u64);
+        match limited.read_to_end(&mut blob) {
+            Ok(n) if n == len_usize => {}
+            _ => {
+                last_probe = ExifThumbProbe::ReadFailed;
+                continue;
+            }
+        }
+        match libjpeg_turbo::decode_to_rgba(&blob) {
+            Ok((w, h, rgba)) => {
+                log::debug!(
+                    "[{}] Extracted EXIF thumbnail ({}x{}) from offset {}",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("unknown"),
+                    w,
+                    h,
+                    candidate
+                );
+                return (
+                    Some(DecodedImage::new(w, h, rgba)),
+                    ExifThumbProbe::Found,
+                    ExifThumbProbeDetail {
+                        offset: Some(candidate as u32),
+                        len: Some(len),
+                        thumb_w: Some(w),
+                        thumb_h: Some(h),
+                    },
+                );
+            }
+            Err(_) => {
+                last_probe = ExifThumbProbe::JpegDecodeFailed;
+            }
         }
     }
 
-    match libjpeg_turbo::decode_to_rgba(&blob) {
-        Ok((w, h, rgba)) => {
-            log::debug!(
-                "[{}] Extracted EXIF thumbnail ({}x{}) from offset {}",
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown"),
-                w,
-                h,
-                off
-            );
-            (
-                Some(DecodedImage::new(w, h, rgba)),
-                ExifThumbProbe::Found,
-                ExifThumbProbeDetail {
-                    offset: Some(off),
-                    len: Some(len),
-                    thumb_w: Some(w),
-                    thumb_h: Some(h),
-                },
-            )
-        }
-        Err(_) => (
-            None,
-            ExifThumbProbe::JpegDecodeFailed,
-            ExifThumbProbeDetail {
-                offset: Some(off),
-                len: Some(len),
-                ..ExifThumbProbeDetail::default()
-            },
-        ),
-    }
+    (
+        None,
+        last_probe,
+        ExifThumbProbeDetail {
+            offset: Some(off),
+            len: Some(len),
+            ..ExifThumbProbeDetail::default()
+        },
+    )
 }

@@ -17,6 +17,61 @@
 //! Image loading (`ImageLoader`), decode pipeline ([`decode`]), helper modules, and GPU texture cache.
 
 mod decode;
+
+/// Fast JPEG thumbnail for UI lists: DCT-scaled decode via libjpeg-turbo
+/// (`decode_to_rgba_with_max_side`) from an mmap (which on remote/NAS paths
+/// comes through the sequential cache preload), with EXIF orientation applied.
+/// Returns straight RGBA8 pixels sized by the DCT scale factor for `max_side`.
+pub fn fast_jpeg_thumbnail_rgba(path: &std::path::Path, max_side: u32) -> Result<DecodedImage, String> {
+    let (mmap, _) = crate::mmap_util::map_file(path)?;
+    match decode::try_decode_jpeg_strip_dct(&mmap, max_side) {
+        Some(Ok((decoded, _logical))) => Ok(decoded),
+        Some(Err(err)) => Err(err),
+        None => Err("jpeg thumbnail decode returned no result".into()),
+    }
+}
+
+/// Remote/NAS JPEG thumbnail: read only a 512 KiB prefix first and use the
+/// embedded EXIF thumbnail when present (typical camera JPEGs: ~10 KB read
+/// instead of the whole multi-MB file). Falls back to the DCT-scaled full
+/// decode when there is no usable EXIF thumbnail.
+pub fn fast_remote_jpeg_thumbnail_rgba(
+    path: &std::path::Path,
+    max_side: u32,
+) -> Result<DecodedImage, String> {
+    if let Ok(prefix) = crate::mmap_util::read_prefix(path, 512 * 1024) {
+        if let Some(mut thumb) = metadata::extract_exif_thumbnail_from_bytes(&prefix, path) {
+            let orientation = crate::metadata_utils::get_exif_orientation_from_bytes(&prefix, Some(path));
+            if orientation > 1 {
+                let pixels = thumb.rgba().to_vec();
+                let (width, height, pixels) = crate::libtiff_loader::apply_orientation_buffer(
+                    pixels,
+                    thumb.width,
+                    thumb.height,
+                    orientation,
+                );
+                thumb = DecodedImage::new(width, height, pixels);
+            }
+            return Ok(fit_thumbnail_to_box(thumb, max_side));
+        }
+    }
+    fast_jpeg_thumbnail_rgba(path, max_side)
+}
+
+fn fit_thumbnail_to_box(image: DecodedImage, max_side: u32) -> DecodedImage {
+    let longest = image.width.max(image.height);
+    if longest == 0 || longest <= max_side {
+        return image;
+    }
+    let Some(rgba) = image::RgbaImage::from_raw(image.width, image.height, image.rgba().to_vec()) else {
+        return image;
+    };
+    let scale = f64::from(max_side) / f64::from(longest);
+    let width = ((f64::from(image.width) * scale).round() as u32).max(1);
+    let height = ((f64::from(image.height) * scale).round() as u32).max(1);
+    let resized = image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Triangle);
+    DecodedImage::new(width, height, resized.into_raw())
+}
 mod decode_cancel;
 mod decode_profile;
 pub(crate) mod embedded_sdr_fallback;

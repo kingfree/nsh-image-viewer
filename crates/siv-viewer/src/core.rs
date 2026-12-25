@@ -27,6 +27,7 @@ use crate::preload::{
     MAX_CONCURRENT_DECODER_LOADS, PreloadBudgetDecision, PreloadBudgets,
     decide_preload_for_budget, effective_prefetch_window_distance, estimate_preload_decode_bytes,
     prefetch_cache_retention, prefetch_circular_distance, prefetch_window_neighbors_in_direction,
+    remote_adjusted_prefetch_window_distance, should_skip_remote_preload_candidate,
     should_request_oversized_preload_candidate, should_skip_background_preloads_for_memory,
 };
 use crate::sink::RenderSink;
@@ -61,8 +62,8 @@ use siv_core::tile_cache::{self, PIXEL_CACHE, TileCoord};
 use siv_extras::metadata::read_exif_rows;
 use siv_extras::pixel::{RgbaImageSource, SharedPixelSource};
 use siv_render::{
-    CanvasBridge, DEFAULT_BACKGROUND, GpuJob, GpuJobKind, HdrImageUpload, ImageId, ImageUpload,
-    RenderCmd, ScaleMode, TileUpload, ToneMapSettings, TransitionStyle,
+    CanvasBridge, DEFAULT_BACKGROUND, DEFAULT_UPLOAD_BUDGET, GpuJob, GpuJobKind, HdrImageUpload,
+    ImageId, ImageUpload, RenderCmd, ScaleMode, TileUpload, ToneMapSettings, TransitionStyle,
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use std::collections::{HashMap, HashSet};
@@ -156,6 +157,18 @@ impl ViewerConfig {
 // ---------------------------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------------------------
+
+/// Per-frame GPU upload budget recommended for this canvas (>4 MP physical uses 32/64 MiB).
+fn upload_budget_for_canvas(canvas: CanvasMetrics) -> usize {
+    let scale = if canvas.scale_factor.is_finite() && canvas.scale_factor > 0.0 {
+        canvas.scale_factor
+    } else {
+        1.0
+    };
+    let width_pt = (canvas.physical_width as f32 / scale).round().max(1.0) as u32;
+    let height_pt = (canvas.physical_height as f32 / scale).round().max(1.0) as u32;
+    siv_render::recommend_upload_budget(width_pt, height_pt, scale)
+}
 
 #[derive(Debug, Clone)]
 struct FileEntry {
@@ -593,6 +606,9 @@ pub struct ViewerCore {
     gpu_demosaic_failed: HashSet<usize>,
     /// When the current loader request for an index was issued (wall time for `load_ms`).
     load_requested_at: HashMap<usize, Instant>,
+    /// In-flight loads preserved across a list reorder: (old index, source key)
+    /// of the worker output → the file's index in the new list.
+    result_index_remap: HashMap<(usize, u64), usize>,
     /// Background EXIF / PSD probe channel + path-keyed results.
     meta_tx: Sender<MetaResult>,
     meta_rx: Receiver<MetaResult>,
@@ -653,6 +669,12 @@ impl ViewerCore {
 
         sink.push(RenderCmd::SetBackground(DEFAULT_BACKGROUND));
         sink.push(RenderCmd::SetToneMap(tones.to_render()));
+        // Large canvases (>4 MP physical) may use a larger per-frame upload
+        // budget (32/64 MiB) so a big photo finishes uploading in fewer frames.
+        let upload_budget = upload_budget_for_canvas(canvas);
+        if upload_budget > DEFAULT_UPLOAD_BUDGET {
+            sink.push(RenderCmd::SetUploadBudget { bytes: upload_budget });
+        }
         let (meta_tx, meta_rx) = crossbeam_channel::unbounded();
 
         Self {
@@ -678,6 +700,7 @@ impl ViewerCore {
             use_counter: 0,
             gpu_demosaic_failed: HashSet::new(),
             load_requested_at: HashMap::new(),
+            result_index_remap: HashMap::new(),
             meta_tx,
             meta_rx,
             camera_meta: HashMap::new(),
@@ -1008,6 +1031,10 @@ impl ViewerCore {
                 );
                 if next != self.canvas {
                     self.canvas = next;
+                    let upload_budget = upload_budget_for_canvas(self.canvas);
+                    if upload_budget > DEFAULT_UPLOAD_BUDGET {
+                        self.sink.push(RenderCmd::SetUploadBudget { bytes: upload_budget });
+                    }
                     self.invalidate_tiles_for_view_change();
                     self.mark_changed();
                 }
@@ -1321,6 +1348,7 @@ impl ViewerCore {
         self.animation = None;
         self.gpu_demosaic_failed.clear();
         self.load_requested_at.clear();
+        self.result_index_remap.clear();
         let _ = self.transition.reset();
         self.error_message = None;
     }
@@ -1529,9 +1557,28 @@ impl ViewerCore {
             self.ensure_current_loaded_and_scene();
             return false;
         }
-        // Indices are about to change: cancel in-flight work (old indices), any transition
-        // (the renderer must not keep animating a stale target) and drop tiles.
-        self.loader.cancel_all();
+        let new_index_by_path: HashMap<PathBuf, usize> = new_rows
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.path.clone(), i))
+            .collect();
+
+        // Indices are about to change. In-flight loads whose file still exists
+        // keep running under their new index (a scan finishing must not cancel
+        // and re-read the NAS image that is about to appear); the rest are
+        // cancelled. Any transition is cancelled (no animating a stale target)
+        // and tiles are dropped (tile queues carry old indices).
+        let mut inflight_remap: HashMap<usize, usize> = HashMap::new();
+        for old_idx in self.loader.in_flight_snapshot() {
+            if let Some(old_file) = old_files.get(old_idx)
+                && let Some(&new_idx) = new_index_by_path.get(&old_file.path)
+            {
+                inflight_remap.insert(old_idx, new_idx);
+                let key = siv_core::loader::source_key_for_path(&old_file.path);
+                self.result_index_remap.insert((old_idx, key), new_idx);
+            }
+        }
+        self.loader.remap_or_cancel_inflight(&inflight_remap);
         self.loader.flush_tile_queue();
         PIXEL_CACHE.write().clear();
         bump_tile_cache_epoch();
@@ -1543,12 +1590,6 @@ impl ViewerCore {
             self.transition.push_cancel_to_renderer(self.sink.as_ref());
         }
         self.transition.phase = TransitionPhase::Idle;
-
-        let new_index_by_path: HashMap<PathBuf, usize> = new_rows
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.path.clone(), i))
-            .collect();
 
         let old_assets = std::mem::take(&mut self.assets);
         for (old_idx, asset) in old_assets {
@@ -2449,7 +2490,13 @@ impl ViewerCore {
         changed
     }
 
-    fn handle_load_result(&mut self, result: LoadResult) {
+    fn handle_load_result(&mut self, mut result: LoadResult) {
+        if let Some(new_idx) = self
+            .result_index_remap
+            .remove(&(result.index, result.source_key))
+        {
+            result.index = new_idx;
+        }
         let idx = result.index;
         if idx >= self.files.len() {
             self.loader.finish_image_request(idx);
@@ -2561,7 +2608,14 @@ impl ViewerCore {
         }
     }
 
-    fn handle_preview_result(&mut self, update: PreviewResult) {
+    fn handle_preview_result(&mut self, mut update: PreviewResult) {
+        if let Some(new_idx) = self
+            .result_index_remap
+            .get(&(update.index, update.source_key))
+            .copied()
+        {
+            update.index = new_idx;
+        }
         let idx = update.index;
         if idx >= self.files.len() {
             return;
@@ -3176,6 +3230,17 @@ impl ViewerCore {
         if window == 0 {
             return changed;
         }
+        // NAS/SMB: shared bandwidth and higher latency. Prefetch only the
+        // immediate neighbours and skip large files so background work never
+        // starves the image the user is looking at.
+        let remote = self
+            .files
+            .get(cur)
+            .is_some_and(|file| siv_core::path_location::is_remote_path(&file.path));
+        let window = remote_adjusted_prefetch_window_distance(window, remote);
+        if window == 0 {
+            return changed;
+        }
         let (primary_budget, secondary_budget) = if forward {
             (self.budgets.forward_bytes, self.budgets.backward_bytes)
         } else {
@@ -3183,8 +3248,8 @@ impl ViewerCore {
         };
         let primary = prefetch_window_neighbors_in_direction(cur, n, window, forward);
         let secondary = prefetch_window_neighbors_in_direction(cur, n, window, !forward);
-        changed |= self.preload_direction(&primary, window, primary_budget);
-        changed |= self.preload_direction(&secondary, window, secondary_budget);
+        changed |= self.preload_direction(&primary, window, primary_budget, remote);
+        changed |= self.preload_direction(&secondary, window, secondary_budget, remote);
         changed
     }
 
@@ -3193,6 +3258,7 @@ impl ViewerCore {
         candidates: &[usize],
         max_count: usize,
         budget: u64,
+        remote: bool,
     ) -> bool {
         let mut count = 0usize;
         let mut new_bytes = 0u64;
@@ -3221,6 +3287,9 @@ impl ViewerCore {
                 break;
             }
             let file_size = self.files.get(idx).map(|f| f.size_bytes).unwrap_or(0);
+            if should_skip_remote_preload_candidate(file_size, remote) {
+                continue;
+            }
             let candidate_bytes = estimate_preload_decode_bytes(file_size);
             match decide_preload_for_budget(count, new_bytes, candidate_bytes, budget) {
                 PreloadBudgetDecision::Request => {}

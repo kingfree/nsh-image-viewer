@@ -236,11 +236,52 @@ pub struct ThumbPixels {
 pub fn decode_thumbnail(path: &Path, max_px: u32) -> Result<ThumbPixels, String> {
     let max_px = max_px.clamp(THUMB_MIN_PX, THUMB_MAX_PX);
     use image::ImageDecoder as _;
+    let ext = extension_lower(path);
+    // JPEG: DCT-scaled TurboJPEG decode from an mmap instead of a full-size
+    // `image` decode. On NAS the mmap goes through the sequential preload,
+    // and only the scaled IDCT is computed (~10x faster, 1/64 memory).
+    if matches!(ext.as_deref(), Some("jpg" | "jpeg")) {
+        let remote = siv_core::path_location::is_remote_path(path);
+        let fast = if remote {
+            siv_core::loader::fast_remote_jpeg_thumbnail_rgba(path, max_px)
+        } else {
+            siv_core::loader::fast_jpeg_thumbnail_rgba(path, max_px)
+        };
+        if let Ok(decoded) = fast {
+            if decoded.width > 0 && decoded.height > 0 {
+                return Ok(ThumbPixels {
+                    width: decoded.width,
+                    height: decoded.height,
+                    pixels: decoded.rgba().to_vec(),
+                });
+            }
+        }
+    }
+    // Other raster formats: on remote/NAS paths `ImageReader::open` reads
+    // through an 8 KiB BufReader (many tiny SMB reads). Read the file in one
+    // pass and decode from memory instead.
+    if siv_core::path_location::is_remote_path(path) {
+        let bytes = std::fs::read(path).map_err(|err| format!("read: {err}"))?;
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|err| format!("probe: {err}"))?;
+        let decoder = reader.into_decoder().map_err(|err| format!("decoder: {err}"))?;
+        return decode_thumbnail_with_decoder(decoder, max_px);
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|err| format!("open: {err}"))?
         .with_guessed_format()
         .map_err(|err| format!("probe: {err}"))?;
-    let mut decoder = reader.into_decoder().map_err(|err| format!("decoder: {err}"))?;
+    let decoder = reader.into_decoder().map_err(|err| format!("decoder: {err}"))?;
+    decode_thumbnail_with_decoder(decoder, max_px)
+}
+
+/// Orientation-correct, fit-within-`max_px` thumbnail from an `image` decoder.
+fn decode_thumbnail_with_decoder<D: image::ImageDecoder>(
+    mut decoder: D,
+    max_px: u32,
+) -> Result<ThumbPixels, String> {
+    use image::ImageDecoder as _;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -265,6 +306,180 @@ pub fn decode_thumbnail(path: &Path, max_px: u32) -> Result<ThumbPixels, String>
         height: rgba.height(),
         pixels: rgba.into_raw(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Persistent on-disk thumbnail cache (local app data, never on the NAS share)
+// ---------------------------------------------------------------------------
+
+/// Small binary cache for decoded thumbnails, keyed like [`ThumbKey`] (path +
+/// size + mtime + pixel size). On NAS folders a revisit or a later launch gets
+/// the thumbnail from the local disk instead of reading the network file again.
+/// Set `SIV_THUMB_DISK_CACHE=0` to disable; `SIV_THUMB_CACHE_DIR` overrides the folder.
+mod disk_cache {
+    use super::{ThumbKey, ThumbPixels};
+    use std::fs;
+    use std::hash::{Hash, Hasher};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    const MAGIC: &[u8; 9] = b"SIVTHUMB1";
+    const MAX_CACHED_EDGE: u32 = 512;
+    const PRUNE_ENTRIES: usize = 4096;
+    const PRUNE_KEEP: usize = 3072;
+
+    fn enabled() -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        !std::env::var_os("SIV_THUMB_DISK_CACHE")
+            .is_some_and(|value| matches!(value.to_string_lossy().as_ref(), "0" | "false" | "off"))
+    }
+
+    fn cache_dir() -> Option<PathBuf> {
+        if !enabled() {
+            return None;
+        }
+        if let Some(custom) = std::env::var_os("SIV_THUMB_CACHE_DIR").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(custom));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|value| !value.is_empty())
+                .map(|base| PathBuf::from(base).join("nsh-image-viewer").join("thumb-cache"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+                .map(|base| base.join("nsh-image-viewer").join("thumb-cache"))
+        }
+    }
+
+    fn file_name_for(key: &ThumbKey) -> String {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        b"siv-thumb-v1".hash(&mut hasher);
+        // Case-insensitive path spelling: SMB/NTFS share names are case-insensitive.
+        key.path.to_string_lossy().to_lowercase().hash(&mut hasher);
+        key.size.hash(&mut hasher);
+        key.modified_unix.hash(&mut hasher);
+        key.max_px.hash(&mut hasher);
+        format!("{:016x}.bin", hasher.finish())
+    }
+
+    pub fn load_from(dir: &Path, key: &ThumbKey) -> Option<ThumbPixels> {
+        let bytes = fs::read(dir.join(file_name_for(key))).ok()?;
+        if bytes.len() < 17 || &bytes[..9] != MAGIC {
+            return None;
+        }
+        let width = u32::from_le_bytes(bytes[9..13].try_into().ok()?);
+        let height = u32::from_le_bytes(bytes[13..17].try_into().ok()?);
+        if width == 0 || height == 0 || width > MAX_CACHED_EDGE || height > MAX_CACHED_EDGE {
+            return None;
+        }
+        let pixel_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if bytes.len() != 17 + pixel_len {
+            return None;
+        }
+        Some(ThumbPixels {
+            width,
+            height,
+            pixels: bytes[17..].to_vec(),
+        })
+    }
+
+    fn save_to(dir: &Path, key: &ThumbKey, pixels: &ThumbPixels) {
+        if pixels.width == 0
+            || pixels.height == 0
+            || pixels.width > MAX_CACHED_EDGE
+            || pixels.height > MAX_CACHED_EDGE
+        {
+            return;
+        }
+        if pixels.pixels.len() != (pixels.width as usize) * (pixels.height as usize) * 4 {
+            return;
+        }
+        let _ = fs::create_dir_all(dir);
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = file_name_for(key);
+        let tmp = dir.join(format!(
+            ".{}.{}.{}.tmp",
+            &name[..16],
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut out = Vec::with_capacity(17 + pixels.pixels.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&pixels.width.to_le_bytes());
+        out.extend_from_slice(&pixels.height.to_le_bytes());
+        out.extend_from_slice(&pixels.pixels);
+        if fs::write(&tmp, &out).is_err() {
+            return;
+        }
+        let target = dir.join(&name);
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&target);
+            if fs::rename(&tmp, &target).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return;
+            }
+        }
+        maybe_spawn_prune(dir);
+    }
+
+    /// Once per process, trim the oldest entries when the cache exceeds
+    /// [`PRUNE_ENTRIES`] files (bounds disk use to roughly 100–250 MiB).
+    fn maybe_spawn_prune(dir: &Path) {
+        static PRUNE_STARTED: AtomicBool = AtomicBool::new(false);
+        if PRUNE_STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let dir = dir.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("siv-thumb-cache-prune".into())
+            .spawn(move || {
+                let Ok(read) = fs::read_dir(&dir) else {
+                    return;
+                };
+                let mut files: Vec<(SystemTime, PathBuf)> = read
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".bin"))
+                    .filter_map(|entry| {
+                        let meta = entry.metadata().ok()?;
+                        Some((meta.modified().ok()?, entry.path()))
+                    })
+                    .collect();
+                if files.len() <= PRUNE_ENTRIES {
+                    return;
+                }
+                files.sort_by_key(|(modified, _)| *modified);
+                let remove = files.len().saturating_sub(PRUNE_KEEP);
+                for (_, path) in files.into_iter().take(remove) {
+                    let _ = fs::remove_file(path);
+                }
+            });
+    }
+
+    pub fn load(key: &ThumbKey) -> Option<ThumbPixels> {
+        load_from(&cache_dir()?, key)
+    }
+
+    pub fn save(key: &ThumbKey, pixels: &ThumbPixels) {
+        if let Some(dir) = cache_dir() {
+            save_to(&dir, key, pixels);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn round_trip_in(dir: &Path, key: &ThumbKey, pixels: &ThumbPixels) {
+        save_to(dir, key, pixels);
+        assert_eq!(load_from(dir, key), Some(pixels.clone()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +591,15 @@ fn thumb_worker(shared: Arc<PoolShared>, tx: Sender<ThumbResult>, wake: Arc<dyn 
         if job.generation != shared.generation.load(Ordering::Relaxed) {
             continue;
         }
-        let result = decode_thumbnail(&job.key.path, job.key.max_px);
+        let result = if let Some(cached) = disk_cache::load(&job.key) {
+            Ok(cached)
+        } else {
+            let decoded = decode_thumbnail(&job.key.path, job.key.max_px);
+            if let Ok(pixels) = &decoded {
+                disk_cache::save(&job.key, pixels);
+            }
+            decoded
+        };
         if job.generation != shared.generation.load(Ordering::Relaxed) {
             continue;
         }
@@ -701,6 +924,34 @@ mod tests {
         let (n, _) = hub.poll();
         assert_eq!(n, 0);
         assert!(!hub.is_pending(&stale));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_thumbnail_cache_round_trips_and_rejects_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("siv-thumb-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = ThumbKey {
+            path: PathBuf::from(r"\\nas\photos\001.jpg"),
+            size: 123_456,
+            modified_unix: Some(1_700_000_000),
+            max_px: 192,
+        };
+        let pixels = ThumbPixels {
+            width: 4,
+            height: 2,
+            pixels: (0..32u8).collect(),
+        };
+        super::disk_cache::round_trip_in(&dir, &key, &pixels);
+        // Corrupting the cached file makes the loader ignore it (re-decode path).
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().ends_with(".bin"))
+            .expect("cache file written");
+        std::fs::write(file.path(), b"garbage").unwrap();
+        assert!(super::disk_cache::load_from(&dir, &key).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

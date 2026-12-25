@@ -29,6 +29,124 @@ use crate::loader::tiled_sources::MemoryImageSource;
 type JpegStripWithLogicalSize = (DecodedImage, (u32, u32));
 type OptionalJpegStripResult = Option<Result<JpegStripWithLogicalSize, String>>;
 
+/// Where a JPEG load may send an early EXIF-thumbnail bootstrap preview so the
+/// viewer can show a blurred placeholder while the full image is decoded /
+/// transferred (especially useful on NAS links). Only current-image loads send it.
+pub(crate) struct JpegPreviewSink<'a> {
+    pub tx: &'a crate::loader::orchestrator::LoaderOutputSender,
+    pub index: usize,
+    pub decode_profile: &'a crate::loader::DecodeProfile,
+    pub source_key: u64,
+}
+
+fn send_exif_bootstrap_preview(
+    sink: &JpegPreviewSink<'_>,
+    mut thumb: DecodedImage,
+    orientation: u16,
+    logical_w: u32,
+    logical_h: u32,
+    elapsed: std::time::Duration,
+) {
+    // EXIF thumbnails store unrotated pixels like the main image; apply the
+    // EXIF orientation so the placeholder isn't shown sideways.
+    if orientation > 1 {
+        let pixels = thumb.rgba().to_vec();
+        let (width, height, pixels) =
+            crate::libtiff_loader::apply_orientation_buffer(pixels, thumb.width, thumb.height, orientation);
+        thumb = DecodedImage::new(width, height, pixels);
+    }
+    if !crate::loader::preview_aspect_matches_logical(thumb.width, thumb.height, logical_w, logical_h) {
+        return;
+    }
+    let preview_bundle = crate::loader::PreviewBundle::from_planes(
+        crate::loader::PreviewStage::Initial,
+        Some(thumb),
+        None,
+    );
+    let sent = sink
+        .tx
+        .send(crate::loader::LoaderOutput::Preview(crate::loader::PreviewResult {
+            index: sink.index,
+            decode_profile: sink.decode_profile.clone(),
+            source_key: sink.source_key,
+            preview_bundle,
+            error: None,
+            cpu_demosaic_ms: None,
+            raw_bootstrap_osd: None,
+            sdr_texture_tag: Some(crate::loader::TexturePreviewBufferTag::TiledBootstrap),
+        }))
+        .is_ok();
+    if sent {
+        log::debug!(
+            "[Loader] EXIF bootstrap preview sent in {elapsed:?} (logical {logical_w}x{logical_h})"
+        );
+    }
+}
+
+fn maybe_send_exif_bootstrap_preview(
+    mmap: &memmap2::Mmap,
+    path: &Path,
+    orientation: u16,
+    logical_w: u32,
+    logical_h: u32,
+    preview: Option<&JpegPreviewSink<'_>>,
+) {
+    let Some(sink) = preview else {
+        return;
+    };
+    if sink.decode_profile.load_intent != crate::loader::LoadIntent::Current {
+        return;
+    }
+    if logical_w.max(logical_h) < 800 {
+        return;
+    }
+    // Local small photos decode in tens of milliseconds; don't flash a
+    // thumbnail placeholder for them. Remote/NAS files and big local images
+    // benefit from the early low-res frame.
+    let remote = crate::path_location::is_remote_path(path);
+    let pixels = u64::from(logical_w) * u64::from(logical_h);
+    if !remote && mmap.len() < 2 * 1024 * 1024 && pixels < 8_000_000 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let Some(thumb) = crate::loader::metadata::extract_exif_thumbnail_from_mmap(mmap, path) else {
+        return;
+    };
+    send_exif_bootstrap_preview(sink, thumb, orientation, logical_w, logical_h, started.elapsed());
+}
+
+/// Remote/NAS header-first preview: read only the first ~512 KiB of the file
+/// (one sequential read), extract the EXIF thumbnail and send it as the
+/// bootstrap preview *before* the full-file cache preload / decode starts.
+/// Returns `true` when a preview was sent (so the caller skips the second
+/// attempt after mapping the whole file).
+fn try_send_header_exif_preview(path: &Path, sink: &JpegPreviewSink<'_>) -> bool {
+    if sink.decode_profile.load_intent != crate::loader::LoadIntent::Current {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let Ok(prefix) = crate::mmap_util::read_prefix(path, 512 * 1024) else {
+        return false;
+    };
+    let Some(thumb) = crate::loader::metadata::extract_exif_thumbnail_from_bytes(&prefix, path) else {
+        return false;
+    };
+    let Ok(coding) = libjpeg_turbo::decode_jpeg_coding_info(&prefix) else {
+        return false;
+    };
+    if coding.width.max(coding.height) < 800 {
+        return false;
+    }
+    let orientation = crate::metadata_utils::get_exif_orientation_from_bytes(&prefix, Some(path));
+    let (logical_w, logical_h) = if orientation > 4 {
+        (coding.height, coding.width)
+    } else {
+        (coding.width, coding.height)
+    };
+    send_exif_bootstrap_preview(sink, thumb, orientation, logical_w, logical_h, started.elapsed());
+    true
+}
+
 fn finish_ultra_hdr_loaded(
     _path: &Path,
     hdr: HdrImageBuffer,
@@ -72,6 +190,7 @@ pub(crate) fn load_jpeg_with_target_capacity(
         hdr_tone_map,
         prefer_embedded_sdr_master,
         cancel,
+        None,
     )
 }
 
@@ -81,8 +200,61 @@ pub(crate) fn load_jpeg_primary_attempt(
     hdr_tone_map: HdrToneMapSettings,
     prefer_embedded_sdr_master: bool,
     cancel: Option<&AtomicBool>,
+    preview: Option<&JpegPreviewSink<'_>>,
 ) -> super::detect::PrimaryDecodeAttempt {
     use super::detect::PrimaryDecodeAttempt;
+    // Remote/NAS: show the EXIF thumbnail from the first ~512 KiB before the
+    // full-file preload/decode starts, so huge files show a blurred preview fast.
+    let preview = match preview {
+        Some(sink) if crate::path_location::is_remote_path(path) => {
+            if try_send_header_exif_preview(path, sink) {
+                None
+            } else {
+                Some(sink)
+            }
+        }
+        other => other,
+    };
+    // Remote/NAS: decode from a buffered in-memory copy instead of an mmap.
+    // Windows memory-mapped network files fault pages over SMB slowly and
+    // unpredictably (a 30 MB JPEG took >15 s through mmap but ~0.3 s after a
+    // 4 MiB buffered read). Huge tiled JPEGs still need a mapped source.
+    if crate::path_location::is_remote_path(path) {
+        if let Ok(bytes) = crate::mmap_util::read_buffered_file(path) {
+            let bytes = Arc::new(bytes);
+            let orientation =
+                crate::metadata_utils::get_exif_orientation_from_bytes(&bytes, Some(path));
+            let needs_tiled = libjpeg_turbo::decode_jpeg_coding_info(&bytes)
+                .map(|coding| {
+                    crate::loader::jpeg_tiled::jpeg_should_open_disk_tiles(&coding, orientation)
+                })
+                .unwrap_or(false);
+            log::debug!(
+                "[Loader] remote JPEG buffered: {} bytes, needs_tiled={needs_tiled}",
+                bytes.len()
+            );
+            if !needs_tiled {
+                let result = load_jpeg_bytes_impl(
+                    path,
+                    &bytes,
+                    None,
+                    hdr_target_capacity,
+                    hdr_tone_map,
+                    prefer_embedded_sdr_master,
+                    cancel,
+                    None,
+                );
+                log::debug!(
+                    "[Loader] remote JPEG buffered decode returned {}",
+                    match &result {
+                        Ok(_) => "ok".to_string(),
+                        Err(err) => format!("error: {err}"),
+                    }
+                );
+                return PrimaryDecodeAttempt::with_mmap(result, None);
+            }
+        }
+    }
     match crate::mmap_util::map_file(path) {
         Ok((mmap, _)) => {
             let arc = Arc::new(mmap);
@@ -93,6 +265,7 @@ pub(crate) fn load_jpeg_primary_attempt(
                 hdr_tone_map,
                 prefer_embedded_sdr_master,
                 cancel,
+                preview,
             );
             PrimaryDecodeAttempt::with_mmap(result, Some(arc))
         }
@@ -107,28 +280,52 @@ pub(crate) fn load_jpeg_from_mapped(
     hdr_tone_map: HdrToneMapSettings,
     prefer_embedded_sdr_master: bool,
     cancel: Option<&AtomicBool>,
+    preview: Option<&JpegPreviewSink<'_>>,
+) -> Result<ImageData, String> {
+    load_jpeg_bytes_impl(
+        path,
+        &mmap,
+        Some(&mmap),
+        hdr_target_capacity,
+        hdr_tone_map,
+        prefer_embedded_sdr_master,
+        cancel,
+        preview,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_jpeg_bytes_impl(
+    path: &Path,
+    bytes: &[u8],
+    mapped: Option<&Arc<memmap2::Mmap>>,
+    hdr_target_capacity: f32,
+    hdr_tone_map: HdrToneMapSettings,
+    prefer_embedded_sdr_master: bool,
+    cancel: Option<&AtomicBool>,
+    preview: Option<&JpegPreviewSink<'_>>,
 ) -> Result<ImageData, String> {
     crate::loader::check_decode_cancel_str(cancel)?;
     let decode_capacity = hdr_gain_map_decode_capacity(hdr_target_capacity, &hdr_tone_map);
-    if mmap.len() < 3 || !mmap.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        if let Some(brand) = super::detect::bmff_ftyp_brand(&mmap)
+    if bytes.len() < 3 || !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        if let Some(brand) = super::detect::bmff_ftyp_brand(bytes)
             && super::detect::is_motion_video_bmff_brand(&brand)
         {
             return Err(super::detect::motion_video_bmff_error(&brand));
         }
         return Err(format!(
             "not a JPEG bitstream (header {:02x?}); file extension may not match container",
-            &mmap[..mmap.len().min(4)]
+            &bytes[..bytes.len().min(4)]
         ));
     }
     // Sole orientation pass for all JPEG decodes (baseline SDR, **JPEG_R / Ultra HDR**). Do not
     // combine with [`apply_exif_orientation_to_image_data`] -- that would double-rotate.
-    let orientation = crate::metadata_utils::get_exif_orientation_from_bytes(&mmap[..], Some(path));
+    let orientation = crate::metadata_utils::get_exif_orientation_from_bytes(bytes, Some(path));
     // Apply EXIF Orientation per TIFF/EXIF rules (same transform family as Pillow `exif_transpose`).
     // Some reference JPEGs (e.g. libavif `paris_exif_orientation_5.jpg`) store a raster that already
     // looks like a normal landscape before correction; the tag still requests transpose, so the
     // result can differ from viewers that ignore the tag or use heuristics.
-    let is_ultra_hdr = crate::hdr::ultra_hdr::inspect_ultra_hdr_jpeg_bytes(&mmap)
+    let is_ultra_hdr = crate::hdr::ultra_hdr::inspect_ultra_hdr_jpeg_bytes(bytes)
         .ok()
         .is_some_and(|info| info.is_ultra_hdr);
     if is_ultra_hdr {
@@ -138,7 +335,7 @@ pub(crate) fn load_jpeg_from_mapped(
             hdr_target_capacity,
         );
         match crate::hdr::ultra_hdr::decode_ultra_hdr_jpeg_with_optional_embedded_sdr_master(
-            &mmap,
+            bytes,
             decode_capacity,
             orientation,
             try_embedded_sdr_master,
@@ -203,14 +400,17 @@ pub(crate) fn load_jpeg_from_mapped(
 
     // Stage boundary before baseline turbo JPEG decode.
     crate::loader::check_decode_cancel_str(cancel)?;
-    let coding = libjpeg_turbo::decode_jpeg_coding_info(&mmap)?;
+    let coding = libjpeg_turbo::decode_jpeg_coding_info(bytes)?;
     let jpeg_w = coding.width;
     let jpeg_h = coding.height;
     if crate::loader::jpeg_tiled::jpeg_should_open_disk_tiles(&coding, orientation) {
         crate::loader::check_decode_cancel_str(cancel)?;
+        let Some(mmap) = mapped else {
+            return Err("large tiled JPEG requires a mapped source".into());
+        };
         let source = crate::loader::jpeg_tiled::open_jpeg_tiled_source(
             path,
-            Arc::clone(&mmap),
+            Arc::clone(mmap),
             orientation,
         )?;
         return Ok(ImageData::Tiled(Arc::new(source)));
@@ -229,7 +429,17 @@ pub(crate) fn load_jpeg_from_mapped(
 
     // Validate dimensions before allocating the full RGBA buffer (DoS guard).
     crate::constants::validate_static_decode_dimensions(jpeg_w, jpeg_h)?;
-    let (mut w, mut h, mut pixels) = libjpeg_turbo::decode_to_rgba(&mmap)?;
+    // Show the embedded EXIF thumbnail (a few KB near the file header) while
+    // the full JPEG is transferred / decoded. The final full image replaces it.
+    let (logical_w, logical_h) = if orientation > 4 {
+        (jpeg_h, jpeg_w)
+    } else {
+        (jpeg_w, jpeg_h)
+    };
+    if let Some(mmap) = mapped {
+        maybe_send_exif_bootstrap_preview(mmap, path, orientation, logical_w, logical_h, preview);
+    }
+    let (mut w, mut h, mut pixels) = libjpeg_turbo::decode_to_rgba(bytes)?;
     crate::loader::check_decode_cancel_str(cancel)?;
 
     if orientation > 1 {

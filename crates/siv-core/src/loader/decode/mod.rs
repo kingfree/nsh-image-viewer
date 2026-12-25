@@ -30,6 +30,7 @@ mod jpeg;
 mod modern;
 mod raster;
 mod raw;
+pub(crate) use jpeg::try_decode_jpeg_strip_dct;
 pub(crate) use raw::open_raw_processor_with_preview;
 mod strip_downsample;
 mod tiff_raw_sniff;
@@ -249,6 +250,12 @@ pub(crate) fn load_image_file(request: ImageLoadRequest<'_>) -> LoadResult {
         }
 
         if ext == "jpg" || ext == "jpeg" {
+            let preview_sink = jpeg::JpegPreviewSink {
+                tx: &tx,
+                index,
+                decode_profile: &decode_profile,
+                source_key: crate::loader::source_key_for_path(path),
+            };
             let outcome = load_primary_with_detection_fallback(
                 path,
                 file_name,
@@ -262,6 +269,7 @@ pub(crate) fn load_image_file(request: ImageLoadRequest<'_>) -> LoadResult {
                         hdr_tone_map,
                         prefer_embedded_sdr_master,
                         Some(cancel.as_atomic()),
+                        Some(&preview_sink),
                     )
                 },
             );

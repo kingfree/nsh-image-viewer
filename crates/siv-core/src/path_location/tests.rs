@@ -52,4 +52,12 @@ mod windows_tests {
         assert!(!is_remote_path(Path::new(r"C:\photos\photo.jpg")));
         assert!(!is_remote_path(Path::new(r"D:\folder\image.png")));
     }
+
+    #[test]
+    fn verbatim_local_paths_are_local_but_verbatim_unc_paths_are_remote() {
+        assert!(!is_unc_path(Path::new(r"\\?\C:\photos\long\photo.jpg")));
+        assert!(!is_remote_path(Path::new(r"\\?\C:\photos\long\photo.jpg")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\server\share\photo.jpg")));
+        assert!(is_remote_path(Path::new(r"\\?\UNC\server\share\photo.jpg")));
+    }
 }

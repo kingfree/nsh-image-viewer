@@ -639,6 +639,7 @@ fn open_image_data_for_directory_tree_thumb(
                         hdr_tone_map,
                         false,
                         Some(cancel.as_atomic()),
+                        None,
                     );
                     PrimaryDecodeAttempt::with_mmap(result, Some(mmap))
                 } else {
@@ -648,6 +649,7 @@ fn open_image_data_for_directory_tree_thumb(
                         hdr_tone_map,
                         false,
                         Some(cancel.as_atomic()),
+                        None,
                     )
                 }
             },

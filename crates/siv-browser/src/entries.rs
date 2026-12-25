@@ -306,7 +306,7 @@ pub fn read_browser_entries(dir: &Path, filter: ListFilter) -> Result<Vec<Browse
         if size < siv_core::constants::MIN_IMAGE_FILE_BYTES {
             continue;
         }
-        if siv_core::scanner::is_offline(&path) {
+        if siv_core::scanner::is_offline_metadata(&meta) {
             continue;
         }
         entries.push(BrowserEntry {

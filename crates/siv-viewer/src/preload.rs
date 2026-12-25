@@ -12,6 +12,13 @@ use std::collections::HashSet;
 
 /// Default neighbour preload radius each way (upstream `PREFETCH_WINDOW_DISTANCE`).
 pub const PREFETCH_WINDOW_DISTANCE: usize = siv_core::loader::DEFAULT_PREFETCH_WINDOW_DISTANCE;
+/// NAS/SMB: neighbour preload radius each way. SMB bandwidth is shared, so
+/// only the immediate next/previous image is prefetched while the current one
+/// is on screen (instead of the local ±2 window).
+pub const REMOTE_PREFETCH_WINDOW_DISTANCE: usize = 1;
+/// NAS/SMB: do not prefetch neighbour files larger than this; pulling a huge
+/// RAW/PSD/tiled image in the background would starve the image being viewed.
+pub const REMOTE_PRELOAD_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Upstream `MAX_CONCURRENT_DECODER_LOADS`.
 pub const MAX_CONCURRENT_DECODER_LOADS: usize = siv_core::loader::MAX_IMG_LOADER_THREADS;
 /// Upstream `CACHE_SIZE`: current + both directions + transition buffer slots.
@@ -116,6 +123,22 @@ pub fn should_skip_background_preloads_for_memory(
     total_memory_mb: u64,
 ) -> bool {
     available_memory_mb < background_preload_memory_guard_threshold_mb(total_memory_mb)
+}
+
+/// Neighbour preload radius after applying the remote/NAS bandwidth policy:
+/// remote folders are limited to [`REMOTE_PREFETCH_WINDOW_DISTANCE`].
+pub fn remote_adjusted_prefetch_window_distance(window: usize, remote: bool) -> usize {
+    if remote {
+        window.min(REMOTE_PREFETCH_WINDOW_DISTANCE)
+    } else {
+        window
+    }
+}
+
+/// Whether a neighbour preload candidate is skipped by the remote/NAS policy
+/// (files above [`REMOTE_PRELOAD_MAX_FILE_BYTES`]).
+pub fn should_skip_remote_preload_candidate(file_size: u64, remote: bool) -> bool {
+    remote && file_size > REMOTE_PRELOAD_MAX_FILE_BYTES
 }
 
 /// Effective neighbour preload radius aligned with scheduling / memory guard.
@@ -376,6 +399,22 @@ mod tests {
             64 * 1024 * 1024,
             2_000,
             100
+        ));
+    }
+
+    #[test]
+    fn remote_policy_clamps_preload_window_and_skips_large_neighbours() {
+        assert_eq!(remote_adjusted_prefetch_window_distance(2, false), 2);
+        assert_eq!(remote_adjusted_prefetch_window_distance(2, true), 1);
+        assert_eq!(remote_adjusted_prefetch_window_distance(0, true), 0);
+        assert!(!should_skip_remote_preload_candidate(64 * 1024 * 1024, false));
+        assert!(!should_skip_remote_preload_candidate(
+            REMOTE_PRELOAD_MAX_FILE_BYTES,
+            true
+        ));
+        assert!(should_skip_remote_preload_candidate(
+            REMOTE_PRELOAD_MAX_FILE_BYTES + 1,
+            true
         ));
     }
 

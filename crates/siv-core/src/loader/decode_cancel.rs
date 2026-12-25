@@ -180,6 +180,13 @@ impl DecodeCancelFlag {
     pub fn as_atomic(&self) -> &AtomicBool {
         &self.flag
     }
+
+    /// Whether two clones refer to the same cancel flag (identifies a load
+    /// registration even after its index was remapped by a list reorder).
+    #[inline]
+    pub fn same_flag(&self, other: &Self) -> bool {
+        std::ptr::eq(self.as_atomic(), other.as_atomic())
+    }
 }
 
 #[cfg(test)]

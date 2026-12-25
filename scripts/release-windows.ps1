@@ -255,7 +255,7 @@ if (-not $SkipInstaller -and (Test-Path -LiteralPath $Iss)) {
         $issText = $issText.Substring(0, $filesStart) + $oldLinks + $issText.Substring($filesStart)
       }
       $codeLines = @(
-        '; nsh-image-viewer: localized shortcut name by system UI language.',
+        '// nsh-image-viewer: localized shortcut name by system UI language.',
         'function GetUserDefaultUILanguage(): DWORD;',
         "  external 'GetUserDefaultUILanguage@kernel32.dll stdcall';",
         '',

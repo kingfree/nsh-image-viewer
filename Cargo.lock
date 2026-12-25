@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-nsh-image-viewer"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "env_logger",
  "image",
@@ -4526,7 +4526,7 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "siv-browser"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "log",
  "siv-core",
@@ -4534,7 +4534,7 @@ dependencies = [
 
 [[package]]
 name = "siv-core"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "bytemuck",
  "cc",
@@ -4581,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "siv-extras"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -4598,7 +4598,7 @@ dependencies = [
 
 [[package]]
 name = "siv-render"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -4612,7 +4612,7 @@ dependencies = [
 
 [[package]]
 name = "siv-tree"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -4622,7 +4622,7 @@ dependencies = [
 
 [[package]]
 name = "siv-ui"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -4630,7 +4630,7 @@ dependencies = [
 
 [[package]]
 name = "siv-viewer"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "crossbeam-channel",
  "image",

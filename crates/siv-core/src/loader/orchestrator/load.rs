@@ -1122,7 +1122,11 @@ impl ImageLoader {
         let cancel_spawn = cancel.clone();
         let cancel_delayed = cancel;
 
-        if let Err(e) = crate::mmap_util::reject_if_image_file_too_small(&path) {
+        // Remote/NAS paths skip this engine-thread stat: `map_file` on the
+        // worker enforces the same minimum size without blocking the UI pump.
+        if !crate::path_location::is_remote_path(&path)
+            && let Err(e) = crate::mmap_util::reject_if_image_file_too_small(&path)
+        {
             log::debug!(
                 "[Loader] Rejecting load for index={}: {} path={}",
                 index,
@@ -1397,10 +1401,14 @@ impl ImageLoader {
             hdr_pending_gpu_writes,
         } = input;
         // Adoption logic: We no longer abort if global_gen has changed.
-        // As long as our index is still in the loading map, we continue.
+        // As long as our index is still in the loading map, we continue. A list
+        // reorder may have remapped the registration to a new index; it keeps
+        // the same cancel flag, so a matching flag also counts as registered.
         {
             let loading = loading_ref.lock();
-            if !loading.contains_key(&index) {
+            if !loading.contains_key(&index)
+                && !loading.values().any(|entry| entry.cancel.same_flag(&cancel))
+            {
                 return;
             }
         }
@@ -1502,7 +1510,9 @@ impl ImageLoader {
 
         {
             let loading = loading_ref.lock();
-            if !loading.contains_key(&index) {
+            let registered = loading.contains_key(&index)
+                || loading.values().any(|entry| entry.cancel.same_flag(&cancel));
+            if !registered {
                 crate::preload_debug!(
                     "[PreloadDebug][Refine] load_abort_before_hq idx={} reason=loading_map_missing epoch={} path={}",
                     index,

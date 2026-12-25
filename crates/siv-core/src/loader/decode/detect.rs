@@ -142,6 +142,7 @@ fn load_by_image_format_from_mmap(
             hdr_tone_map,
             false,
             None,
+            None,
         ),
         image::ImageFormat::Bmp
         | image::ImageFormat::Ico

@@ -28,7 +28,7 @@ impl ImageLoader {
     }
 
     /// Point-in-time snapshot of indices with registered in-flight decode jobs.
-    pub(crate) fn in_flight_snapshot(&self) -> std::collections::HashSet<usize> {
+    pub fn in_flight_snapshot(&self) -> std::collections::HashSet<usize> {
         self.loading.lock().keys().copied().collect()
     }
 
@@ -246,6 +246,39 @@ impl ImageLoader {
     pub fn flush_tile_queue(&self) {
         let (lock, _) = &*self.tile_queue;
         lock.lock().clear();
+    }
+
+    /// Remap in-flight registrations after the file list was reordered: old
+    /// indices mapping to a new index keep running under that new index; every
+    /// other load is cancelled. Unlike [`Self::cancel_all`] this does not drain
+    /// the output channel / local queue, so a still-running current load (which
+    /// may have already produced a preview or final result) is not discarded
+    /// and reloaded — the viewer translates preserved results by
+    /// (old index, source key). Tile queues and the delayed fallback slot are
+    /// cleared because they carry old indices.
+    pub fn remap_or_cancel_inflight(&mut self, remap: &std::collections::HashMap<usize, usize>) {
+        {
+            let mut loading = self.loading.lock();
+            let old = std::mem::take(&mut *loading);
+            for (old_index, entry) in old {
+                if let Some(&new_index) = remap.get(&old_index) {
+                    loading.insert(new_index, entry);
+                } else {
+                    entry.cancel.cancel();
+                }
+            }
+        }
+        {
+            let (lock, cvar) = &*self.delayed_fallback;
+            let mut slot = lock.lock();
+            *slot = None;
+            cvar.notify_one();
+        }
+        {
+            let (lock, _) = &*self.tile_queue;
+            lock.lock().clear();
+        }
+        self.capacity_requeue_counts.clear();
     }
 
     pub fn cancel_all(&mut self) {

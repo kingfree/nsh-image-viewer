@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.1.0] - 2026-12-25
+
+### Added
+- NAS/remote-path policy: sequential 4 MiB buffered preload (`FILE_FLAG_SEQUENTIAL_SCAN`, up to 256 MiB) before mmap for remote files, ±1 prefetch window with a 32 MiB file cap on remote folders, no engine-thread stat on remote paths, and EXIF-thumbnail bootstrap preview for large/remote JPEGs (shown while the full image decodes).
+- Persistent local thumbnail disk cache (`%LOCALAPPDATA%\nsh-image-viewer\thumb-cache`, atomic writes, pruned when >4096 files); JPEG thumbnails via DCT-scaled TurboJPEG decode; remote raster thumbnails read in one pass.
+- Windows fast directory scan (`FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`, metadata from `WIN32_FIND_DATAW`); scan batches also flush every 50 ms for slow folders.
+- GPU upload budget tiers for >4 MP canvases (32/64 MiB per frame).
+
+### Changed
+- In-flight loads surviving a list reorder (scan finish) are remapped instead of cancelled and re-read; results are translated by old index + source key.
+- EXIF thumbnail offset handling now accounts for the TIFF header base inside JPEG APP1 segments (fixes EXIF thumbnails from JPEG containers).
+- Installer shortcuts localized as described in 4.0.1.
+
 ## [4.0.1] - 2026-12-25
 
 ### Changed
