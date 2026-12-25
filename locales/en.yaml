@@ -678,3 +678,7 @@ titlebar.fullscreen: "Toggle full screen"
 titlebar.minimize: "Minimize"
 titlebar.maximize_restore: "Maximize / Restore"
 titlebar.close: "Close"
+# --- Drag and drop (files / folders dropped onto the window) ---
+drop.hint: "Drop to open"
+drop.hint_sub: "Images and folders"
+drop.unsupported: "Nothing to open: drop an image or a folder"

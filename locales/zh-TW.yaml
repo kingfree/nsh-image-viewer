@@ -675,3 +675,7 @@ titlebar.fullscreen: "切換全螢幕"
 titlebar.minimize: "最小化"
 titlebar.maximize_restore: "最大化 / 還原"
 titlebar.close: "關閉"
+# --- 拖放（將檔案 / 資料夾拖到視窗上） ---
+drop.hint: "鬆開以開啟"
+drop.hint_sub: "圖片或資料夾"
+drop.unsupported: "沒有可開啟的內容：請拖入圖片或資料夾"

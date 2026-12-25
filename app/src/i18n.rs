@@ -100,6 +100,9 @@ mod tests {
                 "goto.err.out_of_range",
                 "context_menu.add_custom",
                 "about.license_notice",
+                "drop.hint",
+                "drop.hint_sub",
+                "drop.unsupported",
             ] {
                 let text = rust_i18n::t!(key).into_owned();
                 assert_ne!(text, key, "missing {key} in {tag}");
