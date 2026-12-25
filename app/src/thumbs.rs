@@ -503,6 +503,9 @@ struct PoolShared {
     cond: Condvar,
     generation: AtomicU64,
     shutdown: AtomicBool,
+    /// Keys the UI still wants (visible rows); queued jobs not in this set
+    /// are dropped on scroll and workers skip them before decoding.
+    wanted: Arc<Mutex<HashSet<ThumbKey>>>,
 }
 
 /// Fixed-size thumbnail decode pool. Workers are detached threads: dropping the pool signals
@@ -522,6 +525,7 @@ impl ThumbPool {
             cond: Condvar::new(),
             generation: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            wanted: Arc::new(Mutex::new(HashSet::new())),
         });
         let (tx, rx): (Sender<ThumbResult>, Receiver<ThumbResult>) = std::sync::mpsc::channel();
         for index in 0..THUMB_WORKERS {
@@ -546,14 +550,35 @@ impl ThumbPool {
         if queue.len() >= THUMB_QUEUE_MAX {
             return false;
         }
+        let key = job.key.clone();
         queue.push_back(job);
+        if let Ok(mut wanted) = self.shared.wanted.lock() {
+            wanted.insert(key);
+        }
         self.shared.cond.notify_one();
         true
+    }
+
+    /// Keep only queued jobs whose key is still wanted (visible rows); drops
+    /// the rest on scroll so a large NAS folder is not downloaded row by row.
+    fn retain_keys(&self, keys: &HashSet<ThumbKey>) {
+        if let Ok(mut queue) = self.shared.queue.lock() {
+            queue.retain(|job| keys.contains(&job.key));
+        }
+        if let Ok(mut wanted) = self.shared.wanted.lock() {
+            *wanted = keys.clone();
+        }
     }
 
     /// Invalidates queued and in-flight jobs of older generations (workers skip them).
     fn set_generation(&self, generation: u64) {
         self.shared.generation.store(generation, Ordering::Relaxed);
+        if let Ok(mut queue) = self.shared.queue.lock() {
+            queue.clear();
+        }
+        if let Ok(mut wanted) = self.shared.wanted.lock() {
+            wanted.clear();
+        }
     }
 
     fn try_recv(&self) -> Result<ThumbResult, TryRecvError> {
@@ -591,6 +616,16 @@ fn thumb_worker(shared: Arc<PoolShared>, tx: Sender<ThumbResult>, wake: Arc<dyn 
         if job.generation != shared.generation.load(Ordering::Relaxed) {
             continue;
         }
+        let still_wanted = |key: &ThumbKey| {
+            shared
+                .wanted
+                .lock()
+                .map(|wanted| wanted.contains(key))
+                .unwrap_or(false)
+        };
+        if !still_wanted(&job.key) {
+            continue;
+        }
         let result = if let Some(cached) = disk_cache::load(&job.key) {
             Ok(cached)
         } else {
@@ -600,7 +635,8 @@ fn thumb_worker(shared: Arc<PoolShared>, tx: Sender<ThumbResult>, wake: Arc<dyn 
             }
             decoded
         };
-        if job.generation != shared.generation.load(Ordering::Relaxed) {
+        if job.generation != shared.generation.load(Ordering::Relaxed) || !still_wanted(&job.key)
+        {
             continue;
         }
         if tx
@@ -659,6 +695,15 @@ impl ThumbHub {
 
     pub fn cache_bytes(&self) -> usize {
         self.cache.bytes()
+    }
+
+    /// Drops pending/queued thumbnail work for rows that scrolled out of view.
+    /// In-flight decodes finish (or are skipped before decoding when not yet
+    /// started); their results are discarded by the worker.
+    pub fn retain_visible(&mut self, visible: &HashSet<ThumbKey>) {
+        self.pending.retain(|key| visible.contains(key));
+        let keep: HashSet<ThumbKey> = self.pending.clone();
+        self.pool.retain_keys(&keep);
     }
 
     /// Requests a thumbnail unless it is cached, already pending, or the queue is full.

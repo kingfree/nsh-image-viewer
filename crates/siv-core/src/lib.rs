@@ -48,6 +48,8 @@ pub mod lru_order;
 pub mod macos_image_io;
 pub mod metadata_utils;
 pub mod mmap_util;
+pub mod dir_cache;
+pub mod natural_sort;
 pub mod path_location;
 pub mod pixel_inspector;
 pub mod print;

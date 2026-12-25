@@ -122,6 +122,8 @@ impl AppState {
             return;
         };
         log::debug!(target: "app.browser.watch", "folder changed: {}", dir.display());
+        // The shared directory listing is stale now.
+        siv_core::dir_cache::invalidate_dir(&dir);
         let dir_key = siv_browser::same_path_key(&dir);
         let listing_same = self.image_list.with_untracked(|list| {
             list.dir

@@ -1394,6 +1394,11 @@ impl ViewerCore {
 
     fn start_scan(&mut self, dir: PathBuf, recursive: bool, target: ScanTarget) {
         self.cancel_scan();
+        // A refresh must re-read the folder from the filesystem; a normal open
+        // may reuse a fresh cached listing (shared with the browser/tree).
+        if matches!(target, ScanTarget::Refresh { .. }) {
+            siv_core::dir_cache::invalidate_dir(&dir);
+        }
         self.scan_generation = self.scan_generation.wrapping_add(1).max(1);
         let generation = self.scan_generation;
         let (tx, rx) = crossbeam_channel::bounded(64);
@@ -1486,7 +1491,7 @@ impl ViewerCore {
         match session.target {
             ScanTarget::Open => {
                 let mut sorted = self.files.clone();
-                sorted.sort_by(|a, b| a.path.cmp(&b.path));
+                sorted.sort_by(|a, b| siv_core::natural_sort::compare_paths_by_name(&a.path, &b.path));
                 let anchor = self.current_path();
                 self.apply_sorted_list(sorted, anchor, None);
                 if self.files.is_empty() {
@@ -1496,14 +1501,14 @@ impl ViewerCore {
                 }
             }
             ScanTarget::OpenFileKeep { focus } => {
-                rows.sort_by(|a, b| a.path.cmp(&b.path));
+                rows.sort_by(|a, b| siv_core::natural_sort::compare_paths_by_name(&a.path, &b.path));
                 if rows.iter().any(|r| r.path == focus) {
                     self.apply_sorted_list(rows, Some(focus), None);
                 }
                 self.schedule_preloads(true);
             }
             ScanTarget::Refresh { anchor } => {
-                rows.sort_by(|a, b| a.path.cmp(&b.path));
+                rows.sort_by(|a, b| siv_core::natural_sort::compare_paths_by_name(&a.path, &b.path));
                 if rows.is_empty() {
                     self.clear_image_state();
                     self.files.clear();

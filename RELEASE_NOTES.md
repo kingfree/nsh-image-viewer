@@ -1,33 +1,25 @@
-# nsh-image-viewer v4.1.0
+# nsh-image-viewer v4.2.0
 
-## NAS / loading performance (4.1.0)
-- **GPU pipelines are compiled lazily**: cold start only compiles the SDR pipeline of the swapchain format; HDR, transition/snapshot and RAW/PSD/gain-map compute pipelines are built on first use. First-frame GPU setup dropped from ~0.9–1.5 s to ~0.2 s (wgpu's pipeline cache is a no-op on DX12).
-- **Remote/NAS file awareness** (`path_location::is_remote_path`, including UNC, \\?\\UNC\\ and mapped network drives):
-  - Remote JPEGs are read once into memory with 4 MiB sequential reads and decoded from memory (Windows memory-mapped network files can fault pages extremely slowly: a 29.7 MB JPEG took >15 s on a real NAS through mmap, vs ~0.3 s buffered read + ~0.15 s decode). Other remote formats up to 256 MiB are streamed once into the OS file cache before mmap decoding; repeat maps within 60 s reuse the warm cache. Huge tiled JPEGs (>64 MP / long edge > 8192) still use a mapped source.
-  - Neighbour prefetch on remote folders is limited to ±1 and skips files larger than 32 MiB so background reads never starve the current image.
-  - Engine-thread stat before loading is skipped for remote paths; the worker validates size instead.
-- **Faster NAS directory browsing**: non-recursive Windows folder scans use `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` and read size/mtime/attributes straight from `WIN32_FIND_DATAW` (no per-file metadata calls); incremental scan batches also flush every 50 ms so the first image of a slow folder appears without waiting for 200 entries. The browser pane reuses the entry metadata for its offline-file check instead of a second network stat per image.
-- **No more cancel-and-reload when a folder scan finishes**: in-flight loads whose file still exists are remapped to the new list index (results are translated by old index + source key) instead of being cancelled and read again — on a slow NAS a big first image is no longer transferred twice.
-- **Instant blurred placeholder for large / remote JPEGs**: the embedded EXIF thumbnail is extracted from the file header and shown as a bootstrap preview while the full JPEG transfers/decodes, then replaced by the full image. On remote/NAS files only the first 512 KiB are read first (header-first), so huge files on a slow link show the blurred preview before the full preload starts. This also fixed EXIF thumbnail offsets for JPEG containers (offsets are relative to the TIFF header inside APP1, not the file start).
-- **Thumbnails**: JPEG thumbnails use the embedded EXIF thumbnail when present on remote/NAS files (a 512 KiB prefix read instead of the whole multi-MB photo), otherwise DCT-scaled TurboJPEG decoding (1/8…1/2 size, SIMD) instead of full-resolution `image` decoding; local JPEGs use DCT-scaled decoding from an mmap; remote raster thumbnails are read in one pass instead of an 8 KiB buffered stream; decoded thumbnails are persisted in a local disk cache (`%LOCALAPPDATA%\nsh-image-viewer\thumb-cache`, keyed by path + size + mtime + pixel size, atomically written, LRU-pruned; never written to the NAS share).
-- **Large canvases** (>4 MP physical) request the 32/64 MiB per-frame GPU upload budget instead of the 16 MiB default, so a big photo finishes uploading in fewer frames.
+面向 NAS / 大量目录的加载性能版本（如果你从 4.0.0 升级，以下包含 4.0.1–4.2.0 的全部改动）。
 
-## Fixes
-- **Cold start with an image (~0.45 s)**: opening an image from Explorer or the command line no longer shows an empty window for about a second. The window opens off-screen without taking focus and is centered on the primary display the moment the GPU canvas has drawn the first image frame (a downscaled/embedded preview when the format offers one); empty folders or failed loads reveal the window immediately. The renderer now compiles only the SDR pipeline needed for the first frame — HDR, transition/snapshot and RAW/PSD/gain-map compute pipelines compile lazily on first use — cutting first-frame GPU setup from ~0.9–1.5 s to ~0.2 s. No background app loses focus while the image loads.
-- **Crash on opening the right-click menu**: fixed a panic (`MenuItem::shortcut: invalid keystroke "Ctrl+WheelDown"`) when a hotkey bound to the mouse wheel or to a key NSH spells differently was shown in the menu. Wheel/mouse bindings are now skipped and the next keyboard chord of the action is shown (e.g. `+` for zoom); `*`/`?`/`+` are rewritten to valid NSH keystrokes. v4.0.1 is the first public release (it continues the upstream SimpleImageViewer 3.x line): SimpleImageViewer v3.1.7 ported from egui/eframe to **Native Shell (NSH 0.11, Rust mode)** — GPL-3.0-only.
+## 加载与 NAS 优化
+- **GPU 管线惰性编译**：冷启动只编译当前交换链格式的 SDR 管线；HDR、过渡/快照、RAW/PSD/gain-map 计算管线首次使用时才编译。首帧 GPU 准备从约 0.9–1.5 秒降到约 0.2 秒。
+- **不再显示空窗口**：冷启动窗口先停在屏幕外（不抢焦点），GPU 画出第一帧（完整图或 EXIF 模糊预览）后才居中激活。
+- **远端 JPEG 缓冲解码**：绕过 Windows 网络 mmap 的极慢页错误（29.7 MB JPEG 实测 >15 秒 → 约 0.5 秒）。
+- **EXIF 模糊预览**：远端/大图 JPEG 先读 512 KiB 文件头发送 EXIF 缩略图（按 EXIF 方向旋转），全图完成后自动替换为清晰图。
+- **共享目录缓存**：查看器扫描、文件浏览器列表、目录树对同一目录只枚举一次（Windows `FindFirstFileExW + FIND_FIRST_EX_LARGE_FETCH`，无逐文件 stat；10 秒缓存，刷新/监听自动失效）。`Z:\角色库` 根 2390 项一次枚举约 0.28 秒。
+- **远端递归扫描**：改为顺序 BFS + 共享缓存，避免并行目录请求风暴。
+- **NAS 预取策略**：邻图预取窗口限制 ±1，跳过 >32 MiB 的邻居文件；远端路径不在引擎线程同步 stat。
+- **扫描结束保留在途加载**：列表重排时按路径重映射并保留正在加载的当前图，不再取消后重读整张图；修复了重映射后在途结果被丢弃的问题。
+- **缩略图**：远端 JPEG 优先从 512 KiB 头读取 EXIF 缩略图，否则 TurboJPEG DCT 缩放；本地缩略图磁盘缓存（`%LOCALAPPDATA%\nsh-image-viewer\thumb-cache`，不写 NAS 共享，超过 4096 个自动按最旧裁剪）；滚动时自动丢弃不可见行的排队任务。
+- **滚轮/上下翻图顺序与文件浏览器一致**：统一为 Explorer 风格自然排序（数字按数值比较，如 img2 在 img10 前；忽略 ASCII 大小写），不再按路径字节序导致与文件浏览器显示顺序不同。
 
-## Highlights
-- **Native NSH UI** (Win32 / Direct2D / DirectWrite): 10-tab settings panel, modal dialogs, config-driven context menu, the app's own auto-hiding title bar option, tray, single instance, i18n (en / zh-CN / zh-TW / zh-HK).
-- **Full upstream feature set**: 60+ image formats (JPEG, PNG, GIF, WebP, TIFF, JPEG XL, AVIF, HEIF/HEIC, OpenEXR, Radiance HDR, PSD/PSB with all blend modes, 60+ camera RAW), HDR decoding with SDR tone mapping + EV control, gigapixel tiled rendering, background preload, animations, slideshow, 8 transitions, EXIF/XMP viewer, pixel inspector, wallpaper, printing, file associations, copy/cut, delete (recycle bin / permanent), custom hotkeys and context menu.
-- **Custom wgpu 30 renderer** (`siv-render`): SDR/HDR planes, tiled drawing, GPU compute jobs (RAW demosaic, PSD layer blend, ISO/Ultra HDR gain-map compose), 8 WGSL transitions, transition snapshots, HDR tiles, adaptive upload budgets.
-- **Background music** (MP3/FLAC/OGG/WAV/AAC/M4A/APE, CUE sheets, m3u): five-key transport bar, car-audio previous-track rule, music HUD with auto-hide, device selection.
-- **Directory browser** (ported from VeloFiles, MIT): address bar / breadcrumbs / history, places & drives, file-type icons, worker thumbnails, Windows shell context menu, file-system watch auto-refresh, detached window.
-- **VeloFiles-style appearance settings**: theme (system / light / dark / dark gray), accent color (system, 6 presets, custom hex), color styles (vibrant / ambient / soft / monochrome), window material (solid / Mica / Mica Alt / Acrylic), installed font picker and font-size presets.
-- **More**: drag files/folders from Explorer onto the window, new gradient app icon, quick functions in the right-click menu (goto, settings, zoom, fit/original, fullscreen — image actions are disabled while no image is loaded), in-app updates (signed manifest, verified download, install & restart), crash reports, background settings saver.
-- **Settings layout**: every listed setting fills one row with a fixed-width right-aligned control column; help notes sit on their own line below.
-- **Installer**: Start Menu and desktop shortcuts are named 图片查看器 (Simplified Chinese), 圖片查看器 (Traditional Chinese, Taiwan), 圖片檢視器 (Traditional Chinese, Hong Kong/Macau) or Image Viewer (other system languages).
+## 界面与安装
+- 右键菜单：跳转、设置、放大/缩小/重置、适应/原始切换、全屏等快捷功能；滚轮/鼠标类快捷键不再导致菜单崩溃；未加载图片时图像相关菜单项自动置灰。
+- 设置项一行排满（固定控制列对齐），说明文字另起一行。
+- 安装包快捷方式按系统语言命名：图片查看器（简中）、圖片查看器（繁中台湾）、圖片檢視器（繁中港澳）、Image Viewer（其他语言），安装时清理旧 `nsh-image-viewer.lnk`。
+- 项目文档改为仅中文；法律文本（LICENSE、THIRD-PARTY-NOTICES）保留英文。
 
-## Notes
-- Windows 10 (1809+) / 11 x64 with a DX12 GPU. No native HDR swap-chain output (HDR files are tone-mapped to SDR); Windows 7 is not supported.
-- Installer is per-user; the portable zip writes `siv_settings.yaml` next to the executable.
-- License: GPL-3.0-only. Based on SimpleImageViewer by z16166 (GPL-3.0-only); file-browser and appearance features adapted from VeloFiles by shixiaozhong (MIT).
+## 说明
+- 仅支持 Windows 10 1809+ / 11 x64（DX12）；无原生 HDR 交换链输出（HDR 文件色调映射为 SDR）。
+- 许可证：GPL-3.0-only。基于 z16166 的 SimpleImageViewer；文件浏览器与部分外观功能改编自 VeloFiles（MIT）。

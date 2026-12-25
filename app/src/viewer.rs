@@ -562,10 +562,12 @@ impl AppState {
         if previous_stage != snap.loading.stage {
             log::debug!(
                 target: "app.startup",
-                "stage {:?} -> {:?} at +{} ms",
+                "stage {:?} -> {:?} at +{} ms (index {} file {:?})",
                 previous_stage,
                 snap.loading.stage,
-                startup_mark()
+                startup_mark(),
+                snap.index,
+                snap.file_name
             );
         }
         set_changed(&self.error, snap.error.clone());

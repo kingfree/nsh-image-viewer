@@ -10,7 +10,6 @@
 use std::cmp::Ordering;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::icons::{FileKind, TypeLabel};
 
@@ -126,51 +125,7 @@ impl BrowserEntry {
 ///
 /// Ported from VeloFiles `compareNatural` (Intl.Collator numeric) without a locale
 /// dependency.
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut left = a.chars().peekable();
-    let mut right = b.chars().peekable();
-    loop {
-        match (left.peek().copied(), right.peek().copied()) {
-            (None, None) => break,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(l), Some(r)) => {
-                if l.is_ascii_digit() && r.is_ascii_digit() {
-                    let mut lnum = String::new();
-                    while let Some(c) = left.peek().copied().filter(char::is_ascii_digit) {
-                        lnum.push(c);
-                        left.next();
-                    }
-                    let mut rnum = String::new();
-                    while let Some(c) = right.peek().copied().filter(char::is_ascii_digit) {
-                        rnum.push(c);
-                        right.next();
-                    }
-                    let ltrim = lnum.trim_start_matches('0');
-                    let rtrim = rnum.trim_start_matches('0');
-                    let ord = ltrim.len().cmp(&rtrim.len()).then_with(|| ltrim.cmp(rtrim));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    left.next();
-                    right.next();
-                    let ord = lower_char(l).cmp(&lower_char(r));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-            }
-        }
-    }
-    // Case- and zero-padding-insensitive tie-break for deterministic ordering.
-    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
-}
-
-fn lower_char(c: char) -> char {
-    let mut lower = c.to_lowercase();
-    lower.next().unwrap_or(c)
-}
+pub use siv_core::natural_sort::natural_cmp;
 
 /// Whether `entry` passes the visibility filter.
 pub fn filter_allows(entry: &BrowserEntry, filter: ListFilter) -> bool {
@@ -236,52 +191,27 @@ pub fn sort_entries(entries: &mut [BrowserEntry], sort: BrowserSort) {
 }
 
 #[cfg(windows)]
-fn attributes_of(meta: &std::fs::Metadata) -> (bool, bool) {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-    let attrs = meta.file_attributes();
-    (
-        attrs & FILE_ATTRIBUTE_HIDDEN != 0,
-        attrs & FILE_ATTRIBUTE_SYSTEM != 0,
-    )
-}
-
-#[cfg(not(windows))]
-fn attributes_of(_meta: &std::fs::Metadata) -> (bool, bool) {
-    (false, false)
-}
-
-fn modified_unix(meta: &std::fs::Metadata) -> Option<i64> {
-    meta.modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs() as i64)
-}
-
 /// Reads `dir` into browser rows (folders + images, or images only depending on
 /// `filter.mode`; hidden/system rows are kept and flagged, [`filter_entries`] hides them).
 ///
 /// Image files obey the viewer scanner's rules: supported extension, regular file, at least
-/// `MIN_IMAGE_FILE_BYTES`, not an offline/cloud placeholder. Runs on a blocking worker.
+/// `MIN_IMAGE_FILE_BYTES`, not an offline/cloud placeholder. Runs on a blocking worker
+/// through the shared directory cache, so the viewer scanner / folder tree enumerating the
+/// same folder at the same time share one network listing.
 pub fn read_browser_entries(dir: &Path, filter: ListFilter) -> Result<Vec<BrowserEntry>, String> {
-    let read = std::fs::read_dir(dir).map_err(|err| err.to_string())?;
-    let mut entries = Vec::new();
-    for entry in read.flatten() {
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy().into_owned();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let path = entry.path();
-        let (hidden, system) = attributes_of(&meta);
-        let modified = modified_unix(&meta);
-        if meta.is_dir() {
-            if filter.mode == ListMode::ImagesOnly {
+    let listing = siv_core::dir_cache::load_directory(dir, None)?;
+    let mut entries = Vec::with_capacity(listing.entries.len());
+    for entry in &listing.entries {
+        let name = entry.name.to_string_lossy().into_owned();
+        let hidden = entry.is_hidden();
+        let system = entry.is_system();
+        let modified = entry.modified_unix;
+        if entry.is_directory() {
+            if entry.is_reparse || filter.mode == ListMode::ImagesOnly {
                 continue;
             }
             entries.push(BrowserEntry {
-                path,
+                path: entry.path.clone(),
                 name,
                 is_dir: true,
                 is_image: false,
@@ -293,24 +223,20 @@ pub fn read_browser_entries(dir: &Path, filter: ListFilter) -> Result<Vec<Browse
             });
             continue;
         }
-        if !meta.is_file() {
+        if entry.is_reparse || entry.is_offline() {
             continue;
         }
-        let is_image = is_image_name(&name);
-        if !is_image {
+        if !is_image_name(&name) {
             // The browser pane only lists images (plus folders); other file kinds are
             // classified by `file_icons` for future columns but not scanned here.
             continue;
         }
-        let size = meta.len();
+        let size = entry.size;
         if size < siv_core::constants::MIN_IMAGE_FILE_BYTES {
             continue;
         }
-        if siv_core::scanner::is_offline_metadata(&meta) {
-            continue;
-        }
         entries.push(BrowserEntry {
-            path,
+            path: entry.path.clone(),
             name: name.clone(),
             is_dir: false,
             is_image: true,
@@ -327,6 +253,7 @@ pub fn read_browser_entries(dir: &Path, filter: ListFilter) -> Result<Vec<Browse
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     fn entry(name: &str, is_dir: bool, size: u64, modified: Option<i64>) -> BrowserEntry {
         BrowserEntry {

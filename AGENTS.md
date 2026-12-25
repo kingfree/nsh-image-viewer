@@ -1,105 +1,51 @@
-# nsh-image-viewer — agent guide
+# nsh-image-viewer 开发说明
 
-NSH (Rust mode) port of SimpleImageViewer v3.1.7. License: GPL-3.0-only.
-Upstream mirror: branch `main` (tracks `upstream/main`, never commit to it).
-Port integration branch: `nsh`. Feature work: branches `nsh-<name>` in `.worktrees/<name>`.
+SimpleImageViewer v3.1.7 的 NSH（Rust 模式）移植版。许可证：GPL-3.0-only。
+上游镜像分支 `main`（跟踪 `upstream/main`，不要提交）；移植集成分支 `nsh`。
 
-More docs: `README.md` (user-facing), `docs/ARCHITECTURE.md` (crates, threads, data flows),
-`docs/UPSTREAM.md` (upstream merges, vcpkg baseline bumps), `docs/DESIGN.md` (`siv-ui` design
-system), `docs/PACKAGING.md` (release), `docs/CONTRACT-render.md` and each crate's
-`docs/CONTRACT-*.md`.
+## 关键约定
 
-## User-confirmed decisions (2026-12-24)
+- 保留 GPL-3.0-only 许可与全部上游功能；只把 egui / eframe / egui-wgpu 换成 NSH。
+- **引擎/界面线程保持轻量**：解码、目录扫描、YAML 写入、缩略图、GPU 上传不得在组件体或事件处理器里同步执行；GPU 工作交给渲染线程（`CanvasRenderer: GpuRenderer`），通过 `CanvasBridge` / `GpuWaker` 唤醒。
+- 仅 Windows x64（Win10 1809+ / Win11，DX12）。不支持 Win7；无原生 HDR 交换链输出（HDR 解码为浮点后 SDR 色调映射）。
+- 上游文件迁入 `crates/siv-core` 后保持模块路径不变，便于合并上游；改动处加 `// nsh-image-viewer: 说明`。
+- 新文件头部加 `// SPDX-License-Identifier: GPL-3.0-only`；移植自 VeloFiles（MIT）的代码注明出处。
+- 文档只保留中文（`README.md`、`docs/*.md`、本文件、`CHANGELOG.md`、`RELEASE_NOTES.md`）；`LICENSE` 与 `THIRD-PARTY-NOTICES.md` 作为法律文本保留英文。
+- 不要引入 `egui` / `eframe` / `egui_wgpu`；wgpu 类型来自 `nsh_gpu::wgpu`（wgpu 30）。
+- NSH crate 版本 0.11.0；`nsh-platform-windows` 必须带 `shader` 特性（`app/Cargo.toml`）。
+- 运行 cargo/nsh 前导出 `VCPKG_ROOT` 与 `VCPKG_VISUAL_STUDIO_PATH`（见 `docs/PACKAGING.md`）。
 
-- Keep the GPL-3.0-only license and every upstream feature; only replace egui / eframe / egui-wgpu with NSH.
-- **The engine/UI thread stays light**: no decoding, directory scans, YAML writes, thumbnail work or GPU
-  uploads in component bodies or event handlers. Run those on worker threads (loader pool, scanner pool,
-  background saver) and hand results back through channels / `RenderCmd`. GPU work runs on NSH's render
-  thread inside `GpuRenderer::render`; the engine thread only queues `RenderCmd`s and wakes via `GpuWaker`.
-- Windows x64 first. No Windows 7. HDR files are decoded as float and tone-mapped to the 8-bit SDR target;
-  no native HDR swap-chain output for now.
-- Upstream must stay mergeable: don't rename upstream module paths inside `crates/siv-core`; keep upstream
-  files that move into `siv-core` byte-identical unless a documented adaptation is required.
+## 目录
 
-## Layout
+| 路径 | 内容 |
+|---|---|
+| `app/` | NSH Rust 应用（`nsh-app-nsh-image-viewer`）：窗口/托盘/单实例、布局、输入与快捷键、OSD、设置面板、对话框、右键菜单、i18n、音频服务、目录树与图片列表、缩略图、自动更新 |
+| `crates/siv-core/` | 与 egui 无关的上游核心（lib 名 `simple_image_viewer`）：加载池、各格式解码、WIC、HDR/PSB/RAW、扫描器、目录缓存、设置、音频、快捷键/右键菜单模型、打印核心、目录树位置、崩溃 SEH |
+| `crates/siv-viewer/` | 无界面 `ViewerCore`：文件列表、导航、加载门控、图片安装、预加载/缓存、视图变换、分片、HDR、动画、幻灯片、过渡状态机 |
+| `crates/siv-render/` | `CanvasBridge` + `CanvasRenderer: GpuRenderer`（SDR/HDR、分片、转场、计算任务、惰性管线、上传预算） |
+| `crates/siv-tree/` | 无界面目录树模型（位置/磁盘/网络、排序、过滤、工作线程） |
+| `crates/siv-extras/` | EXIF/XMP、像素源、文件操作、壁纸、打印封装、Windows 文件关联 |
+| `crates/siv-browser/` | VeloFiles 移植的浏览器条目/排序/过滤/监听/导航历史 |
+| `crates/siv-ui/` | 设计令牌与控件（`src/theme.json`） |
+| `libraries/*-sys`、`vcpkg*` | vcpkg 静态库绑定（libtiff、libjpeg-turbo、libraw、openexr、libavif、libheif、libjxl、Monkey's Audio） |
+| `locales/`、`assets/`、`docs/`、`scripts/` | 界面翻译；图标/ICC；中文文档；发布与基准脚本 |
 
-| Path | Owner role | Content |
-|---|---|---|
-| `app/` | app | NSH Rust app crate `nsh-app-nsh-image-viewer`: root component `App`, window/tray/single-instance, layout, input/hotkeys, OSD, status bar, ten-tab settings panel, dialogs, context menu, i18n, audio service, persistence |
-| `crates/siv-core/` | core | Upstream egui-free modules (loader pool, HDR decode, PSB/PSD, RAW, scanner, settings, audio, hotkeys, context menu, print core, directory-tree places, WIC, SEH); lib name `simple_image_viewer`; integration tests + `tests/data` |
-| `crates/siv-viewer/` | viewer | Headless `ViewerCore` controller: file list, navigation, result gating, preload/cache, view transform, tiles, HDR state, animation, slideshow, transitions; emits `RenderCmd`s via `RenderSink` |
-| `crates/siv-render/` | render | `CanvasBridge` + `CanvasRenderer: GpuRenderer` (SDR/HDR planes, row-band uploads, tiling, transitions, compute jobs) on NSH's render thread |
-| `crates/siv-tree/` | tree | Headless directory-tree model: node store, Places/drives/network namespaces, sort/filter, keyboard nav, workers |
-| `crates/siv-extras/` | extras | Headless platform services: EXIF/XMP metadata, pixel source, file ops, wallpaper, print wrapper, Windows file associations |
-| `crates/siv-ui/` | ui | Styled controls + design tokens on `nsh-base` (nsh_base has behaviour only); `src/theme.json` |
-| `libraries/*-sys`, `vcpkg.json`, `vcpkg-configuration.json`, `vcpkg-overlays/`, `triplets/`, `patched-crates/vcpkg` | core | Native decode libs (vcpkg manifest mode, `x64-windows-static`); root `Cargo.toml` `[patch.crates-io]` wires `patched-crates/vcpkg` |
-| `locales/`, `assets/`, `docs/`, `scripts/`, `tools/` | shared | i18n yaml; icons/ICC/screenshot; docs (local verification screenshots under `docs/screenshots/` are git-ignored, not committed); fixture generators + `release-windows.ps1` + `ci/copy-vcomp140.ps1`; upstream icon helpers |
-| `nsh.json`, `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `build/msvc-tmp/` | shared | NSH manifest, workspace manifest/lock, MSVC `+crt-static` + `[env]` (`VCPKG_ROOT`, `VCPKG_VISUAL_STUDIO_PATH`, `TMP`/`TEMP`) |
-
-Removed (do not restore): upstream `src/` egui code, root `build.rs`, root `tests/`,
-`patched-crates/{eframe,egui-wgpu,wgpu-core,wgpu-hal}`, `redist/`, `.github/`, `Cross.toml`,
-`cliff.toml`, `.cargo/g++-lld-wrap.sh`, Linux/macOS CI scripts and non-Windows cargo target
-config. `patched-crates/alsa-sys` is a kept-but-unused Linux upstream patch. There is no CI
-workflow; verify locally with the commands below.
-
-## Rules
-
-- No new `egui` / `eframe` / `egui_wgpu` dependencies anywhere. wgpu types come from `nsh_gpu::wgpu` (wgpu 30).
-- NSH crates are 0.11.0. Never invent an NSH API: read the 0.11.0 sources under
-  the resolved 0.11.0 crate sources under `~/.cargo/registry/src` (the `nsh-*` crates in `Cargo.lock`).
-  GPU views only work when `nsh-platform-windows` has feature `shader` (already set in `app/Cargo.toml`).
-- New files start with `// SPDX-License-Identifier: GPL-3.0-only` and a one-line module doc.
-  Upstream files keep their header; add a short `// nsh-image-viewer: <change>` note where adapted.
-- Stay inside your crate/branch. Shared files (`Cargo.toml` workspace, `app/Cargo.toml`, `.cargo/config.toml`)
-  may be edited only when your crate needs it — keep edits minimal to avoid merge conflicts.
-- Commit on your branch with clear messages (`-c user.name=… -c user.email=…` if git asks).
-- Tools: `fastsh` MCP for shell/search; `tools.shell` (bash) for builds; `nsh` CLI on PATH.
-- `siv-ui` owns the look: compose its controls and `theme` tokens in `app/`, never raw colours or
-  `nsh_base` part styling (see `docs/DESIGN.md`).
-
-## Build & verify
+## 验证命令
 
 ```sh
-cd <worktree>
-nsh check                        # workspace check (app + crates; ~30 s warm)
-nsh run                          # run the app on Windows (Win32 backend, DX12 canvas)
-nsh test                         # cargo test + headless TS tests (app is Rust-only)
-nsh package --target windows     # release bundle in .nsh/out/ (see docs/PACKAGING.md)
-
-cargo metadata --format-version 1 --no-deps > /dev/null
+export VCPKG_ROOT='C:/Users/mei/vcpkg'
+export VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community'
+nsh check
 cargo test -p siv-core --lib
-cargo test -p siv-render -p siv-ui -p siv-viewer -p siv-tree -p siv-extras -p siv-core --lib
-cargo test -p siv-core --tests   # format corpus + native dependency checks
+cargo test -p siv-viewer -p siv-render -p siv-ui -p siv-tree -p siv-extras -p siv-browser --lib
+cargo test -p nsh-app-nsh-image-viewer --lib
+bash scripts/check-encoding.sh
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1
 ```
 
-- vcpkg: a git checkout pinned at the baseline in `vcpkg.json` (currently `9818f30`);
-  tool from VS 2022 Community. Export `VCPKG_ROOT` (and `VCPKG_VISUAL_STUDIO_PATH` when the newest
-  Visual Studio lacks the x64 toolset) before cargo/nsh commands.
-- Use VS 2022 (or any Visual Studio with the x64 C++ toolset) for cargo and vcpkg.
-- Before the first `cargo check -p siv-core` / `-p siv-viewer` / `nsh check` in a worktree, install the
-  vcpkg manifest there (from the shared binary cache, ~25 s):
-  `"$VCPKG_ROOT/vcpkg.exe" install --triplet x64-windows-static` (with `VCPKG_ROOT` exported)
-  (run in the worktree root; creates `<worktree>/vcpkg_installed/`, git-ignored).
-- Monkey's Audio SDK: `libraries/monkey-sdk-sys` builds against `3rdparty/monkey-sdk` (upstream CI
-  downloads `MAC_1327_SDK.zip` from monkeysaudio.com). Every worktree needs its own copy
-  (`3rdparty/` is git-ignored). `nsh package` needs the same setup.
-- Headless tests do not load images on screen; visual GPU work must be checked with `nsh run` /
-  `nsh test --target windows`. The packaged exe needs `scripts/release-windows.ps1` for
-  `vcomp140.dll` + installer (see `docs/PACKAGING.md`).
-- `scripts/check-encoding.sh` greps `app crates libraries locales scripts` for mojibake; run it
-  before committing text changes.
-- Upstream merges: `git fetch upstream && git merge upstream/main` into `nsh`; moved files live
-  at `crates/siv-core/src/<upstream src path>`, hand-ported UI/GPU/app code stays in
-  `app/`/`siv-render`/`siv-viewer`/`siv-extras`/`siv-tree`/`siv-ui`. Details and vcpkg
-  baseline steps: `docs/UPSTREAM.md`. Use `git log --follow` for moved files.
+## 已知限制
 
-## Known gaps (ported so far)
-
-- Directory-tree image list + thumbnails: implemented in `app/src/tree_list.rs` + `app/src/thumbs.rs`
-  (raster formats show real thumbnails; TIFF/AVIF/HEIF/JXL/EXR/HDR/PSD/RAW show a format badge placeholder;
-  the list does not apply pairing/recursive-scan rules and does not auto-refresh after file ops).
-- Hotkey UI captures keyboard chords only; wheel/mouse-button chords are read from
-  `siv_hotkeys.yaml` but not captured in the UI.
-- Music transport hotkeys (`Ctrl+Alt+P/Left/Right`) are fixed shell shortcuts, not in the
-  rebindable hotkey model.
-- No native HDR output (SDR tone mapping), no Win7/macOS/Linux, no system-font enumeration.
+- 仅 Windows x64；无原生 HDR 输出；无 Win7/macOS/Linux。
+- 大目录的远端递归扫描已改为顺序 BFS + 缓存列表；本地递归仍用 jwalk。
+- 远端读取暂无 Overlapped I/O 取消与断线重试熔断（列为后续项，见调研文档）。
+- 目录树与图片列表的缩略图目前仍只为光栅格式生成真实缩略图，其余显示格式徽章。

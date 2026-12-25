@@ -358,69 +358,34 @@ fn read_child_directories_with_timeout(path: &Path) -> Result<ChildrenListing, S
     }
 }
 
-fn modified_unix(metadata: &std::fs::Metadata) -> Option<i64> {
-    use std::time::UNIX_EPOCH;
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs() as i64)
-}
-
-fn entry_is_hidden(name: &str, metadata: &std::fs::Metadata) -> bool {
-    if name.starts_with('.') {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
-            return true;
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = metadata;
-    false
-}
-
 /// Read the subdirectories of `path` (skipping symlinks, junctions/reparse traversal
 /// boundaries and upstream's non-browsable system folders) and note whether the folder
 /// directly contains supported image files.
 pub(crate) fn read_child_directories(path: &Path) -> Result<ChildrenListing, String> {
     let mut children = Vec::new();
     let mut contains_images = false;
-    let entries = std::fs::read_dir(path)
+    // Shared cache (FindFirstFileExW + LARGE_FETCH on Windows): no per-file
+    // metadata calls, and the same listing is reused by the viewer scanner and
+    // the browser list when they visit this folder.
+    let listing = siv_core::dir_cache::load_directory(path, None)
         .map_err(|err| format!("{ERR_READ_FAILED_PREFIX}: {err}"))?;
 
-    for entry in entries.flatten() {
-        let child_path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let file_type = meta.file_type();
-        if file_type.is_dir() {
-            if file_type.is_symlink() {
+    for entry in &listing.entries {
+        if entry.is_directory() {
+            if entry.is_reparse {
                 continue;
             }
-            if siv_core::scanner::skip_directory_traversal_entry(
-                &child_path,
-                &file_type,
-                Some(&meta),
-            ) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let hidden = entry_is_hidden(&name, &meta);
+            let name = entry.name.to_string_lossy().into_owned();
+            let hidden = name.starts_with('.') || entry.is_hidden();
             children.push(ChildEntry {
-                path: child_path,
+                path: entry.path.clone(),
                 name,
-                modified_unix: modified_unix(&meta),
-                size_bytes: meta.len(),
+                modified_unix: entry.modified_unix,
+                size_bytes: entry.size,
                 hidden,
             });
         } else if !contains_images
-            && child_path
+            && Path::new(&entry.name)
                 .extension()
                 .is_some_and(siv_core::scanner::is_supported_extension)
         {

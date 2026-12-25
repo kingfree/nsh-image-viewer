@@ -209,7 +209,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// Index the viewer's folder list gives `entries[index]`: the viewer sorts its scanned list
-/// by full path (`siv-viewer` `ScanTarget::Open`: `path.cmp`), and it only contains image
+/// by natural file-name order (same as the browser's default order; `siv-viewer` `ScanTarget::Open`), and it only contains image
 /// files, so folders are skipped. Returns `None` for a folder or out-of-range index.
 pub fn viewer_index_in_path_order(entries: &[ImageEntry], index: usize) -> Option<usize> {
     let entry = entries.get(index)?;
@@ -219,7 +219,11 @@ pub fn viewer_index_in_path_order(entries: &[ImageEntry], index: usize) -> Optio
     Some(
         entries
             .iter()
-            .filter(|other| other.is_image && other.path < entry.path)
+            .filter(|other| {
+                other.is_image
+                    && siv_core::natural_sort::compare_paths_by_name(&other.path, &entry.path)
+                        == std::cmp::Ordering::Less
+            })
             .count(),
     )
 }
@@ -401,6 +405,7 @@ impl AppState {
     pub fn refresh_image_list(&self) {
         let dir = self.image_list.with_untracked(|list| list.dir.clone());
         if let Some(dir) = dir {
+            siv_core::dir_cache::invalidate_dir(&dir);
             self.request_image_list(dir);
         }
     }
@@ -431,14 +436,21 @@ impl AppState {
             return;
         }
         let max_px = current_thumb_px();
-        let mut hub = self.thumbs.borrow_mut();
+        let mut visible_keys = std::collections::HashSet::new();
         for index in first..=end {
             let Some(entry) = entries.get(index) else {
                 continue;
             };
             if entry.is_image && thumbs::thumb_supported(&entry.path) {
-                hub.request(entry_thumb_key(entry, max_px));
+                visible_keys.insert(entry_thumb_key(entry, max_px));
             }
+        }
+        let mut hub = self.thumbs.borrow_mut();
+        // Fast scrolling through a large folder: drop queued work for rows
+        // that are no longer visible instead of decoding every passed row.
+        hub.retain_visible(&visible_keys);
+        for key in visible_keys {
+            hub.request(key);
         }
     }
 

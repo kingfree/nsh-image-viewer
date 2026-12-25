@@ -203,158 +203,6 @@ static SCAN_THREAD_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
         })
 });
 
-/// Outcome of the Windows fast directory enumeration.
-#[cfg(target_os = "windows")]
-enum FastDirScan {
-    /// Enumeration finished and every chunk was handed to the callback.
-    Ok,
-    /// The callback asked to stop (batch delivery failed / cancelled).
-    Stopped,
-    /// The cancel flag was raised while enumerating.
-    Cancelled,
-    /// `FindFirstFileExW` failed; use the standard `read_dir` fallback.
-    Failed,
-}
-
-/// Windows non-recursive directory scan using
-/// `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`: one
-/// enumeration stream with larger fetch buffers on SMB shares and no per-file
-/// `metadata()` calls (size / mtime / attributes come from `WIN32_FIND_DATAW`).
-/// Supported images (same filters as the `read_dir` path: extension, minimum
-/// size, not an offline cloud placeholder, not a symlink/reparse point) are
-/// streamed to `sink` in chunks at most every `SCAN_BATCH_FLUSH_MS` ms or 64
-/// entries, so the first image of a slow NAS folder appears early.
-#[cfg(target_os = "windows")]
-fn fast_scan_directory<F>(dir: &Path, cancel: &AtomicBool, mut sink: F) -> FastDirScan
-where
-    F: FnMut(&mut Vec<(PathBuf, u64, Option<i64>)>) -> bool,
-{
-    use std::mem::MaybeUninit;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::ffi::OsStringExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-        WIN32_FIND_DATAW,
-    };
-
-    fn filetime_to_unix_seconds(ft: windows::Win32::Foundation::FILETIME) -> Option<i64> {
-        let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
-        if ticks == 0 {
-            return None;
-        }
-        // FILETIME: 100 ns intervals since 1601-01-01 UTC.
-        let secs = ticks / 10_000_000;
-        secs.checked_sub(11_644_473_600).map(|v| v as i64)
-    }
-
-    const SEP: u16 = 92; // '\\'
-    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    // Long paths need the verbatim prefix; UNC becomes \\?\UNC\server\share.
-    if pattern.len() >= 240
-        && !(pattern.len() >= 4
-            && pattern[0] == SEP
-            && pattern[1] == SEP
-            && (pattern[2] == u16::from(b'?') || pattern[2] == u16::from(b'.'))
-            && pattern[3] == SEP)
-    {
-        let original = std::mem::take(&mut pattern);
-        if original.starts_with(&[SEP, SEP]) {
-            pattern.extend([SEP, SEP, u16::from(b'?'), SEP, u16::from(b'U'), u16::from(b'N'), u16::from(b'C'), SEP]);
-            pattern.extend_from_slice(&original[2..]);
-        } else {
-            pattern.extend([SEP, SEP, u16::from(b'?'), SEP]);
-            pattern.extend_from_slice(&original);
-        }
-    }
-    const SLASH: u16 = 47; // '/'
-    if !pattern.last().is_some_and(|&c| c == SEP || c == SLASH) {
-        pattern.push(SEP);
-    }
-    pattern.push(b'*' as u16);
-    pattern.push(0);
-
-    let mut data = MaybeUninit::<WIN32_FIND_DATAW>::zeroed();
-    let handle = match unsafe {
-        FindFirstFileExW(
-            PCWSTR(pattern.as_ptr()),
-            FindExInfoBasic,
-            data.as_mut_ptr() as *mut core::ffi::c_void,
-            FindExSearchNameMatch,
-            None,
-            FIND_FIRST_EX_LARGE_FETCH,
-        )
-    } {
-        Ok(handle) => handle,
-        Err(_) => return FastDirScan::Failed,
-    };
-
-    const CHUNK_ENTRIES: usize = 64;
-    const OFFLINE_MASK: u32 = 0x1000 | 0x40000 | 0x400000;
-    let mut chunk: Vec<(PathBuf, u64, Option<i64>)> = Vec::with_capacity(CHUNK_ENTRIES);
-    let mut last_flush = Instant::now();
-    let mut stopped = false;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = unsafe { FindClose(handle) };
-            return FastDirScan::Cancelled;
-        }
-        let entry = unsafe { data.assume_init_ref() };
-        let attrs = entry.dwFileAttributes;
-        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-        if !is_dir && !is_reparse && (attrs & OFFLINE_MASK) == 0 {
-            let name_len = entry
-                .cFileName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.cFileName.len());
-            if name_len > 0 {
-                let name_os = std::ffi::OsString::from_wide(&entry.cFileName[..name_len]);
-                let supported = Path::new(&name_os)
-                    .extension()
-                    .is_some_and(is_supported_extension);
-                if supported {
-                    let len = (u64::from(entry.nFileSizeHigh) << 32)
-                        | u64::from(entry.nFileSizeLow);
-                    if len >= crate::constants::MIN_IMAGE_FILE_BYTES {
-                        chunk.push((
-                            dir.join(&name_os),
-                            len,
-                            filetime_to_unix_seconds(entry.ftLastWriteTime),
-                        ));
-                    }
-                }
-            }
-        }
-        if chunk.len() >= CHUNK_ENTRIES
-            || last_flush.elapsed() >= Duration::from_millis(SCAN_BATCH_FLUSH_MS)
-        {
-            if !chunk.is_empty() {
-                if !sink(&mut chunk) {
-                    stopped = true;
-                    break;
-                }
-                chunk.clear();
-            }
-            last_flush = Instant::now();
-        }
-        if unsafe { FindNextFileW(handle, data.as_mut_ptr()) }.is_err() {
-            break;
-        }
-    }
-    if !stopped && !chunk.is_empty() && !sink(&mut chunk) {
-        stopped = true;
-    }
-    let _ = unsafe { FindClose(handle) };
-    if stopped {
-        FastDirScan::Stopped
-    } else {
-        FastDirScan::Ok
-    }
-}
-
 pub fn scan_directory(
     dir: PathBuf,
     recursive: bool,
@@ -379,23 +227,31 @@ pub fn scan_directory(
             needs_pair_index
         );
         let sorted_files_for_done = Vec::new();
-        // Fast path: non-recursive Windows scan with large-buffer enumeration
-        // (FindFirstFileExW + FIND_FIRST_EX_LARGE_FETCH) and no per-file
-        // metadata calls. Falls through to the standard read_dir path on error.
-        #[cfg(target_os = "windows")]
+        // Fast path: non-recursive scan through the shared directory cache
+        // (FindFirstFileExW + FIND_FIRST_EX_LARGE_FETCH on Windows, zero
+        // per-file metadata calls, shared with the browser list / folder tree).
         if !recursive && !needs_pair_index {
-            let outcome = fast_scan_directory(&dir, &cancel, |chunk| {
-                let mut batch = std::mem::take(chunk);
-                send_scan_batch(
-                    &mut batch,
-                    generation,
-                    &tx,
-                    &cancel,
-                    wake_ui.as_ref(),
-                )
-            });
-            match outcome {
-                FastDirScan::Ok => {
+            let mut on_chunk = |chunk: &[crate::dir_cache::DirEntryInfo]| -> bool {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let mut batch: Vec<(PathBuf, u64, Option<i64>)> = Vec::new();
+                for entry in chunk {
+                    if entry.is_directory() || entry.is_reparse || entry.is_offline() {
+                        continue;
+                    }
+                    let supported = Path::new(&entry.name)
+                        .extension()
+                        .is_some_and(is_supported_extension);
+                    if supported && entry.size >= crate::constants::MIN_IMAGE_FILE_BYTES {
+                        batch.push((entry.path.clone(), entry.size, entry.modified_unix));
+                    }
+                }
+                batch.is_empty()
+                    || send_scan_batch(&mut batch, generation, &tx, &cancel, wake_ui.as_ref())
+            };
+            match crate::dir_cache::load_directory(&dir, Some(&mut on_chunk)) {
+                Ok(_) => {
                     let _ = send_scan_message(
                         &tx,
                         ScanMessage::Done {
@@ -412,13 +268,111 @@ pub fn scan_directory(
                     );
                     return;
                 }
-                FastDirScan::Stopped => return,
-                FastDirScan::Cancelled => {
+                Err(err) if err == crate::dir_cache::DIR_LOAD_CANCELLED => {
                     finish_scan_cancelled(generation, &tx, wake_ui.as_ref());
                     return;
                 }
-                FastDirScan::Failed => {}
+                Err(_) => {}
             }
+        }
+        // Remote/NAS recursive scan: breadth-first with one shared cached
+        // listing at a time instead of jwalk's parallel directory storm, so a
+        // high-latency share is not flooded with concurrent directory reads
+        // and folders already listed by the UI are reused from cache.
+        if recursive && crate::path_location::is_remote_path(&dir) {
+            use std::collections::VecDeque;
+            let mut pending_batch: Vec<(PathBuf, u64, Option<i64>)> =
+                Vec::with_capacity(BATCH_SIZE);
+            let mut pair_index_files: Vec<(PathBuf, u64, Option<i64>)> = Vec::new();
+            let mut last_batch_flush = Instant::now();
+            let mut dirs: VecDeque<PathBuf> = VecDeque::new();
+            dirs.push_back(dir.clone());
+            while let Some(current) = dirs.pop_front() {
+                if cancel.load(Ordering::Relaxed) {
+                    finish_scan_cancelled(generation, &tx, wake_ui.as_ref());
+                    return;
+                }
+                let Ok(listing) = crate::dir_cache::load_directory(&current, None) else {
+                    continue;
+                };
+                for entry in &listing.entries {
+                    if cancel.load(Ordering::Relaxed) {
+                        finish_scan_cancelled(generation, &tx, wake_ui.as_ref());
+                        return;
+                    }
+                    if entry.is_directory() {
+                        if entry.is_reparse
+                            || is_non_browsable_system_directory(&entry.path)
+                        {
+                            continue;
+                        }
+                        dirs.push_back(entry.path.clone());
+                        continue;
+                    }
+                    if entry.is_reparse
+                        || entry.is_offline()
+                        || entry.size < crate::constants::MIN_IMAGE_FILE_BYTES
+                    {
+                        continue;
+                    }
+                    let supported = Path::new(&entry.name)
+                        .extension()
+                        .is_some_and(is_supported_extension);
+                    if !supported {
+                        continue;
+                    }
+                    let row = (entry.path.clone(), entry.size, entry.modified_unix);
+                    if needs_pair_index {
+                        pair_index_files.push(row);
+                        continue;
+                    }
+                    pending_batch.push(row);
+                    if pending_batch.len() >= BATCH_SIZE
+                        || last_batch_flush.elapsed()
+                            >= Duration::from_millis(SCAN_BATCH_FLUSH_MS)
+                    {
+                        if !send_scan_batch(
+                            &mut pending_batch,
+                            generation,
+                            &tx,
+                            &cancel,
+                            wake_ui.as_ref(),
+                        ) {
+                            return;
+                        }
+                        last_batch_flush = Instant::now();
+                    }
+                }
+            }
+            if needs_pair_index {
+                send_scanned_files(
+                    pair_index_files,
+                    paired_raw_jpeg_handling,
+                    paired_psd_jpeg_handling,
+                    generation,
+                    &tx,
+                    &cancel,
+                    wake_ui.as_ref(),
+                );
+            } else if !send_scan_batch(
+                &mut pending_batch,
+                generation,
+                &tx,
+                &cancel,
+                wake_ui.as_ref(),
+            ) {
+                return;
+            }
+            let _ = send_scan_message(
+                &tx,
+                ScanMessage::Done {
+                    generation,
+                    sorted_files: Vec::new(),
+                },
+                &cancel,
+                wake_ui.as_ref(),
+            );
+            return;
         }
         if recursive {
             let mut pair_index_files: Vec<(PathBuf, u64, Option<i64>)> = Vec::new();
@@ -769,7 +723,7 @@ fn send_scan_batch(
     }
     #[cfg(feature = "preload-debug")]
     let send_started = std::time::Instant::now();
-    batch.sort_by(|a, b| a.0.cmp(&b.0));
+    batch.sort_by(|a, b| crate::natural_sort::compare_paths_by_name(&a.0, &b.0));
     #[cfg(feature = "preload-debug")]
     let batch_count = batch.len();
     let files = std::mem::take(batch);
@@ -807,7 +761,7 @@ fn send_scanned_files(
         filter_primary_jpeg_pairs(&mut files, paired_psd_jpeg_handling, is_psd_path);
     }
 
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by(|a, b| crate::natural_sort::compare_paths_by_name(&a.0, &b.0));
     #[cfg(feature = "preload-debug")]
     let total_files = files.len();
     #[cfg(feature = "preload-debug")]

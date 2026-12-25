@@ -96,7 +96,7 @@ if (-not (Test-Path -LiteralPath $Exe)) { throw "Packaged executable not found: 
 
 # Strip user data, logs, crash reports and updater leftovers written next to the exe
 # (a user's settings/hotkeys/context-menu files must never ship).
-foreach ($pattern in @("siv_settings.yaml", "siv_hotkeys.yaml", "siv_context_menu.yaml", "siv_log.txt", "crash_report.txt", "*.log", ".nsh-updater-*")) {
+foreach ($pattern in @("siv_settings.yaml", "siv_hotkeys.yaml", "siv_context_menu.yaml", "siv_log.txt", "crash_report.txt", "*.log", ".nsh-updater-*", "README_CN.md")) {
   Get-ChildItem -LiteralPath $AppDir -Filter $pattern -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 }
 
@@ -108,7 +108,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $AppDir "vcomp140.dll"))) {
 
 # 1b. GPL-3.0 distribution texts next to the exe (the generated .iss installs
 #     everything in the staged directory).
-foreach ($doc in @("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "README_CN.md")) {
+foreach ($doc in @("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md")) {
   $srcDoc = Join-Path $Root $doc
   if (Test-Path -LiteralPath $srcDoc) {
     Copy-Item -LiteralPath $srcDoc -Destination (Join-Path $AppDir $doc) -Force
