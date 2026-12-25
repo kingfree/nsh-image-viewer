@@ -18,4 +18,7 @@ pub enum AppTheme {
     /// Follows the OS dark/light preference. Falls back to Dark on
     /// non-Windows platforms (where detection is not yet implemented).
     System,
+    /// Softer slate-gray dark palette (ported from VeloFiles "dark-gray").
+    #[serde(alias = "dark-gray")]
+    DarkGray,
 }
