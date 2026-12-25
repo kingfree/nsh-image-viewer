@@ -330,6 +330,34 @@ pub struct AppState {
     /// Engine-side thumbnail hub: worker pool + bounded LRU cache.
     pub thumbs: Rc<RefCell<crate::thumbs::ThumbHub>>,
 
+    // --- Directory browser navigation bar + file-system watch (browser_nav.rs / browser_watch.rs).
+    /// Back / forward history of visited folders (see `browser_nav.rs`).
+    pub nav_history: Rc<RefCell<siv_browser::NavHistory>>,
+    /// Bumped when the history changes (Back / Forward button availability).
+    pub nav_rev: Signal<u64>,
+    /// The address bar path input is in inline edit mode.
+    pub nav_editing: Signal<bool>,
+    /// Text currently in the path input.
+    pub nav_draft: Signal<String>,
+    /// Autocomplete suggestions for the current draft (worker-scanned).
+    pub nav_suggestions: Signal<Rc<[siv_browser::PathSuggestion]>>,
+    /// Highlighted suggestion index (-1 = none / typed text wins).
+    pub nav_suggest_index: Signal<i32>,
+    /// Generation of the active autocomplete scan (stale scans are dropped).
+    pub nav_draft_gen: Rc<Cell<u64>>,
+    /// Validation error of the last committed path draft.
+    pub nav_error: Signal<Option<String>>,
+    /// Folder watcher of the currently shown folder (stopped when the folder changes).
+    pub watch: Rc<RefCell<Option<siv_browser::watch::DirWatcher>>>,
+    /// Folder the watcher was started for.
+    pub watch_dir: Rc<RefCell<Option<PathBuf>>>,
+    /// Set by the watcher worker thread when the kernel reports a change.
+    pub watch_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Coalesce / debounce state of pending file-system changes.
+    pub watch_debounce: Rc<RefCell<siv_browser::watch::WatchDebounce>>,
+    /// Token of the armed debounce timer (stale timers are ignored).
+    pub watch_timer: Rc<Cell<u64>>,
+
     // --- In-app updater (updater.rs).
     /// Update phase, available version/notes, progress and pending download.
     pub updater: crate::updater::UpdaterRuntime,
@@ -468,6 +496,19 @@ impl AppState {
             image_list_gen: Rc::new(Cell::new(0)),
             thumb_rev: signal(0),
             thumbs,
+            nav_history: crate::browser_watch::new_nav_history(),
+            nav_rev: signal(0),
+            nav_editing: signal(false),
+            nav_draft: signal(String::new()),
+            nav_suggestions: signal(Rc::from(Vec::new())),
+            nav_suggest_index: signal(-1),
+            nav_draft_gen: Rc::new(Cell::new(0)),
+            nav_error: signal(None),
+            watch: Rc::new(RefCell::new(None)),
+            watch_dir: Rc::new(RefCell::new(None)),
+            watch_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            watch_debounce: Rc::new(RefCell::new(siv_browser::watch::WatchDebounce::new())),
+            watch_timer: Rc::new(Cell::new(0)),
             updater: crate::updater::UpdaterRuntime::new(),
         }
     }
@@ -594,6 +635,11 @@ impl AppState {
             if chord == KeyChord::key(crate::keys::MOD_NONE, Key::F(1)) {
                 self.dispatch(AppAction::ToggleSettings);
             }
+            return;
+        }
+        // Inline address-bar editing owns the keyboard: typing a path never triggers viewer
+        // hotkeys; Tab / arrows pick suggestions, Enter commits and Esc cancels.
+        if self.nav_editing.get_untracked() && self.on_nav_edit_key_event(event) {
             return;
         }
         // Keyboard focus in a directory tree: arrows and F5 drive the tree
