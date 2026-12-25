@@ -57,13 +57,6 @@ fn app_icon_source() -> ImageSrc {
 }
 
 impl AppState {
-    /// Context-menu toggle for the one-line keyboard shortcut guide.
-    pub fn toggle_keyboard_hint(&self) {
-        let next = !self.show_keyboard_hint.get_untracked();
-        self.show_keyboard_hint.set(next);
-        self.queue_save_settings();
-    }
-
     /// Settings toggle: hide the system title bar and use the app's own
     /// auto-revealing overlay title bar (or go back to the system one).
     pub fn set_hide_title_bar(&self, on: bool) {

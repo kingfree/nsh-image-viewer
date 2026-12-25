@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The shell's views: the GPU canvas with the siv-ui OSD layer over it, the
-//! bottom-right hint layer (keyboard shortcut guide + pixel-inspector hover
-//! readout) and the music HUD. The settings panel (`settings_ui`), the modal
+//! bottom-right pixel-inspector hover readout and the music HUD. The settings panel (`settings_ui`), the modal
 //! dialogs (`dialogs`) and the auto-hiding overlay title bar (`title_bar`)
 //! are mounted from the root view.
 
@@ -11,7 +10,6 @@ use siv_ui::prelude::*;
 use siv_ui::theme::tokens;
 use siv_viewer::LoadingStage;
 
-use crate::i18n::tr;
 use crate::osd::OsdLines;
 use crate::state::AppState;
 
@@ -77,7 +75,7 @@ pub fn canvas_area(state: &AppState) -> impl IntoElement + 'static {
                         .child(osd_overlay(&s_osd))
                         // Music HUD strip at the canvas' bottom centre (auto-hidden by the audio service).
                         .child(crate::hud::hud_overlay(&s_hud))
-                        // Bottom-right hints: pixel readout above the keyboard shortcut guide.
+                        // Bottom-right pixel-inspector hover readout.
                         .child(hint_overlay(&s_hint)),
                 ),
         )
@@ -135,14 +133,11 @@ fn osd_optional_line(
 }
 
 /// Bottom-right hint layer over the canvas: the pixel-inspector hover readout
-/// ("x, y  #RRGGBB  RGBA(…)") above the one-line keyboard shortcut guide
-/// (`hint.keyboard`, shown unless hidden via the context menu / settings panel
-/// is open). Both follow the OSD visibility toggle.
+/// ("x, y  #RRGGBB  RGBA(…)"), shown while the OSD is on and no pixel-region
+/// selection is in progress.
 fn hint_overlay(state: &AppState) -> impl IntoElement + 'static {
     let s_hover_cond = state.clone();
     let s_hover_text = state.clone();
-    let s_hint_cond = state.clone();
-    let s_hint_text = state.clone();
 
     view()
         .absolute()
@@ -164,20 +159,6 @@ fn hint_overlay(state: &AppState) -> impl IntoElement + 'static {
                     .text_xs()
                     .text_color(move || tokens().osd_text)
                     .tabular_nums()
-                    .whitespace_nowrap()
-            },
-        ))
-        .child(when(
-            move || {
-                s_hint_cond.osd_visible.get()
-                    && s_hint_cond.show_keyboard_hint.get()
-                    && !s_hint_cond.settings_open.get()
-            },
-            move || {
-                let s = s_hint_text.clone();
-                text(move || tr(&s.locale, "hint.keyboard"))
-                    .text_xs()
-                    .text_color(move || tokens().osd_hint)
                     .whitespace_nowrap()
             },
         ))

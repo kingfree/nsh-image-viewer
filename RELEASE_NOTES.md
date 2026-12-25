@@ -1,6 +1,6 @@
-# nsh-image-viewer v0.1.0
+# nsh-image-viewer v4.0.0
 
-First public release: SimpleImageViewer v3.1.7 ported from egui/eframe to **Native Shell (NSH 0.11, Rust mode)** — GPL-3.0-only.
+First public release (version 4.0.0 continues the upstream SimpleImageViewer 3.x line): SimpleImageViewer v3.1.7 ported from egui/eframe to **Native Shell (NSH 0.11, Rust mode)** — GPL-3.0-only.
 
 ## Highlights
 - **Native NSH UI** (Win32 / Direct2D / DirectWrite): 10-tab settings panel, modal dialogs, config-driven context menu, the app's own auto-hiding title bar option, tray, single instance, i18n (en / zh-CN / zh-TW / zh-HK).
@@ -9,7 +9,8 @@ First public release: SimpleImageViewer v3.1.7 ported from egui/eframe to **Nati
 - **Background music** (MP3/FLAC/OGG/WAV/AAC/M4A/APE, CUE sheets, m3u): five-key transport bar, car-audio previous-track rule, music HUD with auto-hide, device selection.
 - **Directory browser** (ported from VeloFiles, MIT): address bar / breadcrumbs / history, places & drives, file-type icons, worker thumbnails, Windows shell context menu, file-system watch auto-refresh, detached window.
 - **VeloFiles-style appearance settings**: theme (system / light / dark / dark gray), accent color (system, 6 presets, custom hex), color styles (vibrant / ambient / soft / monochrome), window material (solid / Mica / Mica Alt / Acrylic), installed font picker and font-size presets.
-- **More**: drag files/folders from Explorer onto the window, new gradient app icon, one-line keyboard shortcut guide (context-menu toggle), in-app updates (signed manifest, verified download, install & restart), crash reports, background settings saver.
+- **More**: drag files/folders from Explorer onto the window, new gradient app icon, quick functions in the right-click menu (goto, settings, zoom, fit/original, fullscreen — image actions are disabled while no image is loaded), in-app updates (signed manifest, verified download, install & restart), crash reports, background settings saver.
+- **Settings layout**: every listed setting fills one row with a fixed-width right-aligned control column; help notes sit on their own line below.
 
 ## Notes
 - Windows 10 (1809+) / 11 x64 with a DX12 GPU. No native HDR swap-chain output (HDR files are tone-mapped to SDR); Windows 7 is not supported.

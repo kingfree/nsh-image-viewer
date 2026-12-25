@@ -397,6 +397,9 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
         .map(action_id_to_str)
         .unwrap_or("");
 
+    // Items that act on the current image: disabled while no image is loaded.
+    let has_image = state.file_path.get_untracked().is_some();
+
     let item = match id {
         "copy_path" => {
             let s = state.clone();
@@ -446,12 +449,6 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
                 .checked(state.osd_visible.get_untracked())
                 .on_select(move || s.dispatch(AppAction::ToggleOSD))
         }
-        "toggle_keyboard_hint" => {
-            let s = state.clone();
-            plain
-                .checked(state.show_keyboard_hint.get_untracked())
-                .on_select(move || s.toggle_keyboard_hint())
-        }
         _ => {
             let app_action = desc
                 .and_then(|d| d.hotkey_action)
@@ -460,11 +457,46 @@ fn builtin_menu_item(state: &AppState, id: &str) -> Option<MenuItem> {
             plain.on_select(move || s.dispatch(app_action))
         }
     };
+    let item = if builtin_requires_image(id) && !has_image {
+        item.disabled(true)
+    } else {
+        item
+    };
     Some(if action_id.is_empty() {
         item
     } else {
         shortcut_builder(state, item, action_id)
     })
+}
+
+/// Built-in context-menu items that need a loaded image: they are shown disabled
+/// when the viewer has no current image (empty folder, nothing opened yet, or
+/// after the last image was removed). View/app items (fullscreen, settings, OSD,
+/// quit) stay available without an image.
+pub fn builtin_requires_image(id: &str) -> bool {
+    matches!(
+        id,
+        "copy_path"
+            | "copy_file"
+            | "copy_to"
+            | "cut_to"
+            | "view_exif"
+            | "view_xmp"
+            | "goto_image"
+            | "zoom_in"
+            | "zoom_out"
+            | "zoom_reset"
+            | "toggle_scale_mode"
+            | "rotate_ccw"
+            | "rotate_cw"
+            | "hdr_exposure_up"
+            | "hdr_exposure_down"
+            | "delete_to_recycle_bin"
+            | "permanent_delete"
+            | "print_current"
+            | "print_visible"
+            | "set_wallpaper"
+    )
 }
 
 fn custom_menu_item(state: &AppState, entry: &ContextMenuEntry) -> Option<MenuItem> {
@@ -475,7 +507,8 @@ fn custom_menu_item(state: &AppState, entry: &ContextMenuEntry) -> Option<MenuIt
     let label = entry_label(&state.locale, entry);
     let state = state.clone();
     let file_path = state.file_path.get_untracked().map(PathBuf::from);
-    Some(MenuItem::new(label).on_select(move || {
+    let no_image = file_path.is_none();
+    Some(MenuItem::new(label).disabled(no_image).on_select(move || {
         let Some(path) = file_path.clone() else {
             state.note("No image selected");
             return;

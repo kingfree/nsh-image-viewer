@@ -202,8 +202,6 @@ pub struct AppState {
     pub status: Signal<String>,
     /// OSD visibility (Tab toggles it, settings own its default).
     pub osd_visible: Signal<bool>,
-    /// One-line keyboard shortcut guide at the canvas' bottom-right (context menu toggle).
-    pub show_keyboard_hint: Signal<bool>,
     /// Hide the system title bar; the app draws its own auto-revealing title bar.
     pub hide_title_bar: Signal<bool>,
     /// The overlay title bar is currently revealed (pointer at the top edge).
@@ -468,7 +466,6 @@ impl AppState {
             locale,
             status: signal(status),
             osd_visible: signal(true),
-            show_keyboard_hint: signal(true),
             hide_title_bar: signal(false),
             title_bar_visible: signal(false),
             window_maximized: signal(false),

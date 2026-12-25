@@ -163,7 +163,11 @@ pub fn settings_section(
         .child(children)
 }
 
-/// A compact setting row: label on the left, control on the right, 32 pt
+/// Width of the control column in [`setting_row`] / [`setting_row_help`] (points).
+pub const SETTING_CONTROL_COLUMN: f32 = 220.0;
+
+/// One setting row that fills the whole line: label on the left, control in the
+/// fixed-width right-aligned column (so listed settings line up in a grid), 32 pt
 /// minimum height.
 pub fn setting_row(
     title: impl IntoReactive<SharedString>,
@@ -171,21 +175,18 @@ pub fn setting_row(
 ) -> impl IntoElement {
     view()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_x(px(16.0))
-        .gap_y(px(4.0))
         .min_h(px(32.0))
+        .w_full()
         .child(
             text(title)
                 .text_sm()
                 .text_color(move || tokens().foreground)
-                .flex_1()
-                .min_w(px(112.0)),
+                .flex_1(),
         )
         .child(
-            // Fixed-width, right-aligned control column so listed settings line up in a grid.
             view()
                 .w(px(SETTING_CONTROL_COLUMN))
                 .flex_shrink_0()
@@ -195,48 +196,46 @@ pub fn setting_row(
         )
 }
 
-/// Width of the control column in [`setting_row`] / [`setting_row_help`] (points).
-pub const SETTING_CONTROL_COLUMN: f32 = 220.0;
-
-/// A compact setting row with a help line under the label.
+/// A setting row with a help note: the setting itself fills one line (label +
+/// control as in [`setting_row`]), the note follows on its own full-width line
+/// below it.
 pub fn setting_row_help(
     title: impl IntoReactive<SharedString>,
     help: impl IntoReactive<SharedString>,
     control: impl IntoElement,
 ) -> impl IntoElement {
     view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_x(px(16.0))
-        .gap_y(px(4.0))
-        .min_h(px(32.0))
+        .flex_col()
+        .gap(px(2.0))
+        .w_full()
         .py_1()
         .child(
             view()
-                .flex_col()
-                .gap(px(2.0))
-                .flex_1()
-                .min_w(px(160.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_x(px(16.0))
+                .min_h(px(32.0))
+                .w_full()
                 .child(
                     text(title)
                         .text_sm()
-                        .text_color(move || tokens().foreground),
+                        .text_color(move || tokens().foreground)
+                        .flex_1(),
                 )
                 .child(
-                    text(help)
-                        .text_xs()
-                        .text_color(move || tokens().muted_foreground),
+                    view()
+                        .w(px(SETTING_CONTROL_COLUMN))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .justify_end()
+                        .child(control),
                 ),
         )
         .child(
-            // Fixed-width, right-aligned control column so listed settings line up in a grid.
-            view()
-                .w(px(SETTING_CONTROL_COLUMN))
-                .flex_shrink_0()
-                .flex_row()
-                .justify_end()
-                .child(control),
+            text(help)
+                .text_xs()
+                .text_color(move || tokens().muted_foreground)
+                .w_full(),
         )
 }

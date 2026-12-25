@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.1.0] - 2026-12-25
+## [4.0.0] - 2026-12-25
 
 First NSH (Native Shell) 0.11 Rust-mode port of SimpleImageViewer 3.1.7. GPL-3.0-only.
 

@@ -170,7 +170,6 @@ impl AppState {
         self.apply_appearance_now();
         self.load_system_accent();
         self.osd_visible.set(settings.show_osd);
-        self.show_keyboard_hint.set(settings.show_keyboard_hint);
         self.hide_title_bar.set(settings.hide_title_bar);
         self.apply_title_bar_mode();
         self.close_to_tray.set(settings.minimize_to_tray_on_close);
@@ -663,7 +662,6 @@ impl AppState {
         settings.theme = self.scheme.get_untracked().to_app_theme();
         settings.language = self.locale.get_untracked().to_string();
         settings.show_osd = self.osd_visible.get_untracked();
-        settings.show_keyboard_hint = self.show_keyboard_hint.get_untracked();
         settings.hide_title_bar = self.hide_title_bar.get_untracked();
         settings.minimize_to_tray_on_close = self.close_to_tray.get_untracked();
         settings.recursive = self.recursive.get_untracked();

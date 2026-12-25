@@ -39,14 +39,6 @@ pub struct ContextMenuBuiltinDescriptor {
 }
 
 pub const CONTEXT_MENU_BUILTINS: &[ContextMenuBuiltinDescriptor] = &[
-    // nsh-image-viewer: toggles the one-line keyboard shortcut guide overlay.
-    ContextMenuBuiltinDescriptor {
-        id: "toggle_keyboard_hint",
-        label_key: "ctx.toggle_keyboard_hint",
-        source: BuiltinActionSource::ExistingContextMenuOnly,
-        hotkey_action: None,
-        default_enabled: true,
-    },
     ContextMenuBuiltinDescriptor {
         id: "copy_path",
         label_key: "ctx.copy_path",
@@ -89,33 +81,49 @@ pub const CONTEXT_MENU_BUILTINS: &[ContextMenuBuiltinDescriptor] = &[
         hotkey_action: None,
         default_enabled: true,
     },
+    // nsh-image-viewer: the functions of the former bottom-right quick guide live in the
+    // context menu by default (goto, settings, zoom in/out/reset, fit/original toggle).
+    ContextMenuBuiltinDescriptor {
+        id: "goto_image",
+        label_key: "hotkeys.action.toggle_goto",
+        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleGoto),
+        hotkey_action: Some(HotkeyActionId::ToggleGoto),
+        default_enabled: true,
+    },
+    ContextMenuBuiltinDescriptor {
+        id: "open_settings",
+        label_key: "hotkeys.action.toggle_settings",
+        source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleSettings),
+        hotkey_action: Some(HotkeyActionId::ToggleSettings),
+        default_enabled: true,
+    },
     ContextMenuBuiltinDescriptor {
         id: "zoom_in",
         label_key: "hotkeys.action.zoom_in",
         source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ZoomIn),
         hotkey_action: Some(HotkeyActionId::ZoomIn),
-        default_enabled: false,
+        default_enabled: true,
     },
     ContextMenuBuiltinDescriptor {
         id: "zoom_out",
         label_key: "hotkeys.action.zoom_out",
         source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ZoomOut),
         hotkey_action: Some(HotkeyActionId::ZoomOut),
-        default_enabled: false,
+        default_enabled: true,
     },
     ContextMenuBuiltinDescriptor {
         id: "zoom_reset",
         label_key: "hotkeys.action.zoom_reset",
         source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ZoomReset),
         hotkey_action: Some(HotkeyActionId::ZoomReset),
-        default_enabled: false,
+        default_enabled: true,
     },
     ContextMenuBuiltinDescriptor {
         id: "toggle_scale_mode",
         label_key: "hotkeys.action.toggle_scale_mode",
         source: BuiltinActionSource::HotkeyAction(HotkeyActionId::ToggleScaleMode),
         hotkey_action: Some(HotkeyActionId::ToggleScaleMode),
-        default_enabled: false,
+        default_enabled: true,
     },
     ContextMenuBuiltinDescriptor {
         id: "toggle_osd",

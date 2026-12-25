@@ -290,7 +290,6 @@ status.invalid_font: "所選字型檔案不可靠，已恢復至系統預設。"
 
 # Hints (on canvas)
 hint.no_images: "未載入圖片\n按 F1 開啟設定並選擇資料夾"
-hint.keyboard: "F1 — 設定  │  +/- 或滾輪 — 縮放  │  * 重設  │  Z — 適應/原始  │  G — 跳轉  │  F11 — 全螢幕"
 
 # Hotkeys
 hotkeys.search: "搜尋"
@@ -664,7 +663,6 @@ update.error: "更新失敗：%{error}"
 update.auto_note: "啟動時會向 GitHub Releases 檢查一次更新，並以內建公開金鑰驗證簽章。"
 
 # --- 快捷鍵指南開關（右鍵選單）+ 自繪標題列 ---
-ctx.toggle_keyboard_hint: "快捷鍵指南"
 titlebar.section: "視窗標題列"
 titlebar.hide: "隱藏視窗標題列"
 titlebar.hide_help: "自繪標題列（應用程式圖示、快捷功能按鈕、視窗控制按鈕），滑鼠移到視窗頂部時浮現，移開後自動隱藏。"
@@ -783,3 +781,4 @@ browser.place.profile: "個人檔案"
 browser.place.drive: "磁碟機"
 browser.place.network: "網路位置"
 browser.place.folder: "資料夾"
+

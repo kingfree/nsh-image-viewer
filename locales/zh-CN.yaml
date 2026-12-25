@@ -290,7 +290,6 @@ status.invalid_font: "所选字体文件不可靠，已恢复至系统默认。"
 
 # Hints (on canvas)
 hint.no_images: "未加载图片\n按 F1 打开设置并选择文件夹"
-hint.keyboard: "F1 — 设置  │  +/- 或滚轮 — 缩放  │  * 重置  │  Z — 适应/原始  │  G — 跳转  │  F11 — 全屏"
 
 # Hotkeys
 hotkeys.search: "搜索"
@@ -664,7 +663,6 @@ update.error: "更新失败：%{error}"
 update.auto_note: "启动时会向 GitHub Releases 检查一次更新，并用内置公钥校验签名。"
 
 # --- 快捷键指南开关（右键菜单）+ 自绘标题栏 ---
-ctx.toggle_keyboard_hint: "快捷键指南"
 titlebar.section: "窗口标题栏"
 titlebar.hide: "隐藏窗口标题栏"
 titlebar.hide_help: "自绘标题栏（应用图标、快捷功能按钮、窗口控制按钮），鼠标移动到窗口顶部时浮现，移开后自动隐藏。"
@@ -783,3 +781,4 @@ browser.place.profile: "个人资料"
 browser.place.drive: "驱动器"
 browser.place.network: "网络位置"
 browser.place.folder: "文件夹"
+

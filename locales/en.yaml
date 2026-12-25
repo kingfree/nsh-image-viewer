@@ -293,7 +293,6 @@ status.invalid_font: "The chosen font file is unreliable and has been reverted t
 
 # Hints (on canvas)
 hint.no_images: "No images loaded\nPress F1 to open settings and pick a folder"
-hint.keyboard: "F1 — settings  │  +/- or scroll — zoom  │  * reset  │  Z — fit/original  │  G — goto  │  F11 — fullscreen"
 
 # Hotkeys
 hotkeys.search: "Search"
@@ -667,7 +666,6 @@ update.error: "Update failed: %{error}"
 update.auto_note: "Updates are checked once at startup against GitHub Releases and verified with the bundled public key."
 
 # --- Keyboard hint toggle (context menu) + overlay title bar ---
-ctx.toggle_keyboard_hint: "Keyboard shortcuts guide"
 titlebar.section: "Window title bar"
 titlebar.hide: "Hide the window title bar"
 titlebar.hide_help: "Draws the app's own title bar (app icon, quick buttons, window controls) and reveals it when the pointer moves to the top edge."
@@ -786,3 +784,4 @@ browser.place.profile: "Profile"
 browser.place.drive: "Drive"
 browser.place.network: "Network location"
 browser.place.folder: "Folder"
+
