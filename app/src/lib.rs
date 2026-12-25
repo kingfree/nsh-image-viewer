@@ -196,7 +196,10 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
         .flex_1()
         .size_full()
         .flex_col()
-        .bg(move || siv_ui::theme::tokens().background)
+        // The root fill sits behind the GPU canvas: `canvas` equals `background`
+        // in solid mode and becomes translucent over a Mica / Acrylic backdrop,
+        // letting the material show through the image area (Windows Photos style).
+        .bg(move || siv_ui::theme::tokens().canvas)
         .text_color(move || siv_ui::theme::tokens().foreground)
         // The root is a keyboard focus stop and captures every key, so the
         // platform defaults (F11, Ctrl+Q, Tab traversal) do not fire and the

@@ -1447,6 +1447,15 @@ impl AppState {
         let canvas = siv_ui::theme::tokens().canvas;
         let dark = self.scheme.get_untracked().is_dark();
         let c = if dark { canvas.dark } else { canvas.light };
+        if c.a < 0.999 {
+            // Windows Photos-style translucency: with a Mica / Mica Alt / Acrylic
+            // window material the theme's `canvas` token is translucent, so the
+            // GPU frame clears to transparent and the root surface (which fills
+            // with that token) plus the system backdrop show through behind the
+            // image. Solid mode keeps the opaque clear below.
+            self.bridge.set_background([0.0, 0.0, 0.0, 0.0]);
+            return;
+        }
         let rgb = c.to_rgb();
         self.bridge.set_background([rgb.r, rgb.g, rgb.b, 1.0]);
     }

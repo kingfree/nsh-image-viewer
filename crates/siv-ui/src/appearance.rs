@@ -669,6 +669,8 @@ const TINT_DARK: &[(&str, f64)] = &[
 ];
 
 /// Shell surface tokens that become translucent over a Mica / Acrylic backdrop.
+/// `canvas` is the image area behind the photo (Windows Photos-style frosted
+/// translucency); it is slightly clearer than the shell so the material shows.
 const BACKDROP_ALPHA: &[(&str, f64)] = &[
     ("background", 0.72),
     ("card", 0.84),
@@ -678,6 +680,7 @@ const BACKDROP_ALPHA: &[(&str, f64)] = &[
     ("statusbar", 0.60),
     ("muted", 0.62),
     ("secondary", 0.70),
+    ("canvas", 0.62),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1576,12 +1579,13 @@ mod tests {
     }
 
     #[test]
-    fn translucent_backdrop_folds_alpha_into_shell_surfaces_only() {
+    fn translucent_backdrop_folds_alpha_into_shell_surfaces_and_canvas() {
         let (light, dark) =
             build_palette(Scheme::Dark, Accent::Blue, None, None, ColorStyle::Vibrant, true);
         for map in [&light, &dark] {
             for key in [
                 "background",
+                "canvas",
                 "card",
                 "popover",
                 "header",
@@ -1595,17 +1599,22 @@ mod tests {
                     "{key} should be translucent"
                 );
             }
-            // Text, borders, accents and the image canvas stay opaque.
-            for key in ["foreground", "border", "primary", "canvas", "input", "selection"] {
-                if key == "selection" {
-                    continue;
-                }
+            // Text, borders and accents stay opaque.
+            for key in ["foreground", "border", "primary", "input"] {
                 assert!(
                     map_get(map, key).starts_with('#'),
                     "{key} should stay opaque"
                 );
             }
         }
+        assert_eq!(
+            map_get(&dark, "canvas"),
+            with_alpha("#1c1c1c", 0.62)
+        );
+        assert_eq!(
+            map_get(&light, "canvas"),
+            with_alpha("#f3f3f3", 0.62)
+        );
         assert_eq!(
             map_get(&dark, "background"),
             with_alpha("#1c1c1c", 0.72)
