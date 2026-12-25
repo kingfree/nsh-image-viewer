@@ -232,6 +232,105 @@ impl fmt::Display for KeyChord {
     }
 }
 
+/// The unshifted US-layout key that types `c` with Shift, for the punctuation
+/// NSH's keystroke parser accepts only in its `shift+<base>` form.
+fn shifted_base(c: char) -> Option<char> {
+    Some(match c {
+        '~' => '`',
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        _ => return None,
+    })
+}
+
+/// Formats a hotkey config chord (the spelling [`KeyChord::parse`] reads, e.g.
+/// `"Ctrl+K"`, `"F11"`, `"Shift+?"`) as an NSH keystroke for
+/// `MenuItem::shortcut`, or `None` when NSH has no keystroke for it.
+///
+/// Wheel notches and mouse buttons cannot be NSH keystrokes (`MenuItem::shortcut`
+/// panics on `"Ctrl+WheelDown"`), so those chords are simply left out of the
+/// menu's shortcut column. Keys NSH spells differently are rewritten: the plus
+/// key becomes `plus`, `*` and other shifted punctuation become
+/// `shift+<unshifted key>`, and named keys are lowercased.
+pub fn menu_shortcut_text(keys: &str) -> Option<String> {
+    let chord = KeyChord::parse(keys).ok()?;
+    let mut modifiers = chord.modifiers;
+    let key = match chord.key {
+        ChordKey::WheelUp
+        | ChordKey::WheelDown
+        | ChordKey::MouseLeft
+        | ChordKey::MouseRight
+        | ChordKey::MouseMiddle => return None,
+        ChordKey::Key(key) => match key {
+            Key::Char(' ') | Key::Space => "space".to_owned(),
+            Key::Enter => "enter".to_owned(),
+            Key::Escape => "escape".to_owned(),
+            Key::Tab => "tab".to_owned(),
+            Key::Backspace => "backspace".to_owned(),
+            Key::Delete => "delete".to_owned(),
+            Key::Insert => "insert".to_owned(),
+            Key::Up => "up".to_owned(),
+            Key::Down => "down".to_owned(),
+            Key::Left => "left".to_owned(),
+            Key::Right => "right".to_owned(),
+            Key::Home => "home".to_owned(),
+            Key::End => "end".to_owned(),
+            Key::PageUp => "pageup".to_owned(),
+            Key::PageDown => "pagedown".to_owned(),
+            Key::F(n) => format!("f{n}"),
+            // NSH's "plus" is the key that types '=' without Shift.
+            Key::Plus | Key::Char('+') => "plus".to_owned(),
+            Key::Star | Key::Char('*') => {
+                modifiers |= MOD_SHIFT;
+                "8".to_owned()
+            }
+            Key::Char(c) => {
+                let c = c.to_ascii_lowercase();
+                match shifted_base(c) {
+                    Some(base) => {
+                        modifiers |= MOD_SHIFT;
+                        base.to_string()
+                    }
+                    None => c.to_string(),
+                }
+            }
+        },
+    };
+    let mut out = String::new();
+    if modifiers & MOD_CTRL != 0 {
+        out.push_str("ctrl+");
+    }
+    if modifiers & MOD_SHIFT != 0 {
+        out.push_str("shift+");
+    }
+    if modifiers & MOD_ALT != 0 {
+        out.push_str("alt+");
+    }
+    if modifiers & MOD_CMD != 0 {
+        out.push_str("cmd+");
+    }
+    out.push_str(&key);
+    Some(out)
+}
+
 fn modifier_bit(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
     Some(match lower.as_str() {
@@ -1032,5 +1131,63 @@ mod tests {
         let validation = siv_core::hotkeys::validate::validate_hotkey_config(&config);
         let perm = validation.runtime_bindings.iter().find(|b| b.action_id == siv_core::hotkeys::model::HotkeyActionId::PermanentDelete);
         assert!(perm.is_some(), "no runtime binding for PermanentDelete: {:?}", validation.runtime_bindings.iter().map(|b| (b.action_id, b.chord.display_string())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn menu_shortcut_text_skips_wheel_and_mouse_chords() {
+        // MenuItem::shortcut panics on these, so they must never reach it.
+        assert_eq!(menu_shortcut_text("Ctrl+WheelDown"), None);
+        assert_eq!(menu_shortcut_text("Ctrl+WheelUp"), None);
+        assert_eq!(menu_shortcut_text("Alt+WheelDown"), None);
+        assert_eq!(menu_shortcut_text("WheelUp"), None);
+        assert_eq!(menu_shortcut_text("Alt+MouseLeft"), None);
+        assert_eq!(menu_shortcut_text("MouseRight"), None);
+        assert_eq!(menu_shortcut_text("not a chord"), None);
+    }
+
+    #[test]
+    fn menu_shortcut_text_emits_keystrokes_nsh_accepts() {
+        let cases = [
+            ("Ctrl+K", "ctrl+k"),
+            ("ctrl+shift+c", "ctrl+shift+c"),
+            ("F11", "f11"),
+            ("Ctrl+0", "ctrl+0"),
+            ("Space", "space"),
+            ("Delete", "delete"),
+            ("Tab", "tab"),
+            ("+", "plus"),
+            ("Ctrl++", "ctrl+plus"),
+            ("*", "shift+8"),
+            ("?", "shift+/"),
+            ("Shift+?", "shift+/"),
+            ("Ctrl+Shift+?", "ctrl+shift+/"),
+            ("Alt+Up", "alt+up"),
+            ("Cmd+Shift+T", "shift+cmd+t"),
+        ];
+        for (input, expected) in cases {
+            let text = menu_shortcut_text(input)
+                .unwrap_or_else(|| panic!("no menu keystroke for {input:?}"));
+            assert_eq!(text, expected, "input {input:?}");
+            assert!(
+                nsh_core::desktop::Shortcut::parse(&text, false).is_ok(),
+                "NSH rejects {text:?} (from {input:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn every_default_hotkey_chord_formats_to_a_valid_menu_keystroke() {
+        let config = siv_core::hotkeys::model::default_hotkey_config_file();
+        for binding in &config.bindings {
+            for keys in &binding.keys {
+                if let Some(text) = menu_shortcut_text(keys) {
+                    assert!(
+                        nsh_core::desktop::Shortcut::parse(&text, false).is_ok(),
+                        "{} chord {keys:?} -> {text:?} is rejected by NSH",
+                        binding.action_id
+                    );
+                }
+            }
+        }
     }
 }

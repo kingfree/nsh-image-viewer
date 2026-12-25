@@ -1,6 +1,7 @@
-# nsh-image-viewer v4.0.0
+# nsh-image-viewer v4.0.1
 
-First public release (version 4.0.0 continues the upstream SimpleImageViewer 3.x line): SimpleImageViewer v3.1.7 ported from egui/eframe to **Native Shell (NSH 0.11, Rust mode)** — GPL-3.0-only.
+## Fixes
+- **Crash on opening the right-click menu**: fixed a panic (`MenuItem::shortcut: invalid keystroke "Ctrl+WheelDown"`) when a hotkey bound to the mouse wheel or to a key NSH spells differently was shown in the menu. Wheel/mouse bindings are now skipped and the next keyboard chord of the action is shown (e.g. `+` for zoom); `*`/`?`/`+` are rewritten to valid NSH keystrokes. v4.0.1 is the first public release (it continues the upstream SimpleImageViewer 3.x line): SimpleImageViewer v3.1.7 ported from egui/eframe to **Native Shell (NSH 0.11, Rust mode)** — GPL-3.0-only.
 
 ## Highlights
 - **Native NSH UI** (Win32 / Direct2D / DirectWrite): 10-tab settings panel, modal dialogs, config-driven context menu, the app's own auto-hiding title bar option, tray, single instance, i18n (en / zh-CN / zh-TW / zh-HK).

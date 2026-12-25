@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.0.1] - 2026-12-25
+
+### Fixed
+- Opening the right-click menu could crash the app when a hotkey bound to the mouse wheel (e.g. `Ctrl+WheelDown` for zoom in) or to a key NSH spells differently (`*`, `+`, `?`) was displayed in the shortcut column. Menu items now skip wheel/mouse chords, use the next keyboard binding of the action, and format shortcuts as valid NSH keystrokes.
+
 ## [4.0.0] - 2026-12-25
 
 First NSH (Native Shell) 0.11 Rust-mode port of SimpleImageViewer 3.1.7. GPL-3.0-only.

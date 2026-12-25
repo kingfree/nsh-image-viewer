@@ -264,7 +264,9 @@ pub fn entry_label(locale: &nsh_core::element::Signal<&'static str>, entry: &Con
     }
 }
 
-/// Current chord text bound to a hotkey action, for the menu's shortcut column.
+/// Current keyboard chord bound to a hotkey action, formatted for the menu's
+/// shortcut column. Wheel/mouse chords and other chords NSH cannot render are
+/// skipped (picking the next keyboard chord of the binding, if any).
 impl AppState {
     pub fn hotkey_shortcut_for(&self, action_id: &str) -> Option<String> {
         let config = self.hotkey_config.get_untracked();
@@ -272,7 +274,11 @@ impl AppState {
             .bindings
             .iter()
             .find(|b| b.action_id == action_id && b.enabled)
-            .and_then(|b| b.keys.first().cloned())
+            .and_then(|b| {
+                b.keys
+                    .iter()
+                    .find_map(|k| crate::keys::menu_shortcut_text(k))
+            })
     }
 
     /// Copies the current image file to the clipboard as CF_HDROP (Explorer paste /
