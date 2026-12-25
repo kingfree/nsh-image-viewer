@@ -259,6 +259,8 @@ impl AppState {
         // thumbnail workers are drained too).
         self.pump_tree();
         self.pump_thumbs();
+        // Browser navigation history + debounced folder watch (browser_watch.rs).
+        self.pump_browser();
         let cycle = {
             let mut slot = self.viewer.borrow_mut();
             let Some(core) = slot.as_mut() else {

@@ -20,6 +20,7 @@ and bundles or links the following third-party components:
 | libjxl | JPEG XL decode | BSD-3-Clause |
 | Little CMS (lcms2) | ICC colour management | MIT |
 | Monkey's Audio SDK 13.27 (bundled sources in `3rdparty/monkey-sdk/`) | APE audio decode | Monkey's Audio SDK license (see its `License.txt`) |
+| VeloFiles (shixiaozhong, https://github.com/shixiaozhong/VeloFiles, commit 7fd53c2) | Ported/adapted file-browser logic and UI ideas: navigation bar / breadcrumbs / path autocomplete, navigation history, breadcrumb collapsing, file-kind icons and type labels, hidden/system listing and natural sort, Windows shell context menu invocation, `ReadDirectoryChangesW` folder watcher with debounce | MIT |
 | MSVC OpenMP runtime (`vcomp140.dll`, staged by `scripts/release-windows.ps1`) | LibRaw OpenMP | Microsoft Visual Studio redistributable terms |
 | Rust crates (image, rodio, symphonia, lofty, serde, serde_yaml, kamadak-exif, xmpkit, quick-xml, moka, parking_lot, crossbeam-channel, rayon, jwalk, walkdir, windows, winreg, clipboard, trash, wallpaper, printpdf, fonts, …) | Decoding, metadata, audio, platform access | MIT / Apache-2.0 (dual) or their crate licenses |
 

@@ -1,50 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Image list pane for the directory tree: the selected folder's image files with
-//! thumbnail previews, sortable Name / Size / Modified columns and click-to-open.
+//! Browser list pane for the directory tree: the selected folder's sub-folders and image
+//! files with thumbnail previews, Explorer-style Name / Size / Modified / Type columns,
+//! folders + images vs images only mode, hidden/system filter, type icons, click-to-open
+//! and click-folder-to-enter, and the Windows shell context menu on right-click.
 //!
 //! Data flow: selecting a folder in the tree (`TreeSnapshot.selected_fs`, see
-//! `tree_ui::publish_tree`) starts `request_image_list`: the directory is read on a blocking
-//! worker (`read_image_entries`, same supported-extension / size / offline rules as the
-//! viewer's scanner) and the result is sorted on the engine thread with
-//! `siv_tree::sort::sort_order`. A generation counter drops stale listings when the folder
-//! changes. Thumbnails come from `thumbs::ThumbHub`: the virtual list reports its viewable
-//! rows (`on_viewable_items_change`), only those rows request thumbnail jobs, and finished
-//! thumbnails arrive through `AppState::pump_thumbs`.
+//! `tree_ui::publish_tree`) calls `request_image_list`: the folder is listed on a blocking
+//! worker with `siv_browser::read_browser_entries` and sorted on the engine thread with
+//! `siv_browser::sort_entries` (folders first, natural name order). A generation counter
+//! drops stale listings. Thumbnails come from `thumbs::ThumbHub`: the virtual list reports
+//! its viewable rows, only image rows request jobs, and finished thumbnails arrive
+//! through `AppState::pump_thumbs`.
 //!
-//! Interaction: a row click (or ↑/↓/Home/End/Enter while the list has keyboard focus) opens
-//! that image: `ViewerCommand::SelectIndex` when the viewer already shows this folder with
-//! the same file count, else `AppState::open_file` (which opens the image at once and keeps it
-//! current when the parent scan finishes). The row matching the viewer's current file is
-//! highlighted.
+//! Interaction: an image row click (or ↑/↓/Home/End/Enter while the list has keyboard
+//! focus) opens that image; a folder row click enters the folder (viewer + tree selection).
+//! Backspace / Alt+↑ go up, Alt+←/→ and the mouse Back/Forward buttons navigate the
+//! browser history (browser_nav.rs). Right-click opens the native Explorer context menu
+//! with "Open image in viewer" / "Set as gallery folder" / "Open in Explorer" / "Copy path"
+//! appended (shell_menu.rs).
 //!
-//! Layout: embedded sidebar = compact stacked rows below the folder tree; detached window =
-//! columns beside the tree (name / size / modified on one line). Header clicks reuse
-//! `tree_ui::next_sort` (active column flips, another column sorts ascending).
+//! Ported/adapted from VeloFiles (https://github.com/shixiaozhong/VeloFiles, MIT):
+//! `src/components/FileListView.tsx`, `FileColumnsView.tsx`, `FileEntryIcon.tsx`,
+//! `src/format.ts` (sorting, kind labels), `src/store/actionsShell.ts` (shell menu entry).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use nsh_core::element::{ImageSrc, KeyEvent, PressEvent, ViewableItems, blocking, list};
+use nsh_core::element::{AuxClickButton, ImageSrc, KeyEvent, PressEvent, ViewableItems, blocking, list};
 use nsh_core::prelude::*;
-use siv_tree::sort::sort_order;
-use siv_tree::TreeSortColumn;
+use siv_browser::entries::{
+    BrowserEntry, BrowserSort, BrowserSortColumn, ListFilter, ListMode, next_sort, sort_entries,
+};
+use siv_browser::FileKind;
 use siv_ui::prelude::*;
 use siv_ui::theme::tokens;
 use siv_viewer::ViewerCommand;
 
+pub use siv_browser::path::{normalize_path, same_path};
 use crate::i18n::tr;
 use crate::state::AppState;
 use crate::thumbs::{self, ThumbHub, ThumbKey, ThumbSlot};
-use crate::tree_ui::next_sort;
 
-/// Height of one image-list row in points (40 pt thumbnail box + 4 pt padding).
+/// Height of one browser-list row in points (40 pt thumbnail box + 4 pt padding).
 pub const IMAGE_ROW_HEIGHT: f32 = 48.0;
 /// Thumbnail box edge in points.
 pub const THUMB_BOX_PT: f32 = 40.0;
 /// Width of the size column in the detached (columns) layout, points.
-pub const SIZE_COLUMN_PT: f32 = 60.0;
+pub const SIZE_COLUMN_PT: f32 = 64.0;
 /// Width of the modified-time column in the detached (columns) layout, points.
-pub const MODIFIED_COLUMN_PT: f32 = 112.0;
+pub const MODIFIED_COLUMN_PT: f32 = 120.0;
+/// Width of the type column in the detached (columns) layout, points.
+pub const TYPE_COLUMN_PT: f32 = 84.0;
 /// Content padding of the virtual list, points.
 const LIST_PAD_PT: f32 = 4.0;
 /// Default width of the folder-tree column in the detached window, points.
@@ -56,53 +62,28 @@ pub const DETACHED_TREE_WIDTH_MAX: f32 = 420.0;
 /// Rows requested for thumbnails before the list reports its viewable range.
 const INITIAL_THUMB_ROWS: usize = 8;
 
-// ---------------------------------------------------------------------------
-// Pure model helpers (unit-tested)
-// ---------------------------------------------------------------------------
+/// One row of the browser list (sub-folder or image file). Alias of the headless model type.
+pub type ImageEntry = BrowserEntry;
 
-/// One image file row of the list (folders are excluded).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageEntry {
-    pub path: PathBuf,
-    pub name: String,
-    pub size: u64,
-    pub modified_unix: Option<i64>,
-}
+/// Active browser-list sort state (alias kept for existing call sites / tests).
+pub type ImageListSort = BrowserSort;
 
-impl ImageEntry {
-    /// Thumbnail cache key for the requested pixel size.
-    pub fn thumb_key(&self, max_px: u32) -> ThumbKey {
-        ThumbKey {
-            path: self.path.clone(),
-            size: self.size,
-            modified_unix: self.modified_unix,
-            max_px,
-        }
+/// Thumbnail cache key of an image row for the requested pixel size.
+pub fn entry_thumb_key(entry: &ImageEntry, max_px: u32) -> ThumbKey {
+    ThumbKey {
+        path: entry.path.clone(),
+        size: entry.size,
+        modified_unix: entry.modified_unix,
+        max_px,
     }
 }
 
-/// Active image-list sort state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageListSort {
-    pub column: TreeSortColumn,
-    pub ascending: bool,
-}
-
-impl Default for ImageListSort {
-    fn default() -> Self {
-        Self {
-            column: TreeSortColumn::Name,
-            ascending: true,
-        }
-    }
-}
-
-/// Signal state of the image list pane.
+/// Signal state of the browser list pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageListState {
     /// Folder currently listed (the tree's `selected_fs`).
     pub dir: Option<PathBuf>,
-    /// Sorted image rows (shared so row bindings clone cheaply).
+    /// Sorted visible rows (shared so row bindings clone cheaply).
     pub entries: Rc<[ImageEntry]>,
     /// Listing worker is reading the folder.
     pub loading: bool,
@@ -110,6 +91,10 @@ pub struct ImageListState {
     pub error: Option<String>,
     /// Active sort (kept across folder changes; default Name ascending).
     pub sort: ImageListSort,
+    /// Folders + images (default) or images only.
+    pub mode: ListMode,
+    /// Show files / folders with the Hidden or System attribute.
+    pub show_hidden: bool,
 }
 
 impl Default for ImageListState {
@@ -120,77 +105,32 @@ impl Default for ImageListState {
             loading: false,
             error: None,
             sort: ImageListSort::default(),
+            mode: ListMode::FoldersAndImages,
+            show_hidden: false,
         }
     }
 }
 
-/// Visual form of a row's thumbnail cell.
+impl ImageListState {
+    /// Visibility filter currently applied by the list.
+    pub fn filter(&self) -> ListFilter {
+        ListFilter {
+            mode: self.mode,
+            show_hidden: self.show_hidden,
+        }
+    }
+}
+
+/// Visual form of a row's leading 40 pt tile.
 pub enum ThumbDisplay {
     /// Decoded thumbnail pixels from the worker cache.
     Ready(ImageSrc),
-    /// Neutral format badge placeholder (non-raster format or undecodable file).
+    /// Sub-folder tile glyph.
+    Folder,
+    /// Neutral format badge placeholder (non-raster image format or undecodable file).
     Badge(String),
     /// Raster thumbnail requested or about to be requested (skeleton cell).
     Loading,
-}
-
-/// Reads the image files of `dir` (folders excluded). Runs on a blocking worker.
-///
-/// Mirrors the viewer scanner's per-file rules: supported extension
-/// (`siv_core::scanner::is_supported_extension`), a regular file, at least
-/// `MIN_IMAGE_FILE_BYTES`, not an offline/cloud placeholder. Paired RAW/PSD+JPEG filtering is
-/// not applied here: the list shows every image file of the folder (the row click falls back
-/// to `open_file` when the viewer's list length differs).
-pub fn read_image_entries(dir: &Path) -> Result<Vec<ImageEntry>, String> {
-    let read = std::fs::read_dir(dir).map_err(|err| err.to_string())?;
-    let mut entries = Vec::new();
-    for entry in read.flatten() {
-        let file_name = entry.file_name();
-        let name_path = Path::new(&file_name);
-        let Some(ext) = name_path.extension() else {
-            continue;
-        };
-        if !siv_core::scanner::is_supported_extension(ext) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let size = meta.len();
-        if size < siv_core::constants::MIN_IMAGE_FILE_BYTES {
-            continue;
-        }
-        let path = entry.path();
-        if siv_core::scanner::is_offline(&path) {
-            continue;
-        }
-        let modified_unix = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs() as i64);
-        entries.push(ImageEntry {
-            path,
-            name: file_name.to_string_lossy().into_owned(),
-            size,
-            modified_unix,
-        });
-    }
-    Ok(entries)
-}
-
-/// Sorts `entries` in place order using the shared siv-tree comparator (default: Name
-/// ascending; ties keep a stable original-index order mirrored for descending).
-pub fn sort_entries(entries: &mut Vec<ImageEntry>, sort: ImageListSort) {
-    let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
-    let sizes: Vec<u64> = entries.iter().map(|entry| entry.size).collect();
-    let modified: Vec<Option<i64>> = entries.iter().map(|entry| entry.modified_unix).collect();
-    let order = sort_order(entries.len(), sort.column, sort.ascending, &names, &sizes, &modified);
-    let mut slots: Vec<Option<ImageEntry>> = entries.drain(..).map(Some).collect();
-    entries.extend(order.into_iter().filter_map(|index| slots.get_mut(index).and_then(Option::take)));
 }
 
 /// Size column text ("4.7 KB"); empty files are filtered out before this, but 0 stays valid.
@@ -268,37 +208,56 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
-/// Comparable form of a path: forward slashes → backslashes, `\\?\` prefix removed
-/// (`\\?\UNC\server` → `\\server`), trailing separators trimmed (drive roots kept) and
-/// lower-cased on Windows. Used for folder identity and current-image highlight.
-pub fn normalize_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let rest = raw.strip_prefix(r"\\?\UNC\").map(|unc| format!("\\\\{unc}"));
-    let base: &str = rest.as_deref().unwrap_or(&raw);
-    let mut out = base.strip_prefix(r"\\?\").unwrap_or(base).to_string();
-    if cfg!(windows) {
-        out = out.replace('/', "\\");
-    }
-    while out.len() > 3 && out.ends_with(['\\', '/']) {
-        out.pop();
-    }
-    if cfg!(windows) {
-        out = out.to_lowercase();
-    }
-    out
-}
-
-/// Whether two paths name the same location (see [`normalize_path`]).
-pub fn same_path(a: &Path, b: &Path) -> bool {
-    normalize_path(a) == normalize_path(b)
-}
-
 /// Index the viewer's folder list gives `entries[index]`: the viewer sorts its scanned list
-/// by full path (`siv-viewer` `ScanTarget::Open`: `path.cmp`), independent of the image
-/// list's Name / Size / Modified sort. Returns `None` for an out-of-range index.
+/// by full path (`siv-viewer` `ScanTarget::Open`: `path.cmp`), and it only contains image
+/// files, so folders are skipped. Returns `None` for a folder or out-of-range index.
 pub fn viewer_index_in_path_order(entries: &[ImageEntry], index: usize) -> Option<usize> {
     let entry = entries.get(index)?;
-    Some(entries.iter().filter(|other| other.path < entry.path).count())
+    if !entry.is_image {
+        return None;
+    }
+    Some(
+        entries
+            .iter()
+            .filter(|other| other.is_image && other.path < entry.path)
+            .count(),
+    )
+}
+
+/// Index of the next / previous image row starting from `from` (exclusive), skipping
+/// folders; wraps around. `None` when the list has no image rows.
+pub fn next_image_row(entries: &[ImageEntry], from: Option<usize>, forward: bool) -> Option<usize> {
+    let len = entries.len();
+    if len == 0 || !entries.iter().any(|entry| entry.is_image) {
+        return None;
+    }
+    let start = match from {
+        Some(index) => index,
+        None => {
+            return if forward {
+                entries.iter().position(|entry| entry.is_image)
+            } else {
+                entries.iter().rposition(|entry| entry.is_image)
+            };
+        }
+    };
+    let mut cursor = start;
+    for _ in 0..len {
+        cursor = if forward { (cursor + 1) % len } else { (cursor + len - 1) % len };
+        if entries[cursor].is_image {
+            return Some(cursor);
+        }
+    }
+    None
+}
+
+/// First / last image row index.
+pub fn edge_image_row(entries: &[ImageEntry], last: bool) -> Option<usize> {
+    if last {
+        entries.iter().rposition(|entry| entry.is_image)
+    } else {
+        entries.iter().position(|entry| entry.is_image)
+    }
 }
 
 /// Stable row identity for the virtualized list (hash of the normalized path).
@@ -325,7 +284,7 @@ impl AppState {
     }
 
     /// Called from `tree_ui::publish_tree`: lists the tree's selected folder when it differs
-    /// from the folder currently shown in the image list.
+    /// from the folder currently shown in the browser list.
     pub fn sync_image_list_with_selection(&self, selected_fs: Option<&Path>) {
         let Some(dir) = selected_fs else {
             return;
@@ -345,19 +304,19 @@ impl AppState {
         let generation = self.image_list_gen.get().wrapping_add(1);
         self.image_list_gen.set(generation);
         self.thumbs.borrow_mut().cancel_all();
-        let next = {
+        let (filter, next) = {
             let mut next = self.image_list.with_untracked(|list| list.clone());
             next.dir = Some(dir.clone());
             next.entries = Rc::from(Vec::new());
             next.loading = true;
             next.error = None;
-            next
+            (next.filter(), next)
         };
         self.image_list.set(next);
         let state = self.clone();
         let worker_dir = dir.clone();
         self.spawn_task(async move {
-            let result = blocking(move || read_image_entries(&worker_dir))
+            let result = blocking(move || siv_browser::read_browser_entries(&worker_dir, filter))
                 .await
                 .unwrap_or_else(|err| Err(format!("listing worker failed: {err}")));
             if state.image_list_gen.get() != generation {
@@ -367,8 +326,8 @@ impl AppState {
         });
     }
 
-    /// Applies a listing result on the engine thread: sorts, publishes and requests
-    /// thumbnails for the visible rows.
+    /// Applies a listing result on the engine thread: filters (hidden/system), sorts,
+    /// publishes and requests thumbnails for the visible rows.
     fn finish_image_list(&self, dir: PathBuf, result: Result<Vec<ImageEntry>, String>) {
         let same_dir = self
             .image_list
@@ -382,6 +341,9 @@ impl AppState {
             next.loading = false;
             match result {
                 Ok(mut entries) => {
+                    if !next.show_hidden {
+                        entries.retain(|entry| !entry.is_hidden_or_system());
+                    }
                     sort_entries(&mut entries, sort);
                     next.entries = Rc::from(entries);
                     next.error = None;
@@ -398,13 +360,12 @@ impl AppState {
     }
 
     /// Sort-header click: flips the active column, or sorts a new column ascending; keeps the
-    /// listing and re-orders the rows in place.
-    pub fn click_image_sort_column(&self, clicked: TreeSortColumn) {
+    /// listing and re-orders the rows in place (folders first, natural name order).
+    pub fn click_image_sort_column(&self, clicked: BrowserSortColumn) {
         let (sort, entries) = self
             .image_list
             .with_untracked(|list| (list.sort, list.entries.clone()));
-        let (column, ascending) = next_sort(sort.column, sort.ascending, clicked);
-        let next_sort = ImageListSort { column, ascending };
+        let next_sort = next_sort(sort, clicked);
         if next_sort == sort {
             return;
         }
@@ -417,7 +378,26 @@ impl AppState {
         self.ensure_visible_thumbs();
     }
 
-    /// Re-lists the currently shown folder (F5): viewer refresh and list refresh both call this.
+    /// Toggles the list between "folders + images" and "images only" and re-lists the
+    /// current folder on a worker.
+    pub fn toggle_image_list_mode(&self) {
+        let dir = self.image_list.with_untracked(|list| list.dir.clone());
+        self.image_list.update(|list| list.mode = list.mode.toggled());
+        if let Some(dir) = dir {
+            self.request_image_list(dir);
+        }
+    }
+
+    /// Toggles showing files/folders with the Hidden or System attribute and re-lists.
+    pub fn toggle_image_list_hidden(&self) {
+        let dir = self.image_list.with_untracked(|list| list.dir.clone());
+        self.image_list.update(|list| list.show_hidden = !list.show_hidden);
+        if let Some(dir) = dir {
+            self.request_image_list(dir);
+        }
+    }
+
+    /// Re-lists the currently shown folder (F5, watcher, after shell verbs).
     pub fn refresh_image_list(&self) {
         let dir = self.image_list.with_untracked(|list| list.dir.clone());
         if let Some(dir) = dir {
@@ -435,8 +415,8 @@ impl AppState {
     }
 
     /// Requests thumbnail jobs for the rows currently in view (plus the first few rows before
-    /// the list reported its first viewable range). Cheap to call repeatedly: cached, pending
-    /// and non-raster rows are skipped.
+    /// the list reported its first viewable range). Cheap to call repeatedly: cached, pending,
+    /// folder and non-raster rows are skipped.
     pub fn ensure_visible_thumbs(&self) {
         let entries = self.image_list.with_untracked(|list| list.entries.clone());
         if entries.is_empty() {
@@ -456,8 +436,8 @@ impl AppState {
             let Some(entry) = entries.get(index) else {
                 continue;
             };
-            if thumbs::thumb_supported(&entry.path) {
-                hub.request(entry.thumb_key(max_px));
+            if entry.is_image && thumbs::thumb_supported(&entry.path) {
+                hub.request(entry_thumb_key(entry, max_px));
             }
         }
     }
@@ -481,10 +461,10 @@ impl AppState {
         let current = self.file_path.get_untracked()?;
         let current = Path::new(&current);
         self.image_list
-            .with_untracked(|list| list.entries.iter().position(|entry| same_path(&entry.path, current)))
+            .with_untracked(|list| list.entries.iter().position(|entry| !entry.is_dir && same_path(&entry.path, current)))
     }
 
-    /// Takes keyboard focus for the image list (click on a row). Embedded sidebars move DOM
+    /// Takes keyboard focus for the browser list (click on a row). Embedded sidebars move DOM
     /// focus to the list wrapper; the detached window's root already owns the keys.
     pub fn focus_image_list(&self, embedded: bool) {
         if !self.tree_focused.get_untracked() {
@@ -500,23 +480,26 @@ impl AppState {
 
     /// Opens row `index`: `SelectIndex` with the row's index in the viewer's own list (path
     /// order, see [`viewer_index_in_path_order`]) when the viewer already lists this folder
-    /// with the same count (keeps zoom/view, transitions and the image cache), otherwise
-    /// `open_file` (opens the image immediately and keeps it current once the parent folder
-    /// scan finishes).
+    /// with the same image count (keeps zoom/view, transitions and the image cache), otherwise
+    /// `open_file`. Folder rows enter that folder instead.
     pub fn open_image_list_entry(&self, index: usize, entry: &ImageEntry) {
+        if entry.is_dir {
+            self.enter_image_list_folder(&entry.path);
+            return;
+        }
         let (dir, entries) = self
             .image_list
             .with_untracked(|list| (list.dir.clone(), list.entries.clone()));
-        let len = entries.len();
-        if index >= len {
+        if index >= entries.len() || !entry.is_image {
             return;
         }
+        let image_count = entries.iter().filter(|row| row.is_image).count();
         let viewer_on_list = match (dir.as_deref(), self.folder.get_untracked().as_deref()) {
             (Some(list_dir), Some(viewer_dir)) => same_path(list_dir, Path::new(viewer_dir)),
             _ => false,
         };
         let same_gallery = viewer_on_list
-            && self.total.get_untracked() == len
+            && self.total.get_untracked() == image_count
             && !self.scanning.get_untracked()
             && !self.refresh_scanning.get_untracked();
         if same_gallery
@@ -530,6 +513,19 @@ impl AppState {
         self.open_file(entry.path.clone(), "image list");
     }
 
+    /// Enters a sub-folder from a folder row: opens it in the viewer and selects / reveals
+    /// it in the folder tree (which also lists it in this browser pane).
+    pub fn enter_image_list_folder(&self, dir: &Path) {
+        if !dir.is_dir() {
+            self.note(format!("Folder no longer exists: {}", dir.display()));
+            self.refresh_image_list();
+            return;
+        }
+        self.open_folder(dir.to_path_buf(), "image list folder");
+        self.handle_tree_command(siv_tree::TreeCommand::Select(dir.to_path_buf()));
+        self.focus_tree();
+    }
+
     /// Opens row `index` by entry clone (pointer handler).
     fn activate_image_list_row(&self, index: usize, embedded: bool) {
         self.focus_image_list(embedded);
@@ -541,9 +537,19 @@ impl AppState {
         }
     }
 
-    /// Key handling while the image list has keyboard focus: ↑/↓/Home/End open the previous
-    /// / next / first / last row (wrapping like upstream), Enter opens the current row, F5
-    /// refreshes the listing. Returns true when the key was consumed.
+    /// Mouse Back / Forward buttons (aux click) while the browser pane has focus.
+    pub fn on_browser_aux_click(&self, button: AuxClickButton) {
+        match button {
+            AuxClickButton::Back => self.nav_back(),
+            AuxClickButton::Forward => self.nav_forward(),
+            _ => {}
+        }
+    }
+
+    /// Key handling while the browser list has keyboard focus: ↑/↓/Home/End move through
+    /// image rows (folders are skipped and wrap like upstream), Enter opens the current
+    /// image, F5 refreshes, Backspace goes up to the parent folder. Returns true when the
+    /// key was consumed.
     pub fn on_image_list_key_event(&self, event: &KeyEvent) -> bool {
         if !self.image_list_focused.get_untracked() {
             return false;
@@ -553,42 +559,59 @@ impl AppState {
         }
         let name = event.key.as_str();
         let entries = self.image_list.with_untracked(|list| list.entries.clone());
-        let len = entries.len();
         match name {
             "F5" => {
                 self.refresh_image_list();
                 true
             }
-            _ if len == 0 => false,
+            "Backspace" => {
+                self.nav_up();
+                true
+            }
             "ArrowUp" => {
-                let current = self.current_image_list_row();
-                let next = match current {
-                    Some(index) => (index + len - 1) % len,
-                    None => 0,
-                };
-                self.open_image_list_entry(next, &entries[next]);
+                if let Some(next) = next_image_row(&entries, self.current_image_list_row(), false) {
+                    self.open_image_list_entry(next, &entries[next]);
+                }
                 true
             }
             "ArrowDown" => {
-                let current = self.current_image_list_row();
-                let next = match current {
-                    Some(index) => (index + 1) % len,
-                    None => 0,
-                };
-                self.open_image_list_entry(next, &entries[next]);
+                if let Some(next) = next_image_row(&entries, self.current_image_list_row(), true) {
+                    self.open_image_list_entry(next, &entries[next]);
+                }
                 true
             }
             "Home" => {
-                self.open_image_list_entry(0, &entries[0]);
+                if let Some(next) = edge_image_row(&entries, false) {
+                    self.open_image_list_entry(next, &entries[next]);
+                }
                 true
             }
             "End" => {
-                self.open_image_list_entry(len - 1, &entries[len - 1]);
+                if let Some(next) = edge_image_row(&entries, true) {
+                    self.open_image_list_entry(next, &entries[next]);
+                }
                 true
             }
             "Enter" => {
-                let index = self.current_image_list_row().unwrap_or(0).min(len - 1);
-                self.open_image_list_entry(index, &entries[index]);
+                let index = match self.current_image_list_row() {
+                    Some(index) => index,
+                    None => match edge_image_row(&entries, false) {
+                        Some(index) => index,
+                        None => {
+                            // No image rows: Enter on the only folder (if any) enters it.
+                            match entries.iter().position(|entry| entry.is_dir) {
+                                Some(index) => {
+                                    self.enter_image_list_folder(&entries[index].path);
+                                    return true;
+                                }
+                                None => return false,
+                            }
+                        }
+                    },
+                };
+                if let Some(entry) = entries.get(index).cloned() {
+                    self.open_image_list_entry(index, &entry);
+                }
                 true
             }
             _ => false,
@@ -608,15 +631,16 @@ pub enum ImageListMode {
     Columns,
 }
 
-/// The image list pane: title bar ("Images" + count / loading), sort header (Name / Size /
-/// Modified + direction toggle) and the virtualized thumbnail rows with loading / empty /
-/// error placeholders. Used below the embedded folder tree and beside the detached tree.
+/// The browser pane: navigation bar (top), title bar ("Images" + count + folder/hidden
+/// toggles), sort header (Name / Size / Modified / Type + direction) and the virtualized
+/// rows with loading / empty / error placeholders.
 pub fn image_list_panel(state: AppState, mode: ImageListMode, list_ref: ElementRef) -> impl IntoElement + 'static {
     let s_count = state.clone();
     let s_rows = state.clone();
     let s_keys = state.clone();
     let s_view = state.clone();
     let s_empty = state.clone();
+    let s_aux = state.clone();
 
     let rows = list(
         move || s_count.image_list.with(|list| list.entries.len()),
@@ -653,6 +677,10 @@ pub fn image_list_panel(state: AppState, mode: ImageListMode, list_ref: ElementR
         .flex_1()
         .min_h(px(0.0))
         .overflow_hidden()
+        // Mouse Back / Forward buttons navigate the browser history from anywhere in the pane.
+        .on_aux_click(move |event: &AuxClickEvent| s_aux.on_browser_aux_click(event.button))
+        // Navigation bar: Back / Forward / Up / Refresh + breadcrumb / path input.
+        .child(crate::browser_nav::navigation_bar(state.clone()))
         .child(image_list_title_bar(state.clone()))
         .child(image_list_sort_header(state, mode))
         .child(
@@ -668,12 +696,14 @@ pub fn image_list_panel(state: AppState, mode: ImageListMode, list_ref: ElementR
         )
 }
 
-/// Title strip of the image list: "Images" + row count, or "Loading…" while the folder is
-/// being read (mirrors the folder tree's title strip).
+/// Title strip of the browser list: "Images" + row count (image count + folder count), the
+/// "Folders + images" toggle, the "Show hidden files" toggle and a loading caption.
 fn image_list_title_bar(state: AppState) -> impl IntoElement + 'static {
     let s_title = state.clone();
     let s_count = state.clone();
     let s_loading = state.clone();
+    let s_mode = state.clone();
+    let s_hidden = state.clone();
     view()
         .flex_row()
         .items_center()
@@ -690,7 +720,8 @@ fn image_list_title_bar(state: AppState) -> impl IntoElement + 'static {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(strong(move || tr(&s_title.locale, "tree.images")))
+                .min_w(px(0.0))
+                .child(strong(move || tr(&s_title.locale, "browser.title")))
                 .child(when(
                     move || {
                         let list = s_count.image_list.get();
@@ -698,23 +729,64 @@ fn image_list_title_bar(state: AppState) -> impl IntoElement + 'static {
                     },
                     move || {
                         let s = s_count.clone();
-                        caption(move || s.image_list.with(|list| list.entries.len().to_string()))
+                        caption(move || {
+                            let list = s.image_list.get();
+                            let folders = list.entries.iter().filter(|entry| entry.is_dir).count();
+                            let images = list.entries.len() - folders;
+                            if folders > 0 {
+                                rust_i18n::t!("browser.count_with_folders", images = images, folders = folders).into_owned()
+                            } else {
+                                format!("{images}")
+                            }
+                        })
+                        .tabular_nums()
+                        .whitespace_nowrap()
                     },
                 )),
         )
-        .child(when(
-            move || s_loading.image_list.get().loading,
-            move || {
-                let s = s_loading.clone();
-                caption(move || tr(&s.locale, "tree.loading"))
-            },
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(when(
+                    move || s_loading.image_list.get().loading,
+                    move || {
+                        let s = s_loading.clone();
+                        caption(move || tr(&s.locale, "tree.loading"))
+                    },
+                ))
+                .child(
+                    icon_button(
+                        "▣",
+                        move || tr(&s_mode.locale, "browser.toggle_folders"),
+                        ButtonVariant::Ghost,
+                        ControlSize::Small,
+                        {
+                            let s = s_mode.clone();
+                            move || s.toggle_image_list_mode()
+                        },
+                    )
+                    .selected(move || s_mode.image_list.get().mode == ListMode::FoldersAndImages)
+                )
+                .child(
+                    icon_button(
+                        "◑",
+                        move || tr(&s_hidden.locale, "browser.toggle_hidden"),
+                        ButtonVariant::Ghost,
+                        ControlSize::Small,
+                        {
+                            let s = s_hidden.clone();
+                            move || s.toggle_image_list_hidden()
+                        },
+                    )
+                    .selected(move || s_hidden.image_list.get().show_hidden),
+                ),
+        )
 }
 
-/// Sort header: Name / Size / Modified buttons (active column selected, click toggles the
-/// direction) with an asc/desc arrow button. Compact layout mirrors the folder tree's sort
-/// header; columns layout uses the row's column widths (`THUMB_BOX_PT` spacer, flexible
-/// name, fixed size / modified columns) so headers sit directly over their values.
+/// Sort header: Name / Size / Modified (+ Type in the columns layout) buttons with the active
+/// column selected and its direction glyph; clicking the active column flips the direction.
 fn image_list_sort_header(state: AppState, mode: ImageListMode) -> impl IntoElement + 'static {
     let s = state.clone();
     let columns = matches!(mode, ImageListMode::Columns);
@@ -729,18 +801,16 @@ fn image_list_sort_header(state: AppState, mode: ImageListMode) -> impl IntoElem
             let s_inner = s.clone();
             let sort = s_inner.image_list.get().sort;
             let _ = s_inner.locale.get();
-            let column_button = |label_key: &'static str, target: TreeSortColumn, s_btn: AppState| {
+            let column_button = |label_key: &'static str, target: BrowserSortColumn, s_btn: AppState| {
                 button(
                     move || {
                         let base = crate::context_menu::plain_label(&tr(&s_btn.locale, label_key));
-                        if columns {
-                            // Columns layout: the active column carries its direction glyph.
-                            if sort.column == target {
-                                let glyph = if sort.ascending { "▴" } else { "▾" };
-                                return format!("{base} {glyph}");
-                            }
+                        if sort.column == target {
+                            let glyph = if sort.ascending { "▴" } else { "▾" };
+                            format!("{base} {glyph}")
+                        } else {
+                            base
                         }
-                        base
                     },
                     ButtonVariant::Ghost,
                     ControlSize::Small,
@@ -756,29 +826,21 @@ fn image_list_sort_header(state: AppState, mode: ImageListMode) -> impl IntoElem
                     .w_full()
                     .px_1()
                     .child(view().w(px(THUMB_BOX_PT)).flex_shrink_0())
-                    .child(column_button("tree.sort_name", TreeSortColumn::Name, s_inner.clone()).flex_1().min_w(px(0.0)))
-                    .child(column_button("tree.sort_size", TreeSortColumn::Size, s_inner.clone()).w(px(SIZE_COLUMN_PT)).flex_shrink_0())
-                    .child(column_button("tree.sort_modified", TreeSortColumn::Modified, s_inner.clone()).w(px(MODIFIED_COLUMN_PT)).flex_shrink_0())
+                    .child(column_button("tree.sort_name", BrowserSortColumn::Name, s_inner.clone()).flex_1().min_w(px(0.0)))
+                    .child(column_button("tree.sort_size", BrowserSortColumn::Size, s_inner.clone()).w(px(SIZE_COLUMN_PT)).flex_shrink_0())
+                    .child(column_button("tree.sort_modified", BrowserSortColumn::Modified, s_inner.clone()).w(px(MODIFIED_COLUMN_PT)).flex_shrink_0())
+                    .child(column_button("browser.sort_type", BrowserSortColumn::Type, s_inner.clone()).w(px(TYPE_COLUMN_PT)).flex_shrink_0())
                     .into_element();
             }
-            let s_dir = s_inner.clone();
-            let column = sort.column;
-            let (asc_glyph, asc_label) = if sort.ascending {
-                ("▴", "Sort ascending (click for descending)")
-            } else {
-                ("▾", "Sort descending (click for ascending)")
-            };
             view()
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .w_full()
-                .child(column_button("tree.sort_name", TreeSortColumn::Name, s_inner.clone()).flex_1())
-                .child(column_button("tree.sort_size", TreeSortColumn::Size, s_inner.clone()).flex_1())
-                .child(column_button("tree.sort_modified", TreeSortColumn::Modified, s_inner.clone()).flex_1())
-                .child(icon_button(asc_glyph, asc_label, ButtonVariant::Ghost, ControlSize::Small, move || {
-                    s_dir.click_image_sort_column(column);
-                }))
+                .child(column_button("tree.sort_name", BrowserSortColumn::Name, s_inner.clone()).flex_1())
+                .child(column_button("tree.sort_size", BrowserSortColumn::Size, s_inner.clone()).flex_1())
+                .child(column_button("tree.sort_modified", BrowserSortColumn::Modified, s_inner.clone()).flex_1())
+                .child(column_button("browser.sort_type", BrowserSortColumn::Type, s_inner.clone()).flex_1())
                 .into_element()
         }))
 }
@@ -835,19 +897,22 @@ fn empty_list_view(state: AppState) -> AnyElement {
             label(move || tr(&s_label.locale, "tree.list_empty"))
                 .text_color(move || tokens().muted_foreground),
         )
-        .child(caption(move || tr(&s_hint.locale, "tree.empty_hint").clone()))
+        .child(caption(move || tr(&s_hint.locale, "tree.list_empty_hint")))
         .into_element()
 }
 
-/// Current thumbnail cell for `entry`: reads `thumb_rev` so the row rebuilds when a worker
-/// result lands. Non-raster formats always show their format badge; raster rows show the
-/// decoded thumbnail once cached, else a loading skeleton.
+/// Current leading tile for `entry`: folders show the folder glyph, non-raster image
+/// formats their format badge, raster images the decoded thumbnail once cached (else a
+/// loading skeleton). Reads `thumb_rev` so the row rebuilds when a worker result lands.
 fn thumb_display(state: &AppState, entry: &ImageEntry) -> ThumbDisplay {
+    if entry.is_dir {
+        return ThumbDisplay::Folder;
+    }
     let _ = state.thumb_rev.get();
     if !thumbs::thumb_supported(&entry.path) {
         return ThumbDisplay::Badge(thumbs::format_badge_for_path(&entry.path));
     }
-    let key = entry.thumb_key(current_thumb_px());
+    let key = entry_thumb_key(entry, current_thumb_px());
     let slot = state.thumbs.borrow_mut().get(&key);
     match slot {
         Some(ThumbSlot::Ready(src)) => ThumbDisplay::Ready(src),
@@ -856,21 +921,27 @@ fn thumb_display(state: &AppState, entry: &ImageEntry) -> ThumbDisplay {
     }
 }
 
-/// One image row: 40 pt thumbnail cell (decoded preview / format badge / loading skeleton),
-/// file name, size and modified time. The row of the viewer's current image is highlighted.
-/// Rows are composed from `siv_ui` typography helpers and `tokens()` only (the thumbnail box
-/// needs children, which `siv_ui::list_row` does not take).
+/// One browser row: 40 pt tile (thumbnail / format badge / folder glyph / skeleton), name,
+/// size, modified time and type. The row of the viewer's current image is highlighted;
+/// right-click opens the native Explorer context menu for the row's path.
 fn image_row_view(state: AppState, entry: ImageEntry, index: usize, mode: ImageListMode) -> impl IntoElement + 'static {
     let embedded = matches!(mode, ImageListMode::Compact);
-    let selected = state
-        .file_path
-        .get()
-        .is_some_and(|current| same_path(Path::new(&current), &entry.path));
+    let selected = !entry.is_dir
+        && state
+            .file_path
+            .get()
+            .is_some_and(|current| same_path(Path::new(&current), &entry.path));
     let display = thumb_display(&state, &entry);
     let name = entry.name.clone();
-    let size_text = format_size(entry.size);
+    let is_dir = entry.is_dir;
+    let type_text = crate::file_icons::type_label_text(&state.locale, &entry);
+    let size_text = if is_dir { "—".to_string() } else { format_size(entry.size) };
     let modified_text = format_modified(entry.modified_unix);
-    let caption_text = format!("{size_text} · {modified_text}");
+    let caption_text = if is_dir {
+        format!("{type_text} · {modified_text}")
+    } else {
+        format!("{size_text} · {modified_text}")
+    };
 
     let thumb_box = view()
         .flex_row()
@@ -894,6 +965,12 @@ fn image_row_view(state: AppState, entry: ImageEntry, index: usize, mode: ImageL
         ThumbDisplay::Ready(src) => {
             thumb_box.child(image(src).w_full().h_full().object_fit(ResizeMode::Contain))
         }
+        ThumbDisplay::Folder => thumb_box.child(
+            text(FileKind::Folder.glyph())
+                .text_lg()
+                .text_color(move || tokens().muted_foreground)
+                .select_none(),
+        ),
         ThumbDisplay::Badge(badge_text) => thumb_box.child(
             text(badge_text)
                 .text_xs()
@@ -966,10 +1043,25 @@ fn image_row_view(state: AppState, entry: ImageEntry, index: usize, mode: ImageL
                             .whitespace_nowrap(),
                     ),
             )
+            .child(
+                view()
+                    .w(px(TYPE_COLUMN_PT))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .justify_end()
+                    .overflow_hidden()
+                    .child(
+                        caption(move || type_text.clone())
+                            .whitespace_nowrap()
+                            .truncate(),
+                    ),
+            )
             .into_element(),
     };
 
     let s_press = state.clone();
+    let s_menu = state.clone();
+    let row_path = entry.path.clone();
     view()
         .flex_row()
         .items_center()
@@ -990,6 +1082,12 @@ fn image_row_view(state: AppState, entry: ImageEntry, index: usize, mode: ImageL
         .on_press(move |_: &PressEvent| {
             s_press.activate_image_list_row(index, embedded);
         })
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            // Point the browser list at this row's folder first (selection feedback), then
+            // open the native Explorer shell menu for the row's path.
+            let extended = event.modifiers.shift;
+            s_menu.open_path_context_menu(row_path.clone(), false, extended, event.page_position);
+        })
         .child(thumb_box)
         .child(body)
 }
@@ -998,12 +1096,31 @@ fn image_row_view(state: AppState, entry: ImageEntry, index: usize, mode: ImageL
 mod tests {
     use super::*;
 
-    fn entry(name: &str, size: u64, modified: Option<i64>) -> ImageEntry {
+    fn img(name: &str, size: u64, modified: Option<i64>) -> ImageEntry {
         ImageEntry {
             path: PathBuf::from(format!("C:/pics/{name}")),
             name: name.to_string(),
+            is_dir: false,
+            is_image: true,
             size,
             modified_unix: modified,
+            hidden: false,
+            system: false,
+            kind: FileKind::from_name(name, false),
+        }
+    }
+
+    fn dir(name: &str) -> ImageEntry {
+        ImageEntry {
+            path: PathBuf::from(format!("C:/pics/{name}")),
+            name: name.to_string(),
+            is_dir: true,
+            is_image: false,
+            size: 0,
+            modified_unix: Some(1_700_000_000),
+            hidden: false,
+            system: false,
+            kind: FileKind::Folder,
         }
     }
 
@@ -1025,49 +1142,81 @@ mod tests {
     }
 
     #[test]
-    fn viewer_index_follows_path_order_not_list_sort() {
-        // Displayed in size order, while the viewer sorts by full path.
+    fn viewer_index_follows_path_order_and_skips_folders() {
+        // Displayed with a folder first, then images in size order; the viewer sorts images
+        // by full path and has no folders.
         let entries = vec![
-            entry("b.png", 30, None),
-            entry("c.png", 10, None),
-            entry("a.png", 20, None),
+            dir("alpha"),
+            img("b.png", 30, None),
+            img("c.png", 10, None),
+            img("a.png", 20, None),
         ];
-        let mapped: Vec<usize> = (0..entries.len())
-            .map(|i| viewer_index_in_path_order(&entries, i).unwrap())
+        let mapped: Vec<Option<usize>> = (0..entries.len())
+            .map(|i| viewer_index_in_path_order(&entries, i))
             .collect();
-        // a.png is path index 0, b.png 1, c.png 2.
-        assert_eq!(mapped, vec![1, 2, 0]);
-        assert_eq!(viewer_index_in_path_order(&entries, 3), None);
+        // a.png is path index 0, b.png 1, c.png 2; the folder has no viewer index.
+        assert_eq!(mapped, vec![None, Some(1), Some(2), Some(0)]);
+        assert_eq!(viewer_index_in_path_order(&entries, 99), None);
     }
 
     #[test]
-    fn default_sort_is_name_ascending() {
-        let sort = ImageListSort::default();
-        assert_eq!(sort.column, TreeSortColumn::Name);
-        assert!(sort.ascending);
+    fn image_navigation_skips_folders_and_wraps() {
+        let entries = vec![dir("Sub"), img("a.png", 1, None), dir("Sub2"), img("b.png", 1, None), dir("Sub3")];
+        assert_eq!(next_image_row(&entries, Some(1), true), Some(3));
+        assert_eq!(next_image_row(&entries, Some(3), true), Some(1));
+        assert_eq!(next_image_row(&entries, Some(1), false), Some(3));
+        assert_eq!(next_image_row(&entries, None, true), Some(1));
+        assert_eq!(next_image_row(&entries, None, false), Some(3));
+        assert_eq!(edge_image_row(&entries, false), Some(1));
+        assert_eq!(edge_image_row(&entries, true), Some(3));
+        let folders_only = vec![dir("A"), dir("B")];
+        assert_eq!(next_image_row(&folders_only, None, true), None);
+        assert_eq!(edge_image_row(&folders_only, false), None);
     }
 
     #[test]
-    fn read_entries_filters_folders_non_images_and_tiny_files() {
+    fn default_sort_is_name_ascending_with_folders_and_hidden_off() {
+        let state = ImageListState::default();
+        assert_eq!(state.sort, BrowserSort { column: BrowserSortColumn::Name, ascending: true });
+        assert_eq!(state.mode, ListMode::FoldersAndImages);
+        assert!(!state.show_hidden);
+        assert_eq!(state.filter(), ListFilter { mode: ListMode::FoldersAndImages, show_hidden: false });
+    }
+
+    #[test]
+    fn read_entries_lists_folders_and_images_filters_mode_and_hidden() {
         let dir = temp_dir("read");
-        // Supported images (>= MIN_IMAGE_FILE_BYTES, 12 bytes).
         std::fs::write(dir.join("b.png"), vec![0u8; 64]).unwrap();
         std::fs::write(dir.join("A.JPG"), vec![0u8; 128]).unwrap();
         std::fs::write(dir.join("c.webp"), vec![0u8; 20]).unwrap();
         std::fs::write(dir.join("d.tiff"), vec![0u8; 40]).unwrap();
-        // Excluded: a folder named like an image, a text file, a tiny image, no extension.
-        std::fs::create_dir_all(dir.join("folder.png")).unwrap();
+        // Excluded: a text file, a tiny image, no extension.
         std::fs::write(dir.join("notes.txt"), vec![b'x'; 100]).unwrap();
         std::fs::write(dir.join("tiny.png"), vec![0u8; 4]).unwrap();
         std::fs::write(dir.join("noext"), vec![0u8; 100]).unwrap();
+        std::fs::create_dir_all(dir.join("folder.png")).unwrap();
 
-        let mut entries = read_image_entries(&dir).unwrap();
+        let mut entries = siv_browser::read_browser_entries(
+            &dir,
+            ListFilter { mode: ListMode::FoldersAndImages, show_hidden: false },
+        )
+        .unwrap();
         sort_entries(&mut entries, ImageListSort::default());
-        assert_eq!(names(&entries), vec!["A.JPG", "b.png", "c.webp", "d.tiff"]);
-        let a = &entries[0];
+        // Folder first (folders precede files), then images in natural name order.
+        assert_eq!(names(&entries), vec!["folder.png", "A.JPG", "b.png", "c.webp", "d.tiff"]);
+        assert!(entries[0].is_dir && entries[0].kind == FileKind::Folder);
+        let a = &entries[1];
         assert_eq!(a.size, 128);
+        assert!(a.is_image && a.kind == FileKind::Image);
         assert!(a.modified_unix.is_some());
-        assert_eq!(a.path, dir.join("A.JPG"));
+
+        let only_images = siv_browser::read_browser_entries(
+            &dir,
+            ListFilter { mode: ListMode::ImagesOnly, show_hidden: false },
+        )
+        .unwrap();
+        assert_eq!(only_images.len(), 4);
+        assert!(only_images.iter().all(|e| !e.is_dir && e.is_image));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1075,45 +1224,40 @@ mod tests {
     fn read_entries_reports_missing_folder_as_error() {
         let missing = std::env::temp_dir().join(format!("siv-tree-list-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&missing);
-        assert!(read_image_entries(&missing).is_err());
+        assert!(siv_browser::read_browser_entries(&missing, ListFilter::default()).is_err());
     }
 
     #[test]
-    fn sort_by_name_size_and_modified_both_directions() {
+    fn sort_by_name_size_modified_and_type_both_directions() {
         let mut rows = vec![
-            entry("beta.png", 300, Some(100)),
-            entry("Alpha.png", 100, Some(300)),
-            entry("gamma.png", 200, None),
+            img("beta.png", 300, Some(100)),
+            img("Alpha.png", 100, Some(300)),
+            dir("Sub"),
+            img("gamma.png", 200, None),
         ];
-        // Name ascending: case-insensitive.
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Name, ascending: true });
-        assert_eq!(names(&rows), vec!["Alpha.png", "beta.png", "gamma.png"]);
-        // Name descending is the exact mirror.
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Name, ascending: false });
-        assert_eq!(names(&rows), vec!["gamma.png", "beta.png", "Alpha.png"]);
-        // Size ascending / descending.
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Size, ascending: true });
-        assert_eq!(names(&rows), vec!["Alpha.png", "gamma.png", "beta.png"]);
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Size, ascending: false });
-        assert_eq!(names(&rows), vec!["beta.png", "gamma.png", "Alpha.png"]);
-        // Modified ascending: missing timestamp last; descending mirrors it.
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Modified, ascending: true });
-        assert_eq!(names(&rows), vec!["beta.png", "Alpha.png", "gamma.png"]);
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Modified, ascending: false });
-        assert_eq!(names(&rows), vec!["gamma.png", "Alpha.png", "beta.png"]);
-    }
-
-    #[test]
-    fn sort_ties_keep_stable_index_order() {
-        let mut rows = vec![
-            entry("c.png", 10, Some(1)),
-            entry("a.png", 10, Some(1)),
-            entry("b.png", 10, Some(1)),
-        ];
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Size, ascending: true });
-        assert_eq!(names(&rows), vec!["c.png", "a.png", "b.png"]);
-        sort_entries(&mut rows, ImageListSort { column: TreeSortColumn::Size, ascending: false });
-        assert_eq!(names(&rows), vec!["b.png", "a.png", "c.png"]);
+        // Name ascending: folder first, then case-insensitive natural order.
+        sort_entries(&mut rows, ImageListSort { column: BrowserSortColumn::Name, ascending: true });
+        assert_eq!(names(&rows), vec!["Sub", "Alpha.png", "beta.png", "gamma.png"]);
+        // Name descending is the mirror: files first, folder last.
+        sort_entries(&mut rows, ImageListSort { column: BrowserSortColumn::Name, ascending: false });
+        assert_eq!(names(&rows), vec!["gamma.png", "beta.png", "Alpha.png", "Sub"]);
+        // Size ascending / descending (folder first ascending, last descending).
+        sort_entries(&mut rows, ImageListSort { column: BrowserSortColumn::Size, ascending: true });
+        assert_eq!(names(&rows), vec!["Sub", "Alpha.png", "gamma.png", "beta.png"]);
+        sort_entries(&mut rows, ImageListSort { column: BrowserSortColumn::Size, ascending: false });
+        assert_eq!(names(&rows), vec!["beta.png", "gamma.png", "Alpha.png", "Sub"]);
+        // Modified ascending: missing timestamp last among files; descending mirrors.
+        sort_entries(&mut rows, ImageListSort { column: BrowserSortColumn::Modified, ascending: true });
+        assert_eq!(names(&rows), vec!["Sub", "beta.png", "Alpha.png", "gamma.png"]);
+        sort_entries(&mut rows, ImageListSort { column: BrowserSortColumn::Modified, ascending: false });
+        assert_eq!(names(&rows), vec!["gamma.png", "Alpha.png", "beta.png", "Sub"]);
+        // Type: folder first ascending, then by extension (PNG before ... no: all PNG here);
+        // tie-break is natural name order.
+        let mut typed = vec![img("b.jpg", 1, None), img("a.png", 1, None), dir("Dir"), img("c.jpg", 1, None)];
+        sort_entries(&mut typed, ImageListSort { column: BrowserSortColumn::Type, ascending: true });
+        assert_eq!(names(&typed), vec!["Dir", "b.jpg", "c.jpg", "a.png"]);
+        sort_entries(&mut typed, ImageListSort { column: BrowserSortColumn::Type, ascending: false });
+        assert_eq!(names(&typed), vec!["a.png", "b.jpg", "c.jpg", "Dir"]);
     }
 
     #[test]
@@ -1160,11 +1304,11 @@ mod tests {
 
     #[test]
     fn row_identity_is_stable_across_path_spelling() {
-        let mut a = entry("photo.png", 10, Some(1));
+        let mut a = img("photo.png", 10, Some(1));
         a.path = PathBuf::from(r"\\?\C:\Pics\photo.png");
-        let mut b = entry("photo.png", 10, Some(1));
+        let mut b = img("photo.png", 10, Some(1));
         b.path = PathBuf::from(r"C:/pics/PHOTO.PNG");
-        let c = entry("other.png", 10, Some(1));
+        let c = img("other.png", 10, Some(1));
         assert_eq!(entry_identity(&a), entry_identity(&b));
         assert_ne!(entry_identity(&a), entry_identity(&c));
     }

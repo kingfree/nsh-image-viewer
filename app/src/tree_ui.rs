@@ -17,6 +17,10 @@
 //!
 //! TODO(thumbnails): non-raster formats (TIFF/AVIF/HEIF/JXL/EXR/HDR/PSD/RAW) show a neutral
 //! format badge this wave instead of upstream's `directory_tree_strip_cache` GPU previews.
+//!
+//! Ported/adapted from VeloFiles (https://github.com/shixiaozhong/VeloFiles, MIT):
+//! per-place sidebar glyphs (`file_icons::place_glyph`), Up / Back / Forward / copy-path
+//! shortcuts and the Explorer context menu on tree folders (`shell_menu.rs`).
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -57,13 +61,9 @@ const DIVIDER_WIDTH: f32 = 5.0;
 /// Plain-glyph icon for a tree row's kind (the design system's glyph family,
 /// no emoji-presentation glyphs).
 pub fn node_kind_glyph(kind: TreeNodeKind) -> &'static str {
-    match kind {
-        TreeNodeKind::ThisPc => "⊞",
-        TreeNodeKind::Place(_) => "◆",
-        TreeNodeKind::Drive => "▭",
-        TreeNodeKind::Network => "⌁",
-        TreeNodeKind::Folder => "▪",
-    }
+    // Per-place glyphs (Desktop / Documents / Pictures / Downloads / Music / Videos /
+    // Profile) ported from VeloFiles' sidebar icons (see `file_icons::place_glyph`).
+    crate::file_icons::place_glyph(kind)
 }
 
 /// Display label of a row (kind glyph + name).
@@ -256,10 +256,12 @@ impl AppState {
                 settings.tree_nav_selected_dir = selected_fs.clone();
                 settings.tree_nav_selected_namespace_path = selected_namespace;
             });
+            // Image list pane follows a changed tree selection (lists it on a worker when the
+            // selection moved to another folder). Other snapshot updates (loading flags,
+            // expanded children) leave the list alone so address-bar navigation away from the
+            // tree's selected folder is not reverted.
+            self.sync_image_list_with_selection(selected_fs.as_deref());
         }
-        // Image list pane follows the tree's selected folder (lists it on a worker when the
-        // selection moved to another folder).
-        self.sync_image_list_with_selection(selected_fs.as_deref());
     }
 
     /// Hands a `TreeCommand` to the model and republishes the snapshot at once, so
@@ -342,10 +344,51 @@ impl AppState {
     /// keys run first (↑/↓/Home/End/Enter/F5, see `tree_list.rs`); otherwise arrows / F5 →
     /// `TreeCommand::Key`, Esc → leave the tree. Returns true when the key was consumed.
     pub fn on_tree_key_event(&self, event: &KeyEvent) -> bool {
-        if event.modifiers.ctrl || event.modifiers.alt || event.modifiers.cmd {
+        let name = event.key.as_str();
+        // Navigation bar shortcuts (VeloFiles actionsHistory / ExplorerKeymaps): Alt+Left /
+        // Alt+Right = back / forward, Alt+Up = up; they work in the tree and in the list.
+        if event.modifiers.alt && !event.modifiers.ctrl && !event.modifiers.cmd && !event.modifiers.shift {
+            match name {
+                "ArrowLeft" => {
+                    self.nav_back();
+                    return true;
+                }
+                "ArrowRight" => {
+                    self.nav_forward();
+                    return true;
+                }
+                "ArrowUp" => {
+                    self.nav_up();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Ctrl+C copies the focused browser path (list image / selected tree folder);
+        // Ctrl+L / Alt+D focus the editable address bar (VeloFiles "edit path" shortcut).
+        if event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.cmd {
+            if name.eq_ignore_ascii_case("c") {
+                self.copy_browser_path_to_clipboard();
+                return true;
+            }
+            if name.eq_ignore_ascii_case("l") {
+                self.begin_nav_edit();
+                return true;
+            }
             return false;
         }
-        let name = event.key.as_str();
+        if event.modifiers.alt
+            && !event.modifiers.ctrl
+            && !event.modifiers.cmd
+            && !event.modifiers.shift
+            && name.eq_ignore_ascii_case("d")
+        {
+            self.begin_nav_edit();
+            return true;
+        }
+        if event.modifiers.alt || event.modifiers.cmd {
+            return false;
+        }
         if name == "Escape" {
             self.leave_tree_focus();
             return true;
@@ -354,6 +397,11 @@ impl AppState {
             // Unhandled keys (e.g. Left/Right) fall through to the root hotkeys instead of
             // moving the folder tree selection while the image list owns the keyboard.
             return self.on_image_list_key_event(event);
+        }
+        // Backspace = Up (VeloFiles goUp shortcut) in the folder tree.
+        if name == "Backspace" {
+            self.nav_up();
+            return true;
         }
         if let Some(key) = tree_key_for(name) {
             self.handle_tree_command(TreeCommand::Key(key));
@@ -369,6 +417,31 @@ impl AppState {
             }
         }
         false
+    }
+
+    /// Ctrl+C in the browser panel: copies the focused path as text — the list row of the
+    /// viewer's current image while the list has focus, else the tree's selected folder.
+    pub fn copy_browser_path_to_clipboard(&self) {
+        let list_path = if self.image_list_focused.get_untracked() {
+            self.current_image_list_row().and_then(|index| {
+                self.image_list
+                    .with_untracked(|list| list.entries.get(index).map(|entry| entry.path.clone()))
+            })
+        } else {
+            None
+        };
+        let path = list_path.or_else(|| {
+            self.tree_snapshot
+                .with_untracked(|snap| snap.as_ref().and_then(|s| s.selected_fs.clone()))
+        });
+        match path {
+            Some(path) => {
+                let text = path.to_string_lossy().into_owned();
+                let _ = nsh_core::element::set_clipboard_text(&text);
+                self.note("Path copied to clipboard");
+            }
+            None => self.note("No path to copy"),
+        }
     }
 
     /// Sort-header click: applies `TreeCommand::SetSort` with the next sort state.
@@ -420,12 +493,14 @@ pub fn embedded_sidebar(state: AppState) -> impl IntoElement + 'static {
     let width_state = state.clone();
     let tree_state = state.clone();
     let list_state = state.clone();
+    let s_aux = state.clone();
     let tree_ref = state.tree_list_ref;
     let list_ref = state.image_list_ref;
     view()
         .flex_row()
         .h_full()
         .flex_shrink_0()
+        .on_aux_click(move |event: &AuxClickEvent| s_aux.on_browser_aux_click(event.button))
         .child(
             view()
                 .flex_col()
@@ -599,6 +674,7 @@ fn tree_title_bar(state: AppState, embedded: bool) -> impl IntoElement + 'static
     let s_busy = state.clone();
     let s_detach = state.clone();
     let s_close = state.clone();
+    let s_refresh = state.clone();
     view()
         .flex_row()
         .items_center()
@@ -629,6 +705,12 @@ fn tree_title_bar(state: AppState, embedded: bool) -> impl IntoElement + 'static
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .child({
+                    let s_btn = s_refresh.clone();
+                    icon_button("⟳", move || tr(&s_btn.locale, "browser.refresh_tree"), ButtonVariant::Ghost, ControlSize::Small, move || {
+                        s_btn.handle_tree_command(TreeCommand::Refresh(None));
+                    })
+                })
                 .child(when(move || embedded, move || {
                     let s_btn = s_detach.clone();
                     icon_button("⧉", "Open in new window", ButtonVariant::Ghost, ControlSize::Small, move || {
@@ -793,7 +875,19 @@ fn tree_row_view(state: AppState, row: TreeRow) -> impl IntoElement + 'static {
                 }),
         );
     }
-    column
+    // Right-click on a folder opens the native Explorer context menu for that folder
+    // (with "Set as gallery folder" / "Open in Explorer" / "Copy path" appended). Places
+    // sentinels (This PC / Network) have no filesystem path and show the viewer menu instead.
+    let menuable = row.kind != TreeNodeKind::ThisPc && row.path != row.fs_path;
+    let menu_path = row.fs_path;
+    let s_menu = state.clone();
+    column.on_context_menu(move |event: &ContextMenuEvent| {
+        if !menuable {
+            return;
+        }
+        let extended = event.modifiers.shift;
+        s_menu.open_path_context_menu(menu_path.clone(), false, extended, event.page_position);
+    })
 }
 
 /// Detached directory-tree window content: its own focusable root capturing keys
@@ -812,6 +906,7 @@ pub fn detached_tree_window(state: AppState) -> impl IntoElement + 'static {
     let split_drag: Rc<Cell<Option<(f32, f32)>>> = Rc::new(Cell::new(None));
     let tree_state = state.clone();
     let list_state = state.clone();
+    let s_aux = state.clone();
     spawn(async move {
         nsh_core::element::next_frame().await;
         root_ref.focus();
@@ -825,6 +920,7 @@ pub fn detached_tree_window(state: AppState) -> impl IntoElement + 'static {
         .element_ref(&root_ref)
         .focusable(true)
         .capture_keys(KeyCapture::All)
+        .on_aux_click(move |event: &AuxClickEvent| s_aux.on_browser_aux_click(event.button))
         .on_press(move |_: &PressEvent| {
             s_focus.tree_focused.set(true);
         })
@@ -958,16 +1054,21 @@ mod tests {
     fn kind_glyphs_are_distinct_plain_symbols() {
         let kinds = [
             TreeNodeKind::ThisPc,
+            TreeNodeKind::Place(KnownFolderKind::Desktop),
             TreeNodeKind::Place(KnownFolderKind::Documents),
             TreeNodeKind::Place(KnownFolderKind::Pictures),
+            TreeNodeKind::Place(KnownFolderKind::Downloads),
+            TreeNodeKind::Place(KnownFolderKind::Music),
+            TreeNodeKind::Place(KnownFolderKind::Videos),
+            TreeNodeKind::Place(KnownFolderKind::Profile),
             TreeNodeKind::Drive,
             TreeNodeKind::Network,
             TreeNodeKind::Folder,
         ];
         let glyphs: Vec<&str> = kinds.iter().map(|k| node_kind_glyph(*k)).collect();
-        // Places share one glyph (known-folder variants differ only by name).
+        // Every place / root kind has its own glyph (VeloFiles sidebar icon set).
         let unique: std::collections::HashSet<&str> = glyphs.iter().copied().collect();
-        assert_eq!(unique.len(), 5, "{glyphs:?}");
+        assert_eq!(unique.len(), kinds.len(), "{glyphs:?}");
         assert!(glyphs.iter().all(|g| !g.is_empty() && g.chars().count() <= 2));
     }
 
