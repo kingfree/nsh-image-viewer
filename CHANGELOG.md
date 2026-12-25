@@ -6,7 +6,7 @@
 - **共享目录缓存**（`siv-core/src/dir_cache.rs`）：查看器扫描器、文件浏览器列表、目录树对同一目录只枚举一次并共享结果（Windows `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`，元数据直接来自 `WIN32_FIND_DATAW`，无逐文件 stat；10 秒 TTL、单飞并发、刷新/文件监听自动失效）。实测 `Z:\角色库` 根 2390 项一次枚举约 283 ms。
 - **NAS 递归扫描优化**：远端目录递归改为顺序 BFS + 共享目录缓存，避免 jwalk 高并发目录请求风暴。
 - **大目录缩略图裁剪**：滚动时丢弃不再可见行的排队缩略图任务，worker 解码前也会跳过已不需要的任务，避免大 NAS 目录滚动时逐行下载/解码。
-- **滚轮/上下翻图顺序与文件浏览器一致**：查看器图库列表、扫描批次与文件浏览器都使用 Explorer 风格自然排序（`siv-core/src/natural_sort.rs`；数字按数值比较 `img2` < `img10`、忽略 ASCII 大小写），浏览器行点击映射同步更新。
+- **滚轮/上下翻图顺序与文件浏览器一致**：查看器图库列表、扫描批次与文件浏览器默认都使用 Explorer 风格自然排序（`siv-core/src/natural_sort.rs`；数字按数值比较 `img2` < `img10`、忽略 ASCII 大小写）。打开文件管理树后，在图片列表中手动切换排序列/方向或隐藏过滤时，查看器会按列表当前显示顺序重排（`ViewerCommand::ReorderFiles`，保留当前图片、缩放视图与缓存，不重新加载），浏览器行点击映射同步更新。
 - 中文文档整理：文档只保留中文（README、docs、CHANGELOG、RELEASE_NOTES、AGENTS）；LICENSE 与 THIRD-PARTY-NOTICES 作为法律文本保留英文。
 
 ### 修复/改进

@@ -67,7 +67,7 @@ use siv_render::{
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -907,6 +907,7 @@ impl ViewerCore {
             ViewerCommand::OpenFolder { path, recursive } => self.cmd_open_folder(path, recursive),
             ViewerCommand::OpenFile(path) => self.cmd_open_file(path),
             ViewerCommand::Refresh => self.cmd_refresh(),
+            ViewerCommand::ReorderFiles(order) => self.cmd_reorder_files(order),
             ViewerCommand::Next => self.cmd_step(1),
             ViewerCommand::Prev => self.cmd_step(-1),
             ViewerCommand::First => self.cmd_navigate_first(),
@@ -1539,6 +1540,47 @@ impl ViewerCore {
         prefer_index: Option<usize>,
     ) -> bool {
         self.apply_list(new_rows, anchor, prefer_index)
+    }
+
+    /// Reorder the gallery to follow the file browser's displayed image order
+    /// (sort column/direction, hidden filter). All existing files stay in the
+    /// list: order paths present in the list come first in the given order,
+    /// any remaining entries keep their relative order after them. The current
+    /// file stays current and cached assets/in-flight loads are remapped by path.
+    fn cmd_reorder_files(&mut self, order: Vec<PathBuf>) {
+        if self.files.len() <= 1 || order.is_empty() {
+            return;
+        }
+        let old_files = self.files.clone();
+        let by_path: HashMap<&Path, &FileEntry> = old_files
+            .iter()
+            .map(|entry| (entry.path.as_path(), entry))
+            .collect();
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(old_files.len());
+        let mut new_rows: Vec<FileEntry> = Vec::with_capacity(old_files.len());
+        for path in &order {
+            if let Some(entry) = by_path.get(path.as_path())
+                && seen.insert(path.clone())
+            {
+                new_rows.push((*entry).clone());
+            }
+        }
+        for entry in &old_files {
+            if seen.insert(entry.path.clone()) {
+                new_rows.push(entry.clone());
+            }
+        }
+        if new_rows.len() == old_files.len()
+            && new_rows
+                .iter()
+                .zip(old_files.iter())
+                .all(|(new, old)| new.path == old.path)
+        {
+            return;
+        }
+        let anchor = self.current_path();
+        self.apply_list(new_rows, anchor, None);
+        self.mark_changed();
     }
 
     /// Replace `files` with `new_rows`, remapping every index-keyed piece of state by path.

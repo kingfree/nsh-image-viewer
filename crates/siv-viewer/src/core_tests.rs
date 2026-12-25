@@ -50,6 +50,43 @@ fn set_files(core: &mut ViewerCore, names: &[&str]) {
         .sync_preload_plan(0, core.files.len(), core.preload_window);
 }
 
+#[test]
+fn reorder_files_follows_browser_order_and_keeps_current_asset() {
+    let canvas = CanvasMetrics::new(800, 600, 1.0);
+    let (mut core, _sink) = test_core_with(Settings::default(), canvas, 1);
+    set_files(&mut core, &["img10.jpg", "img2.jpg", "img1.jpg"]);
+    core.current_index = 0;
+    install_solid(&mut core, 0, 2, 2, [255, 0, 0, 255]);
+    core.handle(ViewerCommand::ReorderFiles(vec![
+        PathBuf::from("C:/test/img1.jpg"),
+        PathBuf::from("C:/test/img2.jpg"),
+        PathBuf::from("C:/test/img10.jpg"),
+        PathBuf::from("C:/other/not-in-viewer.jpg"),
+    ]));
+    let names: Vec<String> = core
+        .files()
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["img1.jpg", "img2.jpg", "img10.jpg"]);
+    // The current file (img10.jpg) stays current at its new index and keeps its asset.
+    assert_eq!(core.current_index(), 2);
+    assert_eq!(core.snapshot().file_name.as_deref(), Some("img10.jpg"));
+    assert!(core.assets.contains_key(&2));
+    // Files absent from the order keep their relative order at the end.
+    core.handle(ViewerCommand::ReorderFiles(vec![
+        PathBuf::from("C:/test/img2.jpg"),
+    ]));
+    let names: Vec<String> = core
+        .files()
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["img2.jpg", "img1.jpg", "img10.jpg"]);
+    assert_eq!(core.current_index(), 2);
+    assert!(core.assets.contains_key(&2));
+}
+
 fn solid(w: u32, h: u32, rgba: [u8; 4]) -> DecodedImage {
     let mut pixels = Vec::with_capacity((w * h * 4) as usize);
     for _ in 0..w * h {

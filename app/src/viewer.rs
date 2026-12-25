@@ -577,6 +577,9 @@ impl AppState {
             &self.slideshow_running,
             snap.slideshow.enabled && !snap.slideshow.paused,
         );
+        // Once the viewer finished scanning a folder (or changed its list), follow
+        // the image list's current sort/filter order for wheel navigation.
+        self.sync_viewer_order_with_image_list();
     }
 
     // ------------------------------------------------------------------

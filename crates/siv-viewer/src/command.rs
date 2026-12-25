@@ -37,6 +37,11 @@ pub enum ViewerCommand {
     /// removing another file just shifts indices (the current file stays current). Cached
     /// assets are remapped by path; the removed file's GPU image is dropped.
     RemoveFile(PathBuf),
+    /// Reorder the current gallery to match the file browser's displayed image order
+    /// (sort column / direction changes, hidden filter). Paths not in the viewer list are
+    /// ignored; viewer entries missing from `order` keep their relative order at the end.
+    /// The current file, view transform and cached images are preserved by path.
+    ReorderFiles(Vec<PathBuf>),
     /// Notification that files may have changed on disk after a delete/cut: clears failed
     /// load marks (so failed files are retried), clears the current error and reloads the
     /// current image when it has no asset. Use [`Self::Refresh`] to rescan the folder.

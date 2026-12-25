@@ -211,21 +211,15 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Index the viewer's folder list gives `entries[index]`: the viewer sorts its scanned list
 /// by natural file-name order (same as the browser's default order; `siv-viewer` `ScanTarget::Open`), and it only contains image
 /// files, so folders are skipped. Returns `None` for a folder or out-of-range index.
-pub fn viewer_index_in_path_order(entries: &[ImageEntry], index: usize) -> Option<usize> {
+pub fn viewer_index_in_image_list_order(entries: &[ImageEntry], index: usize) -> Option<usize> {
     let entry = entries.get(index)?;
     if !entry.is_image {
         return None;
     }
-    Some(
-        entries
-            .iter()
-            .filter(|other| {
-                other.is_image
-                    && siv_core::natural_sort::compare_paths_by_name(&other.path, &entry.path)
-                        == std::cmp::Ordering::Less
-            })
-            .count(),
-    )
+    // The viewer gallery is kept in the browser list's current display order
+    // (see `AppState::sync_viewer_order_with_image_list`), so the viewer index
+    // is simply the number of image rows before this row.
+    Some(entries[..index].iter().filter(|other| other.is_image).count())
 }
 
 /// Index of the next / previous image row starting from `from` (exclusive), skipping
@@ -330,6 +324,75 @@ impl AppState {
         });
     }
 
+    /// Keeps the viewer gallery's wheel/navigation order in sync with the image list's
+    /// displayed order (natural name, or the user-selected sort column/direction, and the
+    /// hidden/system filter). Cheap no-op when the orders already match.
+    pub fn sync_viewer_order_with_image_list(&self) {
+        if self.scanning.get_untracked() || self.refresh_scanning.get_untracked() {
+            return;
+        }
+        let (dir, loading, entries) = self
+            .image_list
+            .with_untracked(|list| (list.dir.clone(), list.loading, list.entries.clone()));
+        if loading || entries.is_empty() {
+            return;
+        }
+        let Some(dir) = dir else {
+            return;
+        };
+        let Some(folder) = self.folder.get_untracked() else {
+            return;
+        };
+        if !same_path(&dir, Path::new(&folder)) {
+            return;
+        }
+        let desired: Vec<PathBuf> = entries
+            .iter()
+            .filter(|entry| entry.is_image)
+            .map(|entry| entry.path.clone())
+            .collect();
+        if desired.is_empty() {
+            return;
+        }
+        let needs_reorder = {
+            // apply_snapshot can run while the caller still holds a shared borrow
+            // of the viewer slot (startup); never panic on a re-entrant call.
+            let Ok(slot) = self.viewer.try_borrow() else {
+                return;
+            };
+            let Some(core) = slot.as_ref() else {
+                return;
+            };
+            let files = core.files();
+            if files.len() <= 1 {
+                return;
+            }
+            let file_set: std::collections::HashSet<&Path> =
+                files.iter().map(|path| path.as_path()).collect();
+            let mut seen: std::collections::HashSet<&Path> =
+                std::collections::HashSet::with_capacity(files.len());
+            let mut expected: Vec<&Path> = Vec::with_capacity(files.len());
+            for path in &desired {
+                if file_set.contains(path.as_path()) && seen.insert(path.as_path()) {
+                    expected.push(path.as_path());
+                }
+            }
+            for path in &files {
+                if seen.insert(path.as_path()) {
+                    expected.push(path.as_path());
+                }
+            }
+            expected.len() != files.len()
+                || expected
+                    .iter()
+                    .zip(files.iter())
+                    .any(|(ordered, current)| *ordered != current.as_path())
+        };
+        if needs_reorder {
+            self.send_command(ViewerCommand::ReorderFiles(desired));
+        }
+    }
+
     /// Applies a listing result on the engine thread: filters (hidden/system), sorts,
     /// publishes and requests thumbnails for the visible rows.
     fn finish_image_list(&self, dir: PathBuf, result: Result<Vec<ImageEntry>, String>) {
@@ -361,6 +424,7 @@ impl AppState {
         });
         self.image_list.set(next);
         self.ensure_visible_thumbs();
+        self.sync_viewer_order_with_image_list();
     }
 
     /// Sort-header click: flips the active column, or sorts a new column ascending; keeps the
@@ -380,6 +444,7 @@ impl AppState {
             list.entries = Rc::from(sorted);
         });
         self.ensure_visible_thumbs();
+        self.sync_viewer_order_with_image_list();
     }
 
     /// Toggles the list between "folders + images" and "images only" and re-lists the
@@ -490,9 +555,10 @@ impl AppState {
         }
     }
 
-    /// Opens row `index`: `SelectIndex` with the row's index in the viewer's own list (path
-    /// order, see [`viewer_index_in_path_order`]) when the viewer already lists this folder
-    /// with the same image count (keeps zoom/view, transitions and the image cache), otherwise
+    /// Opens row `index`: `SelectIndex` with the row's ordinal among image rows
+    /// (the viewer gallery follows the browser's displayed order, see
+    /// [`viewer_index_in_image_list_order`]) when the viewer already lists this folder with
+    /// the same image count (keeps zoom/view, transitions and the image cache), otherwise
     /// `open_file`. Folder rows enter that folder instead.
     pub fn open_image_list_entry(&self, index: usize, entry: &ImageEntry) {
         if entry.is_dir {
@@ -515,7 +581,7 @@ impl AppState {
             && !self.scanning.get_untracked()
             && !self.refresh_scanning.get_untracked();
         if same_gallery
-            && let Some(viewer_index) = viewer_index_in_path_order(&entries, index)
+            && let Some(viewer_index) = viewer_index_in_image_list_order(&entries, index)
         {
             if viewer_index != self.index.get_untracked() {
                 self.send_command(ViewerCommand::SelectIndex(viewer_index));
@@ -1154,9 +1220,9 @@ mod tests {
     }
 
     #[test]
-    fn viewer_index_follows_path_order_and_skips_folders() {
-        // Displayed with a folder first, then images in size order; the viewer sorts images
-        // by full path and has no folders.
+    fn viewer_index_follows_image_list_order_and_skips_folders() {
+        // Displayed with a folder first, then images in size order; the viewer gallery
+        // follows this displayed image order and has no folders.
         let entries = vec![
             dir("alpha"),
             img("b.png", 30, None),
@@ -1164,11 +1230,11 @@ mod tests {
             img("a.png", 20, None),
         ];
         let mapped: Vec<Option<usize>> = (0..entries.len())
-            .map(|i| viewer_index_in_path_order(&entries, i))
+            .map(|i| viewer_index_in_image_list_order(&entries, i))
             .collect();
-        // a.png is path index 0, b.png 1, c.png 2; the folder has no viewer index.
-        assert_eq!(mapped, vec![None, Some(1), Some(2), Some(0)]);
-        assert_eq!(viewer_index_in_path_order(&entries, 99), None);
+        // b.png, c.png, a.png are viewer indices 0, 1, 2; the folder has no viewer index.
+        assert_eq!(mapped, vec![None, Some(0), Some(1), Some(2)]);
+        assert_eq!(viewer_index_in_image_list_order(&entries, 99), None);
     }
 
     #[test]
