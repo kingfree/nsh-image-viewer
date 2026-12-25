@@ -13,23 +13,33 @@
 //! tokens().canvas, tokens().radius. Raw colour values appear only in
 //! theme.json.
 
+use std::cell::RefCell;
+
 use nsh_base::Theme;
 use nsh_core::element::{AdaptiveColor, Tokens as CoreTokens};
 use nsh_core::geometry::{Points, px};
-use nsh_core::platform::Appearance;
+use nsh_core::platform::Appearance as NshAppearance;
 use nsh_core::prelude::*;
+
+pub use crate::appearance::{
+    ACCENT_PRESETS, Accent, AccentPreset, Appearance, ColorStyle, DEFAULT_CUSTOM_ACCENT_HEX,
+    DEFAULT_FONT_SIZE, FONT_SIZE_PRESETS, FontSize, MAX_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_FONT_SIZE,
+    WindowBackdrop, accent_swatch, base_theme, build_theme, clamp_preset_size, clamp_ui_size,
+    derive_accent_palette_from_hex, font_scale_for, normalize_hex_color, resolve_accent_seed_hex,
+    style_swatches,
+};
 
 /// The viewer's theme file (shadcn cssVars): upstream SimpleImageViewer's
 /// dark and light palettes mapped onto semantic roles, plus viewer roles
 /// (canvas, OSD, HUD, tiles, icons, selection).
 pub const THEME_JSON: &str = include_str!("theme.json");
 
-/// Minimum of the 12–32 px interface text size range (set_ui_scale).
-pub const UI_SIZE_MIN: f32 = 12.0;
-/// Default interface text size in points (NSH's text-base).
-pub const UI_SIZE_DEFAULT: f32 = 16.0;
-/// Maximum of the 12–32 px interface text size range (set_ui_scale).
-pub const UI_SIZE_MAX: f32 = 32.0;
+/// Smallest interface text size preset in points (12).
+pub const UI_SIZE_MIN: f32 = MIN_FONT_SIZE;
+/// Default interface text size in points (14 = NSH `text-sm` at scale 1.0).
+pub const UI_SIZE_DEFAULT: f32 = DEFAULT_FONT_SIZE;
+/// Largest accepted interface text size in points (older settings allowed 12–32).
+pub const UI_SIZE_MAX: f32 = MAX_UI_FONT_SIZE;
 
 /// Height of a small control (buttons, inputs, selects, tabs).
 pub const CONTROL_SM: f32 = 24.0;
@@ -37,40 +47,74 @@ pub const CONTROL_SM: f32 = 24.0;
 pub const CONTROL_MD: f32 = 30.0;
 
 /// The user-visible theme preference (persisted to siv_settings.yaml as
-/// dark / light / system).
+/// dark / light / dark_gray / system).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scheme {
-    /// Deep dark palette (upstream default).
+    /// Deep dark palette (default).
     #[default]
     Dark,
-    /// Soft, warm light palette.
+    /// Clean light palette.
     Light,
+    /// Softer slate-gray dark palette (Arke-inspired).
+    DarkGray,
     /// Follow the operating system's light / dark preference.
     System,
 }
 
 impl Scheme {
-    /// The NSH appearance for this scheme.
-    pub fn appearance(self) -> Appearance {
+    /// The NSH appearance for this scheme (dark gray renders as dark).
+    pub fn appearance(self) -> NshAppearance {
         match self {
-            Scheme::Dark => Appearance::Dark,
-            Scheme::Light => Appearance::Light,
-            Scheme::System => Appearance::System,
+            Scheme::Dark | Scheme::DarkGray => NshAppearance::Dark,
+            Scheme::Light => NshAppearance::Light,
+            Scheme::System => NshAppearance::System,
         }
+    }
+
+    /// The persisted value (`dark` / `light` / `dark_gray` / `system`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scheme::Dark => "dark",
+            Scheme::Light => "light",
+            Scheme::DarkGray => "dark_gray",
+            Scheme::System => "system",
+        }
+    }
+
+    /// Parses a persisted value (`dark-gray` and `dark_gray` both accepted);
+    /// unknown values become [Scheme::Dark].
+    pub fn parse(value: &str) -> Scheme {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "light" => Scheme::Light,
+            "dark-gray" | "dark_gray" | "darkgray" | "dark gray" => Scheme::DarkGray,
+            "system" => Scheme::System,
+            _ => Scheme::Dark,
+        }
+    }
+
+    /// Whether this preference names a dark palette (dark or dark gray).
+    pub fn is_dark(self) -> bool {
+        matches!(self, Scheme::Dark | Scheme::DarkGray)
     }
 }
 
-fn parsed_theme() -> Theme {
-    Theme::from_json(THEME_JSON).expect("siv-ui theme.json is a valid shadcn cssVars theme")
+thread_local! {
+    /// The appearance most recently applied on this (engine) thread; font and
+    /// scheme changes rebuild the token theme from it.
+    static CURRENT: RefCell<Appearance> = RefCell::new(Appearance::default());
 }
 
-/// Installs the viewer's design tokens (idempotent, cheapest once at startup).
-///
-/// Call once in the root component before building anything that reads
-/// tokens, or call [init] to install and apply the scheme together. Safe
-/// to call again after a font change through [set_font_family].
+/// The appearance most recently applied through [apply_appearance], [init]
+/// or [apply_scheme].
+pub fn current_appearance() -> Appearance {
+    CURRENT.with(|current| current.borrow().clone())
+}
+
+/// Installs the viewer's design tokens from `theme.json` as the first-frame
+/// default (idempotent; `nsh.json` also names theme.json so geometry is right
+/// before the first build).
 pub fn install() {
-    let tokens: CoreTokens = parsed_theme().into_tokens();
+    let tokens: CoreTokens = base_theme().clone().into_tokens();
     set_tokens(tokens);
 }
 
@@ -80,24 +124,45 @@ pub fn init(scheme: Scheme) {
     apply_scheme(scheme);
 }
 
-/// Applies the colour scheme: Dark, Light or System (follows the OS
-/// preference natively through set_color_scheme).
-pub fn apply_scheme(scheme: Scheme) {
-    set_color_scheme(scheme.appearance());
+/// Installs the token theme for `appearance` and switches the colour scheme.
+///
+/// The palette is recomputed from the base `theme.json` palette for the
+/// scheme (dark / light / dark gray), accent (system / preset / custom hex),
+/// color style (vibrant / ambient / soft / monochrome) and window backdrop
+/// (translucent shell surfaces over Mica / Acrylic), plus the font family
+/// (`font-sans`). Cheap enough for a signal effect: it only builds the token
+/// set and posts one core action. Call from the engine thread.
+pub fn apply_appearance(appearance: Appearance) {
+    CURRENT.with(|current| *current.borrow_mut() = appearance.clone());
+    let theme = build_theme(&appearance, base_theme());
+    set_tokens(theme.into_tokens());
+    set_color_scheme(appearance.scheme.appearance());
 }
 
-/// Sets the interface text size in points, held to 12–32 px; 16 is the
-/// default.
-///
-/// NSH 0.11 exposes runtime text scaling (set_font_scale) to app code, so
-/// this scales text relative to the 16 pt base and lets control frames grow
-/// with their labels (the whole-surface zoom Core::set_ui_scale is
-/// host-provided only). Pass None to follow the user's own text size.
+/// Applies only the colour scheme, keeping the current accent, color style,
+/// backdrop and font (kept for existing callers; [apply_appearance] is the
+/// full API).
+pub fn apply_scheme(scheme: Scheme) {
+    let mut appearance = current_appearance();
+    appearance.scheme = scheme;
+    apply_appearance(appearance);
+}
+
+/// Applies the interface text size preference: [FontSize::System] follows the
+/// OS text scale (`set_font_scale(None)`); [FontSize::Px] scales relative to
+/// the 14 pt default (presets 12–18; older persisted sizes up to 32 still
+/// apply).
+pub fn apply_font_size(pref: FontSize) {
+    set_font_scale(font_scale_for(pref));
+}
+
+/// Sets the interface text size in points, held to 12–32 px; `None` follows
+/// the user's own text size. Thin wrapper over [apply_font_size].
 pub fn set_ui_scale(px: Option<f32>) {
-    match px {
-        Some(px) => set_font_scale(Some((px.clamp(UI_SIZE_MIN, UI_SIZE_MAX)) / UI_SIZE_DEFAULT)),
-        None => set_font_scale(None),
-    }
+    apply_font_size(match px {
+        Some(px) => FontSize::Px(px),
+        None => FontSize::System,
+    });
 }
 
 /// The current interface text size in points.
@@ -105,18 +170,17 @@ pub fn ui_scale() -> f32 {
     font_scale() * UI_SIZE_DEFAULT
 }
 
-/// Sets the interface font family (font-sans token), e.g. the family the
-/// settings' "Font & UI" page picked from the system fonts. None restores
-/// the platform UI font. A custom family must have been registered with
-/// nsh_core::element::register_font (or be installed on the system).
+/// Sets the interface font family (`font-sans` token) and rebuilds the
+/// appearance tokens. `None` restores the platform UI font. A custom family
+/// must be installed on the system or registered with
+/// `nsh_core::element::register_font`.
 pub fn set_font_family(family: Option<&str>) {
-    let mut theme = parsed_theme();
-    if let Some(family) = family {
-        theme.set_font("font-sans", family);
-    }
-    set_tokens(theme.into_tokens());
+    let mut appearance = current_appearance();
+    appearance.font_family = family
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty());
+    apply_appearance(appearance);
 }
-
 /// The resolved semantic token set for the active theme (see [tokens]).
 /// Colours are adaptive: one value per appearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -432,9 +496,78 @@ mod tests {
 
     #[test]
     fn scheme_maps_to_nsh_appearance() {
-        assert_eq!(Scheme::Dark.appearance(), Appearance::Dark);
-        assert_eq!(Scheme::Light.appearance(), Appearance::Light);
-        assert_eq!(Scheme::System.appearance(), Appearance::System);
+        assert_eq!(Scheme::Dark.appearance(), NshAppearance::Dark);
+        assert_eq!(Scheme::Light.appearance(), NshAppearance::Light);
+        assert_eq!(Scheme::DarkGray.appearance(), NshAppearance::Dark);
+        assert_eq!(Scheme::System.appearance(), NshAppearance::System);
         assert_eq!(Scheme::default(), Scheme::Dark);
+        assert!(Scheme::Dark.is_dark() && Scheme::DarkGray.is_dark());
+        assert!(!Scheme::Light.is_dark());
+        for scheme in [Scheme::Dark, Scheme::Light, Scheme::DarkGray, Scheme::System] {
+            assert_eq!(Scheme::parse(scheme.as_str()), scheme);
+        }
+        assert_eq!(Scheme::parse("dark-gray"), Scheme::DarkGray);
+        assert_eq!(Scheme::parse("nonsense"), Scheme::Dark);
+    }
+
+    #[test]
+    fn theme_json_is_the_default_dark_appearance() {
+        // theme.json is the flash-free first frame: it must equal what
+        // apply_appearance(Appearance::default()) computes.
+        let base = Theme::from_json(THEME_JSON).expect("theme.json is valid");
+        let built = build_theme(&Appearance::default(), base_theme());
+        for name in COLOR_TOKENS {
+            let a = base.color(name).unwrap_or_else(|| panic!("theme.json lacks {name}"));
+            let b = built.color(name).unwrap_or_else(|| panic!("built theme lacks {name}"));
+            assert_eq!(a, b, "token {name} differs between theme.json and default appearance");
+        }
+    }
+
+    #[test]
+    fn build_theme_applies_appearance_over_the_base_theme() {
+        let base = base_theme().clone();
+        let appearance = Appearance {
+            scheme: Scheme::DarkGray,
+            accent: Accent::Rose,
+            custom_hex: "#e11d48".to_string(),
+            style: ColorStyle::Ambient,
+            backdrop: WindowBackdrop::Window,
+            system_accent_hex: Some("#1179be".to_string()),
+            font_family: Some("Consolas".to_string()),
+        };
+        let theme = build_theme(&appearance, &base);
+        assert_eq!(theme.font("font-sans").as_deref(), Some("Consolas"));
+        // Geometry is kept from the base theme.
+        assert_eq!(theme.radius, base.radius);
+        // Translucent surface over a backdrop, dark-gray surfaces tinted by rose.
+        let bg = theme.background;
+        assert!(bg.dark.a < 0.99, "background should be translucent over Mica");
+        assert!(bg.light.a < 0.99);
+        let dark = theme.color("primary").unwrap().dark;
+        assert_eq!(
+            dark.to_hex().to_lowercase(),
+            crate::appearance::build_palette(
+                Scheme::DarkGray,
+                Accent::Rose,
+                None,
+                None,
+                ColorStyle::Ambient,
+                false
+            )
+            .1
+            .get("primary")
+            .unwrap()
+            .to_lowercase()
+        );
+        // Font-only change keeps the palette.
+        let mut other = appearance.clone();
+        other.font_family = None;
+        let plain = build_theme(&other, &base);
+        assert_eq!(plain.font("font-sans"), None);
+        assert_eq!(plain.primary, theme.primary);
+        // Every token is present.
+        for name in COLOR_TOKENS {
+            assert!(theme.color(name).is_some(), "missing {name}");
+        }
     }
 }

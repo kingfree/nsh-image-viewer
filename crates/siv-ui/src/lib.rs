@@ -8,6 +8,7 @@
 //! or write raw colours themselves. The design system is documented in
 //! docs/DESIGN.md in the repository.
 
+pub mod appearance;
 pub mod button;
 pub mod dialog;
 pub mod input;
@@ -74,7 +75,7 @@ pub mod prelude {
         caption, error_text, heading, label, muted, osd_error, osd_hint, osd_text, section_heading,
         shortcut, strong, title,
     };
-    pub use crate::theme::{self, Scheme};
+    pub use crate::theme::{self, Accent, Appearance, ColorStyle, FontSize, Scheme, WindowBackdrop};
     pub use crate::toggle::{checkbox, checkbox_with_indeterminate, switch};
     pub use nsh_base::SelectItem;
 }
