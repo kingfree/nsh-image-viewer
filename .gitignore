@@ -66,3 +66,6 @@ rust_out.pdb
 
 # update signing key (only the .pub is committed)
 keys/*.secret
+
+# local verification screenshots (not published)
+docs/screenshots/

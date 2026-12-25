@@ -277,7 +277,7 @@ and a text-size slider). It depends on this worktree's `siv-ui` by path and runs
 so the window is 2386×1711 physical = 1180×820 logical + frame).
 
 Screenshots (all captured from the running app after the final build, in
-`docs/screenshots/`):
+local verification screenshots under `local screenshot `, not committed):
 
 | File | Shows |
 |---|---|
@@ -460,7 +460,7 @@ controls and read `tokens()` only.
 divider hover wash uses the same 120 ms preset; the overlay, hover readout and metadata rows have no
 motion (state changes are immediate, like the OSD). Dialogs keep the shared `modal_dialog` entrance.
 
-**Finishing checklist (wire surfaces, checked on `docs/screenshots/app-wire-*.png`, dark; light via the
+**Finishing checklist (wire surfaces, checked on `local screenshot app-wire-*.png`, dark; light via the
 same `tokens()` roles):**
 
 - **Radius / nesting — passed.** Sidebar is a flat panel (no card radius); rows 4 pt (`radius-sm`),

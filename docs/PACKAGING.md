@@ -281,34 +281,44 @@ files.
 
 Treat MSIX as unsupported until those are addressed (lead decision).
 
-### Updater / update manifest — not configured
+### In-app updates (configured)
 
-`nsh.json` has no `"updater"` block; the app does not call `nsh-updater`, so there is no
-in-app update UI. Configuring `updater` alone would only add update-related packaging work
-without an app-side check.
+`nsh.json` has an `"updater"` block:
 
-If self-updates are wanted later:
+```json
+"updater": { "github": "kingfree/nsh-image-viewer", "publicKey": "<base64 Ed25519 key>" }
+```
 
-1. Choose a source: `"updater": { "github": "owner/repo" }` or
-   `"updater": { "url": "https://.../latest.json", "publicKey": "<key>" }` (generate the
-   key pair with `nsh keygen keys/update`; keep `keys/update.secret` out of the repo).
-2. Implement checking/downloading/installing in the Rust app with the `nsh-updater` crate
-   (`Config::check`, `Download`, `Installation::install`, then
-   `restart()`); a native Rust app supplies its own HTTP transport.
-3. `nsh package --target windows` then also writes
-   `nsh-image-viewer-<version>-windows-x86_64.zip`. **Extend `release-windows.ps1`** to
-   stage `vcomp140.dll` (and sign the exe) before that archive is produced, otherwise the
-   update archive will lack `vcomp140.dll`.
-4. Write the manifest:
+- The signing key pair lives outside the repository: `../keys/update.secret` (private, never
+  committed) and `keys/update.pub` (committed; its base64 text is `updater.publicKey` in
+  `nsh.json`). Regenerate with `nsh keygen keys/update` and update `nsh.json` if the key changes.
+- `nsh package --target windows` writes `nsh-updater.json` into the bundle
+  (`<exe dir>/nsh/assets/nsh-updater.json`), which names the GitHub feed, the packaged version
+  and the public key. The About tab (`Settings > About > Updates`) shows the update state; the
+  app checks silently once at startup and on **Check for updates**; **Download and restart**
+  streams the archive on a blocking worker, verifies its SHA-256 and size with
+  `nsh_updater::Download`, swaps the installed app with `Installation::install` and calls
+  `desktop::restart()`. `job_done`/`renderer_ready` are unrelated — no GPU work is involved.
+- `scripts/release-windows.ps1` rebuilds the versioned update archive
+  (`nsh-image-viewer-<version>-windows-x86_64.zip`) from the fixed-up staging directory (so it
+  includes `vcomp140.dll`, licence texts and the signed exe), then runs
+  `nsh update-manifest <archive> --notes RELEASE_NOTES.md --key ..\keys\update.secret --base-url https://github.com/kingfree/nsh-image-viewer/releases/download/v<version> -o .nsh\out`
+  producing `latest.json` and `latest.json.sig`. Parameters: `-UpdateKey <path>`, `-Tag vX.Y.Z`,
+  `-NotesFile <path>`, `-SkipManifest`.
+- Publish a release with these assets: the portable `nsh-image-viewer.zip`, the versioned
+  updater archive, `nsh-image-viewer-setup.exe`, `latest.json` and `latest.json.sig`
+  (draft/prerelease releases are ignored by clients):
 
-   ```sh
-   nsh update-manifest .nsh/out/nsh-image-viewer-0.2.0-windows-x86_64.zip \
-     --notes CHANGES.md --key keys/update.secret \
-     --base-url "https://github.com/<owner>/<repo>/releases/download/v0.2.0"
-   ```
+  ```sh
+  gh release create v0.1.0 --repo kingfree/nsh-image-viewer --title "nsh-image-viewer v0.1.0" \
+    --notes-file RELEASE_NOTES.md \
+    .nsh/out/nsh-image-viewer.zip .nsh/out/nsh-image-viewer-0.1.0-windows-x86_64.zip \
+    .nsh/out/nsh-image-viewer-setup.exe .nsh/out/latest.json .nsh/out/latest.json.sig
+  ```
 
-   Add `--previous <old archive>` to emit a zstd patch, and repeat per platform. Upload the
-   archives, `latest.json` and `latest.json.sig` together.
+  Clients read `https://github.com/kingfree/nsh-image-viewer/releases/latest/download/latest.json`.
+  To offer a later version, bump `version` in `nsh.json`, re-run the release script (updating
+  `RELEASE_NOTES.md`) and create the next `vX.Y.Z` release.
 
 ## Verified packaged-app behaviour
 

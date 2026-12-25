@@ -320,7 +320,7 @@ uploads run on worker threads or the render thread; results come back through ch
 | `vcpkg.json`, `vcpkg-configuration.json`, `vcpkg-overlays/`, `triplets/` | vcpkg manifest, overlay ports and triplets (the manifest is shared with upstream; Linux entries are unused by this port) |
 | `patched-crates/` | `vcpkg` (static-link metadata patch, active) and `alsa-sys` (Linux upstream patch, unused on Windows) |
 | `locales/` | `en`, `zh-CN`, `zh-TW`, `zh-HK` UI translations (rust-i18n) |
-| `assets/` | App icon/screenshot and ICC profiles; `docs/screenshots/` holds the NSH gallery screenshots |
+| `assets/` | App icon/screenshot and ICC profiles (verification screenshots stay local, not committed) |
 | `docs/` | `ARCHITECTURE.md`, `UPSTREAM.md`, `DESIGN.md`, `PACKAGING.md`, `CONTRACT-render.md`, screenshots |
 | `scripts/` | `release-windows.ps1` + `ci/copy-vcomp140.ps1` (release), upstream fixture/sample generators (`gen_psd_*.py`, `generate_*.py`, `verify_gain_map_samples.py`), `check-encoding.sh` |
 | `tools/` | Upstream icon-generation helper scripts (not needed to build) |

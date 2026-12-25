@@ -405,6 +405,8 @@ fn main() {
     };
     let preview = build_preview(&tree, &icon256, old_icon.as_ref());
     let preview_path = root.join("docs").join("screenshots").join("icon-preview.png");
+    // Verification screenshots are not tracked; make sure the local preview folder exists.
+    let _ = std::fs::create_dir_all(preview_path.parent().expect("preview path has a parent"));
     preview.save_png(&preview_path);
     println!(
         "docs/screenshots/icon-preview.png  {}x{}  {} bytes",

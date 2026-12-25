@@ -8,7 +8,7 @@
 - 验证记录：`nsh check` 通过；`cargo test -p nsh-app-nsh-image-viewer` **87 passed**（审计修复前 83）；
   `siv-viewer` 79、`siv-render` 54、`siv-extras` 57、`siv-tree` 48、`siv-ui` 3 全部通过；
   `siv-core --lib` 958 passed / **10 failed**（见 §7 已知问题，均为基线已有的 core 测试失败）。
-- 实机证据沿用 `docs/PACKAGING.md`（打包后 exe 冒烟）与 `docs/screenshots/`（设置 10 页、对话框、右键菜单、音乐 HUD 等）。
+- 实机证据沿用 `docs/PACKAGING.md`（打包后 exe 冒烟）与 `local screenshot `（设置 10 页、对话框、右键菜单、音乐 HUD 等）。
 
 ---
 
@@ -65,7 +65,7 @@
 | ✅ | 图片打印·Windows 原生打印向导（高保真 JPEG 95% + Alpha 自动扁平化） | `crates/siv-core/src/print.rs`（`ShellExecuteW "print"`）+`crates/siv-extras/src/print.rs`（`PrintPlan`、`TempJpegSystemPrint`、质量 95）+ `app/src/print_ui.rs` 非阻塞轮询。**代码已接、单元测试通过；真实打印向导实机未验** |
 | ⛔ | 图片打印·macOS/Linux 导出无边距 PDF 并调用系统查看器 | 本轮 Windows x64 范围外；上游 PDF 路径随 `siv_core::print` 保留（`PrintPlan::TempPdfOpen`）但未构建/验证 |
 | ✅ | 图片打印·全图 / 当前缩放后的可见区域 | 全图 `AppAction::Print`/`print_current` → `print_image(Full)`；可见区域右键 `print_visible` → `print_ui::visible_crop_rect` 计算原图坐标裁剪（含旋转/平移/缩放，5 个单元测试）+ `print_visible_region`。**可见区域仅单测，实机未验** |
-| ✅ | 主题选择（深色 / 浅色 / 跟随系统，设置中实时切换） | `AppState::set_scheme` + `ThemeMode`（`app/src/state.rs`，单测）；`siv-ui` `theme::apply_scheme` + `theme.json`；`app/src/lib.rs` 的 effect 实时切换；截图 `docs/screenshots/app-dark-*.png`、`app-light-*.png` |
+| ✅ | 主题选择（深色 / 浅色 / 跟随系统，设置中实时切换） | `AppState::set_scheme` + `ThemeMode`（`app/src/state.rs`，单测）；`siv-ui` `theme::apply_scheme` + `theme.json`；`app/src/lib.rs` 的 effect 实时切换；截图 `local screenshot app-dark-*.png`、`app-light-*.png` |
 | ✅ | 系统托盘（可选关闭到托盘、左键恢复、右键菜单显示/设置/退出、托盘状态下双击图片/新实例自动恢复并展示，IPC/单实例） | `app/src/platform.rs`（`set_tray` 三项菜单 + `on_click` 恢复；`next_second_instance`/`next_open_files` 唤醒窗口并打开路径）；`nsh.json` `singleInstance: true`；`state.rs::on_close_requested`/`hide_to_tray`；`docs/PACKAGING.md` 已实机验证托盘与单实例打开文件 |
 | ✅ | 复制/剪切图片到指定目录（右键或 Ctrl+Shift+C/X；记住上次目录；剪切后从列表移除；跨盘符移动回退） | `app/src/dialogs/copy_cut.rs` + `crates/siv-extras/src/ops.rs`（`copy_file_to_dir`/`move_file_to_dir`，rename 失败时复制+删除回退；`last_copy_cut_dir` 持久化）；剪切成功 `RemoveFile`+`FilesChanged`；测试 `ops.rs` 15+ 个、`copy_cut.rs` 5 个；截图 `app-wire-cut.png`、`app-copy-dialog.png` |
 | ✅ | Windows 系统集成（一键注册“打开方式”推荐、关联格式对话框、删除关联还原绿色软件） | `crates/siv-extras/src/assoc.rs`（HKCU 注册/反注册/状态）+ `app/src/dialogs/file_assoc.rs`（清单/Apply/Remove）+`settings_ui/system.rs`；52+/700 行单测通过。**代码已接、实机未验**（审计未改注册表） |
@@ -95,7 +95,7 @@
 | ✅ | 持久化设置（可执行文件旁 `siv_settings.yaml`，下次启动自动加载） | `crates/siv-core/src/settings.rs::settings_path`（`current_exe` 目录）+ `Settings::load/save`；`app/src/persist.rs` 去抖后台写入线程；`docs/PACKAGING.md` 实机验证路径与重启恢复。⚠ 只读安装目录（Program Files/MSIX）写入会失败并每次重置（PACKAGING 记录的 lead 决策） |
 | ✅ | 会话恢复（记住上次图片目录与音乐路径并在启动时自动加载） | `finish_boot`：恢复 `last_image_dir`（或 `resume_last_image` 的具体图片）；`audio_boot` 恢复设备、`play_music`、`last_music_file`/`last_music_cue_track`/`music_paused`/`volume` 并重扫播放列表；`last_viewed_image` 同步见“记忆播放历史” |
 | ✅ | 全屏模式（F11 或 F 切换；始终以带标题栏的窗口模式启动） | `ToggleFullscreen`→`set_fullscreen`→`window.set_mode(FullScreen/Normal)`；`on_mode_change` 回同步；`Settings::fullscreen` `#[serde(skip)]` 不持久化；`F`/`F11` 默认键；Display 页开关 |
-| ✅ | 现代化 UI 面板（紧凑双排/侧栏标签设置面板；点击主窗口空白背景快速关闭） | `app/src/settings_ui/mod.rs` 10 页（Library/Display/Slideshow/Music/Appearance/Hotkeys/Context Menu/Language/System/About）；`siv_ui::settings_panel` 背板点击/Esc/关闭按钮 → `close_settings`；`state.rs::on_click` 画布点击在面板开启时也关闭；截图 `docs/screenshots/app-dark-*.png` 等 10 页 ×2 主题 |
+| ✅ | 现代化 UI 面板（紧凑双排/侧栏标签设置面板；点击主窗口空白背景快速关闭） | `app/src/settings_ui/mod.rs` 10 页（Library/Display/Slideshow/Music/Appearance/Hotkeys/Context Menu/Language/System/About）；`siv_ui::settings_panel` 背板点击/Esc/关闭按钮 → `close_settings`；`state.rs::on_click` 画布点击在面板开启时也关闭；截图 `local screenshot app-dark-*.png` 等 10 页 ×2 主题 |
 | 🟡 | 字体选择与大小调节（从系统字体库选择 UI 字体；界面缩放 12–32 像素） | 缩放：`siv-ui` `UI_SIZE_MIN=12/MAX=32`，`theme::set_ui_scale`；滑块 `appearance.rs`，`font_size` 持久化；单测 + 截图 `gallery-dark-settings-scale.png`。**差**：字体族仅 `KNOWN_FAMILIES`（Segoe UI、Microsoft YaHei、SimSun、Consolas、Cascadia Mono、Arial）+ 自由文本输入（已装字体均可生效），不是完整“系统字体库”下拉枚举（NSH 0.11 无字体枚举 API） |
 | ✅ | 图片预加载开关（禁用后台相邻图片预加载以省资源） | Library 页 switch：`update_settings(preload)` + `ViewerCommand::SetPreload(on)` + `UpdateSettings` 兜底；`siv-viewer` `cmd_update_settings`/`schedule_preloads` 单测 `update_settings_applies_decode_profile_transition_preload_and_tone_map` |
 | ✅ | 快速跳转（G 打开“跳转到图片…”按序号跳转） | `ToggleGoto`→`open_goto_dialog`；`submit_goto`→`ViewerCommand::Goto(index)`（0 基）；`parse_goto` 1 基校验与本地化错误（单测）；截图 `app-goto.png`、`app-goto-error.png` |
@@ -105,7 +105,7 @@
 | ✅ | 自定义右键菜单（设置 > Context Menu：调整顺序、插入分隔线、显隐、添加自定义操作：启动 exe 或完整命令行，%1=当前图片路径） | `app/src/settings_ui/context_menu.rs`（上移/下移、启用开关、新增自定义/分隔线、编辑、删除、恢复默认、预览、应用保存 `siv_context_menu.yaml`）+ `context_menu.rs` 纯编辑函数与单测 + `siv_core::context_menu::validate` + 运行时 `ContextMenuCommand::spawn_for_image`（失败弹窗）；截图 `app-dark-context-menu.png` |
 | ✅ | 多语言支持（自动适应系统语言：英/简中/繁中-台/繁中-港；手动切换；完美回退） | `app/src/i18n.rs`（`LOCALES` 4 项、`pick_locale`、`system_locale`、`apply_locale` 同步 NSH i18n、单测）；`locales/{en,zh-CN,zh-TW,zh-HK}.yaml` 各 579 键完全对齐（本次脚本核对 app 内 274 个引用键 0 缺失）；Language 页 4 项选择；截图 `app-language-select.png`、`app-light-language.png` |
 | ✅ | 增强型崩溃防御与系统诊断（全局异常监控；本地化对话框；自动诊断快照与持久化日志） | `app/src/crash.rs`（`panic_hook` 写 `crash_report.txt`、剪贴板 CF_UNICODETEXT、独立线程 MessageBox、`SIV_LOG_FILE` 文件日志）+ `crates/siv-core/src/seh_handler.rs`（Windows SEH 顶层过滤器 + VEH 探针 + minidump）；单测报告格式。实机崩溃未触发 |
-| ✅ | （README.md 独有）CJK 文件名渲染 | NSH Windows 文本栈自带 CJK 回退（探测源码 `nsh-platform-windows-0.11.0/src/text.rs` 回退列表含 `Microsoft YaHei`）；中文本地化界面与 OSD 同栈渲染正常（`docs/screenshots/`） |
+| ✅ | （README.md 独有）CJK 文件名渲染 | NSH Windows 文本栈自带 CJK 回退（探测源码 `nsh-platform-windows-0.11.0/src/text.rs` 回退列表含 `Microsoft YaHei`）；中文本地化界面与 OSD 同栈渲染正常（`local screenshot `） |
 
 ---
 
@@ -223,7 +223,7 @@
 - 壁纸：全局 6 模式的实际写入与每显示器模式——代码已接；本机 `probe_monitors()` 返回 0 个显示器。
 - 音频：真实设备播放、WASAPI 设备抢占 2 s 恢复、APE 解码实机听感——代码路径与单测存在，未复测。
 - RAW GPU 去马赛克与 X-Trans 回退——`siv-render` 作业与 `siv-viewer` 状态机/测试存在，未在真实 Bayer RAW 上跑过。
-- 本次未重新运行 `nsh run` GUI 冒烟（沿用 `docs/PACKAGING.md` 与 `docs/screenshots/` 的基线实机证据；`nsh check` 与全部 Rust 单测已重跑）。
+- 本次未重新运行 `nsh run` GUI 冒烟（沿用 `docs/PACKAGING.md` 与 `local screenshot ` 的基线实机证据；`nsh check` 与全部 Rust 单测已重跑）。
 
 ### 7.3 文档/文案漂移（非功能缺口）
 - README 设置文件示例中的 `loop_playback`、`last_music_track` 与上游/移植实际字段不一致（见 §5）。

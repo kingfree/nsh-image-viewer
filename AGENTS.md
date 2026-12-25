@@ -33,7 +33,7 @@ system), `docs/PACKAGING.md` (release), `docs/CONTRACT-render.md` and each crate
 | `crates/siv-extras/` | extras | Headless platform services: EXIF/XMP metadata, pixel source, file ops, wallpaper, print wrapper, Windows file associations |
 | `crates/siv-ui/` | ui | Styled controls + design tokens on `nsh-base` (nsh_base has behaviour only); `src/theme.json` |
 | `libraries/*-sys`, `vcpkg.json`, `vcpkg-configuration.json`, `vcpkg-overlays/`, `triplets/`, `patched-crates/vcpkg` | core | Native decode libs (vcpkg manifest mode, `x64-windows-static`); root `Cargo.toml` `[patch.crates-io]` wires `patched-crates/vcpkg` |
-| `locales/`, `assets/`, `docs/`, `scripts/`, `tools/` | shared | i18n yaml; icons/ICC/screenshot; docs + `docs/screenshots/`; fixture generators + `release-windows.ps1` + `ci/copy-vcomp140.ps1`; upstream icon helpers |
+| `locales/`, `assets/`, `docs/`, `scripts/`, `tools/` | shared | i18n yaml; icons/ICC/screenshot; docs (local verification screenshots under `docs/screenshots/` are git-ignored, not committed); fixture generators + `release-windows.ps1` + `ci/copy-vcomp140.ps1`; upstream icon helpers |
 | `nsh.json`, `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `build/msvc-tmp/` | shared | NSH manifest, workspace manifest/lock, MSVC `+crt-static` + `[env]` (`VCPKG_ROOT`, `VCPKG_VISUAL_STUDIO_PATH`, `TMP`/`TEMP`) |
 
 Removed (do not restore): upstream `src/` egui code, root `build.rs`, root `tests/`,

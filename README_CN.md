@@ -319,7 +319,7 @@ vcpkg 的 `/MT` 库匹配），并把 `TMP`/`TEMP` 指向 `build/msvc-tmp`。
 | `vcpkg.json`、`vcpkg-configuration.json`、`vcpkg-overlays/`、`triplets/` | vcpkg 清单、overlay 端口与 triplet（清单与原版共享；Linux 条目本移植版不使用） |
 | `patched-crates/` | `vcpkg`（静态链接元数据补丁，已启用）与 `alsa-sys`（Linux 上游补丁，Windows 未使用） |
 | `locales/` | `en`、`zh-CN`、`zh-TW`、`zh-HK` 界面翻译（rust-i18n） |
-| `assets/` | 应用图标/截图与 ICC 配置文件；`docs/screenshots/` 为 NSH 图库截图 |
+| `assets/` | 应用图标/截图与 ICC 配置文件（验证用截图仅本地保存，不入库） |
 | `docs/` | `ARCHITECTURE.md`、`UPSTREAM.md`、`DESIGN.md`、`PACKAGING.md`、`CONTRACT-render.md`、截图 |
 | `scripts/` | `release-windows.ps1` + `ci/copy-vcomp140.ps1`（发布）、原版测试样本生成脚本（`gen_psd_*.py`、`generate_*.py`、`verify_gain_map_samples.py`）、`check-encoding.sh` |
 | `tools/` | 原版图标生成辅助脚本（构建不需要） |
