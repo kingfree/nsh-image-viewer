@@ -365,6 +365,24 @@ pub struct Settings {
     pub font_family: String,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    // nsh-appearance: appearance preferences ported from VeloFiles.
+    /// Follow the OS text scale instead of the numeric `font_size`.
+    #[serde(default)]
+    pub font_size_follow_system: bool,
+    /// Accent color source: `system` | `blue` | `purple` | `green` | `orange` |
+    /// `rose` | `slate` | `custom`.
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
+    /// Custom accent color (`#rrggbb`, used when `accent_color` is `custom`).
+    #[serde(default = "default_custom_accent_color")]
+    pub custom_accent_color: String,
+    /// Color style: `vibrant` | `ambient` | `soft` | `monochrome`.
+    #[serde(default = "default_color_style")]
+    pub color_style: String,
+    /// Window material behind the shell: `none` (solid) | `window` (Mica) |
+    /// `sidebar` (Mica Alt) | `popover` (Acrylic).
+    #[serde(default = "default_window_backdrop")]
+    pub window_backdrop: String,
 
     // Overlay (OSD)
     #[serde(default = "default_true")]
@@ -506,6 +524,59 @@ fn default_font_family() -> String {
 fn default_font_size() -> f32 {
     14.0
 }
+fn default_accent_color() -> String {
+    "system".to_string()
+}
+fn default_custom_accent_color() -> String {
+    "#0067c0".to_string()
+}
+fn default_color_style() -> String {
+    "vibrant".to_string()
+}
+fn default_window_backdrop() -> String {
+    "none".to_string()
+}
+
+fn normalize_choice(value: &str, allowed: &[&str], fallback: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    if allowed.contains(&lower.as_str()) {
+        lower
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn normalize_accent_color(value: &str) -> String {
+    normalize_choice(
+        value,
+        &[
+            "system", "blue", "purple", "green", "orange", "rose", "slate", "custom",
+        ],
+        "system",
+    )
+}
+
+/// Normalizes `#RGB` / `#RRGGBB` to lowercase `#rrggbb`.
+fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let mut out = String::from("#");
+            for ch in hex.chars() {
+                let lower = ch.to_ascii_lowercase();
+                out.push(lower);
+                out.push(lower);
+            }
+            Some(out)
+        }
+        6 => Some(format!("#{}", hex.to_ascii_lowercase())),
+        _ => None,
+    }
+}
 fn default_transition_style() -> TransitionStyle {
     TransitionStyle::None
 }
@@ -549,6 +620,11 @@ impl Default for Settings {
             volume: default_volume(),
             font_family: default_font_family(),
             font_size: default_font_size(),
+            font_size_follow_system: false,
+            accent_color: default_accent_color(),
+            custom_accent_color: default_custom_accent_color(),
+            color_style: default_color_style(),
+            window_backdrop: default_window_backdrop(),
             preload: true,
             paired_raw_jpeg_handling: PairedJpegHandling::ShowBoth,
             paired_psd_jpeg_handling: PairedJpegHandling::ShowBoth,
@@ -934,7 +1010,22 @@ impl Settings {
             .hdr_max_display_nits
             .clamp(100.0, 10_000.0)
             .max(hdr_sdr_white_nits);
+        let accent_color = normalize_accent_color(&s.accent_color);
+        let custom_accent_color = normalize_hex_color(&s.custom_accent_color)
+            .unwrap_or_else(default_custom_accent_color);
+        let color_style = normalize_choice(&s.color_style, &["vibrant", "ambient", "soft", "monochrome"], "vibrant");
+        let window_backdrop = normalize_choice(&s.window_backdrop, &["none", "window", "sidebar", "popover"], "none");
+        let font_family = if s.font_family.trim().is_empty() {
+            default_font_family()
+        } else {
+            s.font_family.trim().to_string()
+        };
         let mut merged = Self {
+            accent_color,
+            custom_accent_color,
+            color_style,
+            window_backdrop,
+            font_family,
             auto_switch_interval: s.auto_switch_interval.clamp(0.5, 300.0),
             volume: s.volume.clamp(0.0, 1.0),
             font_size: s.font_size.clamp(12.0, 72.0),
@@ -1506,5 +1597,96 @@ tree_nav_selected_namespace_path: '\\?\siv-tree\Mount\%2Frun%2Fmedia%2Fhappy\CDR
                 .exposure_ev,
             -1.0
         );
+    }
+
+    #[test]
+    fn appearance_settings_defaults_and_round_trip() {
+        let settings = Settings::default();
+        assert_eq!(settings.accent_color, "system");
+        assert_eq!(settings.custom_accent_color, "#0067c0");
+        assert_eq!(settings.color_style, "vibrant");
+        assert_eq!(settings.window_backdrop, "none");
+        assert!(!settings.font_size_follow_system);
+        assert_eq!(settings.font_size, 14.0);
+        assert_eq!(settings.theme, crate::theme::AppTheme::Dark);
+
+        let yaml = serde_yaml::to_string(&settings).expect("serialize defaults");
+        let back: Settings = serde_yaml::from_str(&yaml).expect("deserialize defaults");
+        assert_eq!(back.theme, crate::theme::AppTheme::Dark);
+        assert_eq!(back.accent_color, "system");
+        assert_eq!(back.window_backdrop, "none");
+
+        let mut custom = settings.clone();
+        custom.theme = crate::theme::AppTheme::DarkGray;
+        custom.accent_color = "custom".to_string();
+        custom.custom_accent_color = "#e11d48".to_string();
+        custom.color_style = "ambient".to_string();
+        custom.window_backdrop = "sidebar".to_string();
+        custom.font_size = 18.0;
+        custom.font_size_follow_system = false;
+        custom.font_family = "Consolas".to_string();
+        let yaml = serde_yaml::to_string(&custom).expect("serialize custom");
+        let back: Settings = serde_yaml::from_str(&yaml).expect("deserialize custom");
+        assert_eq!(back.theme, crate::theme::AppTheme::DarkGray);
+        assert_eq!(back.accent_color, "custom");
+        assert_eq!(back.custom_accent_color, "#e11d48");
+        assert_eq!(back.color_style, "ambient");
+        assert_eq!(back.window_backdrop, "sidebar");
+        assert_eq!(back.font_size, 18.0);
+        assert_eq!(back.font_family, "Consolas");
+    }
+
+    #[test]
+    fn legacy_settings_load_with_appearance_defaults_and_invalid_values_normalize() {
+        // An old siv_settings.yaml without the new fields still loads.
+        let legacy: Settings = serde_yaml::from_str(
+            "theme: light\nfont_size: 20.0\nfont_family: System Default\nwindow_backdrop: mica\n",
+        )
+        .expect("legacy yaml loads");
+        assert_eq!(legacy.theme, crate::theme::AppTheme::Light);
+        assert_eq!(legacy.accent_color, "system");
+        assert_eq!(legacy.custom_accent_color, "#0067c0");
+        assert_eq!(legacy.color_style, "vibrant");
+        let normalized = Settings::normalize_loaded(legacy);
+        // Old numeric font sizes keep working (20 stays 20).
+        assert_eq!(normalized.font_size, 20.0);
+        assert_eq!(normalized.window_backdrop, "none");
+        assert_eq!(normalized.font_family, "System Default");
+
+        let dirty = Settings {
+            accent_color: " MAGENTA ".to_string(),
+            custom_accent_color: "abc".to_string(),
+            color_style: "NEON".to_string(),
+            window_backdrop: " Acrylic ".to_string(),
+            font_family: "  ".to_string(),
+            ..Settings::default()
+        };
+        let normalized = Settings::normalize_loaded(dirty);
+        assert_eq!(normalized.accent_color, "system");
+        assert_eq!(normalized.custom_accent_color, "#0067c0");
+        assert_eq!(normalized.color_style, "vibrant");
+        assert_eq!(normalized.window_backdrop, "none");
+        assert_eq!(normalized.font_family, "System Default");
+
+        let mut fixed = Settings::default();
+        fixed.accent_color = " Rose ".to_string();
+        fixed.custom_accent_color = "#ABC".to_string();
+        fixed.color_style = " Monochrome ".to_string();
+        fixed.window_backdrop = " Popover ".to_string();
+        let normalized = Settings::normalize_loaded(fixed);
+        assert_eq!(normalized.accent_color, "rose");
+        assert_eq!(normalized.custom_accent_color, "#aabbcc");
+        assert_eq!(normalized.color_style, "monochrome");
+        assert_eq!(normalized.window_backdrop, "popover");
+    }
+
+    #[test]
+    fn theme_enum_accepts_dark_gray_yaml() {
+        for text in ["theme: dark_gray", "theme: dark-gray"] {
+            let settings: Settings = serde_yaml::from_str(text).expect("dark gray parses");
+            assert_eq!(settings.theme, crate::theme::AppTheme::DarkGray);
+        }
+        let yaml = serde_yaml::to_string(&Settings::default()).expect("serialize");
+        assert!(yaml.contains("theme: dark"));
     }
 }

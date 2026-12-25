@@ -40,6 +40,7 @@ mod platform;
 pub mod print_ui;
 pub mod settings_ui;
 mod state;
+pub mod system_appearance;
 pub mod thumbs;
 mod title_bar;
 pub mod tree_list;
@@ -133,32 +134,36 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
     // Pump loop + off-thread settings load -> `ViewerCore`.
     state.start_viewer(wake_rx);
 
-    // siv-ui runtime theme bindings: colour scheme (dark / light / system),
-    // interface text size (12-32 px -> NSH font scale) and font family.
+    // siv-ui runtime theme bindings: the full appearance (scheme, accent,
+    // custom hex, color style, backdrop translucency, font family) and the
+    // interface text size preference (presets -> NSH font scale).
     {
-        let s_scheme = state.clone();
+        let s_appearance = state.clone();
         effect(move || {
-            theme::apply_scheme(s_scheme.scheme.get().to_scheme());
+            let appearance = s_appearance.appearance();
+            theme::apply_appearance(appearance);
             // Keep the GPU canvas clear colour on the theme's canvas token.
-            s_scheme.apply_canvas_background();
+            s_appearance.apply_canvas_background();
         });
     }
     {
-        let s_ui = state.clone();
+        let s_font_size = state.clone();
         effect(move || {
-            let px = s_ui
-                .font_size
-                .get()
-                .clamp(theme::UI_SIZE_MIN, theme::UI_SIZE_MAX);
-            theme::set_ui_scale(Some(px));
+            let pref = if s_font_size.font_size_follow_system.get() {
+                theme::FontSize::System
+            } else {
+                theme::FontSize::Px(s_font_size.font_size.get())
+            };
+            theme::apply_font_size(pref);
         });
     }
     {
-        let s_font = state.clone();
+        // Window material staging: native backdrop first, translucent shell
+        // surfaces after it is active (and the reverse when going solid).
+        let s_backdrop = state.clone();
         effect(move || {
-            let family = s_font.font_family.get();
-            let choice = settings_ui::appearance::resolve_family(&family);
-            theme::set_font_family(choice.as_deref());
+            let next = s_backdrop.window_backdrop.get();
+            s_backdrop.apply_window_backdrop(next, true);
         });
     }
 
