@@ -29,6 +29,7 @@ pub mod clipboard_files;
 pub mod context_menu;
 pub mod crash;
 pub mod dialogs;
+pub mod drop_target;
 pub mod hud;
 pub mod i18n;
 pub mod keys;
@@ -162,6 +163,11 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
 
     let s_key = state.clone();
     let s_settings = state.clone();
+    // Drag-and-drop of files / folders from Explorer or other apps (drop_target.rs).
+    let s_drop_enter = state.clone();
+    let s_drop_leave = state.clone();
+    let s_drop = state.clone();
+    let s_drop_over = state.clone();
     view()
         .flex_1()
         .size_full()
@@ -176,6 +182,9 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
         .element_ref(&root_ref)
         .capture_keys(KeyCapture::All)
         .on_key_down(move |event: &KeyEvent| s_key.on_key_event(event))
+        .on_file_drag_enter(move |event: &FileDragEvent| s_drop_enter.on_file_drag_enter(event))
+        .on_file_drag_leave(move |_: &()| s_drop_leave.on_file_drag_leave())
+        .on_file_drop(move |event: &FileDropEvent| s_drop.on_file_drop(event))
         .child(ui::canvas_area(&state))
         .child(ui::status_bar(&state))
         .child(when(
@@ -183,4 +192,8 @@ fn app_content(locale: Signal<&'static str>, bridge: CanvasBridge) -> impl IntoE
             move || settings_ui::settings_panel_view(s_settings.clone()),
         ))
         .child(dialogs::mount_dialogs(state.clone()))
+        .child(when(
+            move || s_drop_over.file_drag_active.get(),
+            move || crate::drop_target::drop_overlay(s_drop_over.clone()),
+        ))
 }

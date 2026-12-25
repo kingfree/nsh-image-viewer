@@ -665,3 +665,8 @@ update.installing: "Installing update and restarting…"
 update.unavailable: "In-app updates are available in the packaged release builds."
 update.error: "Update failed: %{error}"
 update.auto_note: "Updates are checked once at startup against GitHub Releases and verified with the bundled public key."
+
+# --- Drag and drop (files / folders dropped onto the window) ---
+drop.hint: "Drop to open"
+drop.hint_sub: "Images and folders"
+drop.unsupported: "Nothing to open: drop an image or a folder"

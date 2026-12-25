@@ -662,3 +662,8 @@ update.installing: "正在安裝更新並重新啟動…"
 update.unavailable: "僅打包發佈的版本支援應用程式內更新。"
 update.error: "更新失敗：%{error}"
 update.auto_note: "啟動時會向 GitHub Releases 檢查一次更新，並以內建公開金鑰驗證簽章。"
+
+# --- 拖放（將檔案 / 資料夾拖到視窗上） ---
+drop.hint: "鬆開以開啟"
+drop.hint_sub: "圖片或資料夾"
+drop.unsupported: "沒有可開啟的內容：請拖入圖片或資料夾"

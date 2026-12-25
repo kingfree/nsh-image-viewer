@@ -283,6 +283,12 @@ pub struct AppState {
     pub pointer: Signal<Option<(f32, f32)>>,
     /// Last pointer position of an active pan drag.
     pub drag_last: Signal<Option<(f32, f32)>>,
+    /// A local file drag is over the window (shows the drop overlay; see
+    /// `drop_target.rs`).
+    pub file_drag_active: Signal<bool>,
+    /// Generation of the drop being resolved on a blocking worker; a newer
+    /// drop makes an older resolution stale.
+    pub drop_gen: Rc<Cell<u64>>,
     /// Pan offset mirrored from the viewer snapshot (logical points).
     pub pan: Signal<[f32; 2]>,
     /// Canvas metrics as a reactive signal (the painter overlay reads it).
@@ -448,6 +454,8 @@ impl AppState {
             slideshow_running: signal(false),
             pointer: signal(None),
             drag_last: signal(None),
+            file_drag_active: signal(false),
+            drop_gen: Rc::new(Cell::new(0)),
             pan: signal([0.0, 0.0]),
             canvas_layout: signal(None),
             hover_pixel: signal(None),

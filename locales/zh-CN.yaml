@@ -662,3 +662,8 @@ update.installing: "正在安装更新并重启…"
 update.unavailable: "仅打包发布的版本支持应用内更新。"
 update.error: "更新失败：%{error}"
 update.auto_note: "启动时会向 GitHub Releases 检查一次更新，并用内置公钥校验签名。"
+
+# --- 拖放（把文件 / 文件夹拖到窗口上） ---
+drop.hint: "松开以打开"
+drop.hint_sub: "图片或文件夹"
+drop.unsupported: "没有可打开的内容：请拖入图片或文件夹"
