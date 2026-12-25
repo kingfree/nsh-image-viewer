@@ -437,4 +437,53 @@ mod tests {
         // unit-test binaries run from target/... so they see no config.
         assert!(read_config().is_none());
     }
+
+    /// Live end-to-end check against the published GitHub release. Point
+    /// `SIV_UPDATER_TEST_CONFIG` at a packaged `nsh/assets/nsh-updater.json`
+    /// and run `cargo test -p nsh-app-nsh-image-viewer --lib -- --ignored`.
+    #[test]
+    #[ignore = "network: fetches the published manifest and archive from GitHub"]
+    fn live_update_manifest_and_archive_verify() {
+        let cfg_path = std::env::var("SIV_UPDATER_TEST_CONFIG")
+            .expect("set SIV_UPDATER_TEST_CONFIG to nsh/assets/nsh-updater.json of a package");
+        let packaged = std::fs::read(&cfg_path).expect("read packaged updater config");
+        // Pretend to be an older install so the manifest offers the current release.
+        let packaged = String::from_utf8(packaged).expect("config is UTF-8");
+        let config_json = packaged.replace(
+            &format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION")),
+            "\"version\":\"0.0.1\"",
+        );
+        assert_ne!(config_json, packaged, "packaged config names this version");
+        let config = nsh_updater::Config::parse(config_json.as_bytes()).expect("parse config");
+        let manifest = http_get_bytes(&config.manifest_url()).expect("fetch latest.json");
+        let signature = config
+            .signature_url()
+            .map(|url| http_get_bytes(&url).expect("fetch latest.json.sig"));
+        let available = config
+            .check(&manifest, signature.as_deref(), &nsh_updater::platform())
+            .expect("signature/manifest check")
+            .expect("newer version offered");
+        assert_eq!(available.version, env!("CARGO_PKG_VERSION"));
+        let sha256 = available.sha256.expect("manifest carries an archive hash");
+        assert_eq!(sha256.len(), 64);
+        let mut resp = ureq::get(&available.url)
+            .call()
+            .expect("download update archive");
+        let mut download = nsh_updater::Download::new(&sha256, available.size);
+        let mut reader = resp.body_mut().as_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf).expect("read archive");
+            if n == 0 {
+                break;
+            }
+            download.update(&buf[..n]).expect("hash archive");
+            total += n as u64;
+        }
+        download.finish().expect("verify archive hash/size");
+        if let Some(size) = available.size {
+            assert_eq!(total, size);
+        }
+    }
 }
