@@ -9,9 +9,8 @@ results, and how to sign, install and publish it. License: GPL-3.0-only.
 ```powershell
 # from the repository root, once per worktree (see "Prerequisites")
 winget install --id JRSoftware.InnoSetup --exact   # optional: builds the installer
-VCPKG_ROOT=C:/Users/mei/vcpkg `
-  VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community' `
-  /c/Users/mei/vcpkg/vcpkg.exe install --triplet x64-windows-static
+$env:VCPKG_ROOT = "$HOME\vcpkg"; $env:VCPKG_VISUAL_STUDIO_PATH = 'C:\Program Files\Microsoft Visual Studio\2022\Community'
+  & "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows-static
 
 # build + fix-up + installer (+ optional signing)
 powershell -ExecutionPolicy Bypass -File scripts\release-windows.ps1
@@ -27,13 +26,13 @@ Inno Setup 6, and optionally signs the executable and installer.
 |---|---|
 | Windows 10 (1809 / build 17763) or later, x64 | NSH 0.11 minimum; Windows 11 x64 tested |
 | NSH CLI 0.11.0 | `nsh --version` → `nsh 0.11.0`; `nsh` on `PATH` |
-| Rust toolchain + cargo | Built and tested with `cargo 1.102.0` / `rustc 1.100.1` (huacnlee/cargo fork); `rustup target` x86_64-pc-windows-msvc |
-| Visual Studio 2022 (Community is enough) with MSVC v143 x64 and a Windows SDK | Passed to vcpkg via `VCPKG_VISUAL_STUDIO_PATH`; do **not** use the incomplete VS 2026 install on this machine |
-| vcpkg at `C:\Users\mei\vcpkg` | Git checkout pinned to the baseline in `vcpkg.json` (`9818f30`); overridable through `VCPKG_ROOT` |
+| Rust toolchain + cargo | Built and tested with `cargo 1.102.0` / `rustc 1.100.1` (incl. the huacnlee/cargo fork); `rustup target` x86_64-pc-windows-msvc |
+| Visual Studio 2022 (Community is enough) with MSVC v143 x64 and a Windows SDK | Passed to vcpkg via `VCPKG_VISUAL_STUDIO_PATH` when the newest Visual Studio install lacks the x64 toolset |
+| vcpkg git checkout | Pinned to the baseline in `vcpkg.json` (`9818f30`); set `VCPKG_ROOT` to the checkout |
 | CMake, Ninja, NASM | Only needed when vcpkg has to build a port from source (first time / cache miss) |
 | Monkey's Audio SDK `3rdparty/monkey-sdk` | Git-ignored. Copy from another worktree or unpack `https://monkeysaudio.com/files/MAC_1327_SDK.zip` into `3rdparty/monkey-sdk` |
 | Inno Setup 6 (optional) | `winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements`. With winget it installs per-user to `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`; NSH finds both that path and `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` |
-| `signtool.exe` (optional signing) | From the Windows SDK; not on the default `PATH` here, the release script locates it under `Windows Kits\10\bin\<ver>\x64\signtool.exe` |
+| `signtool.exe` (optional signing) | From the Windows SDK; not on the default `PATH`, the release script locates it under `Windows Kits\10\bin\<ver>\x64\signtool.exe` |
 
 ### Per-worktree setup
 
@@ -42,9 +41,9 @@ Run from the worktree root:
 ```sh
 # 1. Native decode libraries (x64-windows-static, manifest mode).
 #    Installs into <worktree>/vcpkg_installed/ from the shared binary cache (~3 s warm).
-VCPKG_ROOT=C:/Users/mei/vcpkg \
-VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community' \
-/c/Users/mei/vcpkg/vcpkg.exe install --triplet x64-windows-static
+export VCPKG_ROOT="$HOME/vcpkg"        # your vcpkg checkout
+export VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community'   # only if the default VS lacks x64 tools
+"$VCPKG_ROOT/vcpkg.exe" install --triplet x64-windows-static
 
 # 2. Monkey's Audio SDK (build-time source, not shipped as a DLL).
 mkdir -p 3rdparty && cp -r ../<other-worktree>/3rdparty/monkey-sdk 3rdparty/
@@ -351,7 +350,7 @@ The native libraries are pinned by `builtin-baseline` in `vcpkg.json`
 1. Update the baseline in `vcpkg.json` (e.g. follow an upstream bump of `builtin-baseline`).
 2. Check out the same commit in the vcpkg checkout:
    ```sh
-   cd C:/Users/mei/vcpkg
+   cd "$VCPKG_ROOT"
    git fetch origin
    git checkout 9818f30a97c7d9a6e00fc86708cd065773d16ec8   # new baseline
    ```

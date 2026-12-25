@@ -243,7 +243,7 @@ optional log file (`SIV_LOG_FILE=1`).
 | Rust ≥ 1.97 (edition 2024 workspace) | `rustup target add x86_64-pc-windows-msvc` |
 | Visual Studio 2022 with "Desktop development with C++" (MSVC v143 x64 + Windows SDK) | Used for the Rust MSVC link and by vcpkg. Build with VS 2022; VS 2026 preview installs may lack the x64 tools |
 | NSH CLI 0.11.0 | `nsh --version` → `nsh 0.11.0`; must be on `PATH` |
-| vcpkg git checkout + `vcpkg.exe` | Pinned to the baseline in `vcpkg.json` (`9818f30`); default path in `.cargo/config.toml` is `C:/Users/mei/vcpkg` — override with `VCPKG_ROOT` / `VCPKG_VISUAL_STUDIO_PATH` |
+| vcpkg git checkout + `vcpkg.exe` | Pinned to the baseline in `vcpkg.json` (`9818f30`); set `VCPKG_ROOT` to the checkout and `VCPKG_VISUAL_STUDIO_PATH` when the newest Visual Studio lacks the x64 toolset |
 | Monkey's Audio SDK 13.27 | Unpack `https://monkeysaudio.com/files/MAC_1327_SDK.zip` into `3rdparty/monkey-sdk` (git-ignored; needed for APE playback) |
 | CMake, Ninja, NASM | Only for rebuilding vcpkg ports from source (cache misses) |
 | Inno Setup 6 / `signtool.exe` | Optional, only for the installer and signing steps in [docs/PACKAGING.md](docs/PACKAGING.md) |
@@ -257,9 +257,9 @@ optional log file (`SIV_LOG_FILE=1`).
 # from the repository root (bash; use your shell's syntax for env vars in PowerShell)
 
 # 1. Native decode libraries (vcpkg manifest mode, x64-windows-static, git-ignored output)
-VCPKG_ROOT=C:/Users/mei/vcpkg \
-VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community' \
-/c/Users/mei/vcpkg/vcpkg.exe install --triplet x64-windows-static
+export VCPKG_ROOT="$HOME/vcpkg"        # your vcpkg checkout
+export VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community'   # only if the default VS lacks x64 tools
+"$VCPKG_ROOT/vcpkg.exe" install --triplet x64-windows-static
 
 # 2. Monkey's Audio SDK (build-time source for APE decoding)
 mkdir -p 3rdparty && unzip MAC_1327_SDK.zip -d 3rdparty/monkey-sdk

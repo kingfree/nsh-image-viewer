@@ -88,19 +88,16 @@ at upstream directly with `git log upstream/main -- src/<path>` to see the pre-m
 Upstream periodically bumps `builtin-baseline` in `vcpkg.json`. To take one:
 
 1. Merge `vcpkg.json` (and any `vcpkg-overlays/` / `triplets/` changes) from upstream.
-2. Check out the new baseline commit in the vcpkg checkout (`C:\Users\mei\vcpkg` by default;
-   `VCPKG_ROOT` selects another one):
+2. Check out the new baseline commit in the vcpkg checkout `VCPKG_ROOT` points to:
    ```sh
-   cd C:/Users/mei/vcpkg && git fetch origin && git checkout <new-baseline>
+   cd "$VCPKG_ROOT" && git fetch origin && git checkout <new-baseline>
    ```
    The vcpkg tool must not be older than the baseline's version database; update it with
    `git pull` and rebuild `vcpkg.exe` if vcpkg reports `no version database entry`.
 3. In every worktree remove `vcpkg_installed/` and reinstall the manifest:
    ```sh
    rm -rf vcpkg_installed
-   VCPKG_ROOT=C:/Users/mei/vcpkg \
-   VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community' \
-   /c/Users/mei/vcpkg/vcpkg.exe install --triplet x64-windows-static
+   "$VCPKG_ROOT/vcpkg.exe" install --triplet x64-windows-static   # VCPKG_ROOT exported as above
    ```
    The shared binary cache makes unchanged ports instant; new/changed ports build from source
    (CMake, Ninja, NASM needed).

@@ -473,7 +473,7 @@ ones; `Scene` gains fields with `with_*` builders and `Default`.
 ## Verification harness
 
 An out-of-tree harness lives at
-`C:\Users\mei\AppData\Local\Temp\opencode\harness-render` (NSH Rust app
+`%TEMP%\harness-render` (NSH Rust app
 depending on this crate by path). It loads `assets/screenshot.jpg`,
 procedural pattern/big/tiled/HDR-plane/HDR-tile images, waits for
 `renderer_ready`, then drives the bridge from keys and mouse (zoom, pan,
@@ -484,7 +484,7 @@ snapshots, `v` transition to the tiled-only image, `d` drop the tiled id to
 exercise the graceful skip, `k` cycle upload budgets, redraw, view
 unmount/remount) and logs every emitted event to `harness.log` / stdout.
 
-`C:\Users\mei\AppData\Local\Temp\opencode\harness-jobs` is the copy used
+`%TEMP%\harness-jobs` is the copy used
 for compute jobs: it submits synthetic `RawDemosaic`, `PsdLayerBlend`
 (separable + non-separable + clipping) and `GainMapCompose` jobs from keys
 (`j` RAW, `k` PSD, `u` gain map, `o` gain map +2 EV, `v` invalid job),

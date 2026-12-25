@@ -63,3 +63,6 @@ reasonix.toml
 rust_out.pdb
 *.pdb
 .crate-upgrade-work/
+
+# update signing key (only the .pub is committed)
+keys/*.secret

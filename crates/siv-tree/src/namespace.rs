@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn volume_root_for_path_finds_drive_root() {
         assert_eq!(
-            volume_root_for_path(Path::new(r"c:\Users\mei\Pictures")),
+            volume_root_for_path(Path::new(r"c:\Users\alice\Pictures")),
             Some(PathBuf::from(r"c:\"))
         );
         assert_eq!(

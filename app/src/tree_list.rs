@@ -1149,7 +1149,7 @@ mod tests {
     #[test]
     fn path_normalisation_matches_case_slashes_and_prefixes() {
         assert!(same_path(Path::new("C:/Photos/"), Path::new(r"c:\photos")));
-        assert!(same_path(Path::new(r"\\?\C:\Users\mei\Pics"), Path::new(r"C:\USERS\MEI\Pics\")));
+        assert!(same_path(Path::new(r"\\?\C:\Users\alice\Pics"), Path::new(r"C:\USERS\ALICE\Pics\")));
         assert!(same_path(
             Path::new(r"\\?\UNC\server\share\dir"),
             Path::new(r"\\SERVER\Share\dir")

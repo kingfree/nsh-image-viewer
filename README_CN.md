@@ -246,7 +246,7 @@ last_copy_cut_dir: "D:\\Photos"
 | Rust ≥ 1.97（edition 2024 工作区） | `rustup target add x86_64-pc-windows-msvc` |
 | Visual Studio 2022「使用 C++ 的桌面开发」（MSVC v143 x64 + Windows SDK） | 供 Rust MSVC 链接与 vcpkg 使用；请使用 VS 2022，VS 2026 预览版可能缺少 x64 工具 |
 | NSH CLI 0.11.0 | `nsh --version` → `nsh 0.11.0`，需在 `PATH` 中 |
-| vcpkg 源码检出与 `vcpkg.exe` | 签出到 `vcpkg.json` 中的基线（`9818f30`）；`.cargo/config.toml` 默认路径 `C:/Users/mei/vcpkg`，可用 `VCPKG_ROOT` / `VCPKG_VISUAL_STUDIO_PATH` 覆盖 |
+| vcpkg 源码检出与 `vcpkg.exe` | 签出到 `vcpkg.json` 中的基线（`9818f30`）；用环境变量 `VCPKG_ROOT` 指向检出目录，最新 Visual Studio 缺少 x64 工具链时再设置 `VCPKG_VISUAL_STUDIO_PATH` |
 | Monkey's Audio SDK 13.27 | 解压 `https://monkeysaudio.com/files/MAC_1327_SDK.zip` 到 `3rdparty/monkey-sdk`（被 git 忽略；APE 播放需要） |
 | CMake、Ninja、NASM | 仅在缓存未命中、需从源码构建 vcpkg 端口时需要 |
 | Inno Setup 6 / `signtool.exe` | 可选，仅用于 [docs/PACKAGING.md](docs/PACKAGING.md) 的安装包与签名步骤 |
@@ -260,9 +260,10 @@ last_copy_cut_dir: "D:\\Photos"
 # 在仓库根目录执行（bash；PowerShell 请用对应语法设置环境变量）
 
 # 1. 本地解码库（vcpkg 清单模式，x64-windows-static，输出被 git 忽略）
-VCPKG_ROOT=C:/Users/mei/vcpkg \
-VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community' \
-/c/Users/mei/vcpkg/vcpkg.exe install --triplet x64-windows-static
+# 在 bash 中：
+export VCPKG_ROOT="$HOME/vcpkg"        # 改成你的 vcpkg 检出目录
+export VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community'   # 仅当默认 VS 缺少 x64 工具时
+"$VCPKG_ROOT/vcpkg.exe" install --triplet x64-windows-static
 
 # 2. Monkey's Audio SDK（APE 解码的构建期源码）
 mkdir -p 3rdparty && unzip MAC_1327_SDK.zip -d 3rdparty/monkey-sdk

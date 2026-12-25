@@ -46,7 +46,7 @@ workflow; verify locally with the commands below.
 
 - No new `egui` / `eframe` / `egui_wgpu` dependencies anywhere. wgpu types come from `nsh_gpu::wgpu` (wgpu 30).
 - NSH crates are 0.11.0. Never invent an NSH API: read the 0.11.0 sources under
-  `C:\Users\mei\AppData\Local\Temp\opencode\nsh-probe\crates\nsh-*-0.11.0\` (or `~/.cargo/registry/src`).
+  the resolved 0.11.0 crate sources under `~/.cargo/registry/src` (the `nsh-*` crates in `Cargo.lock`).
   GPU views only work when `nsh-platform-windows` has feature `shader` (already set in `app/Cargo.toml`).
 - New files start with `// SPDX-License-Identifier: GPL-3.0-only` and a one-line module doc.
   Upstream files keep their header; add a short `// nsh-image-viewer: <change>` note where adapted.
@@ -72,14 +72,13 @@ cargo test -p siv-render -p siv-ui -p siv-viewer -p siv-tree -p siv-extras -p si
 cargo test -p siv-core --tests   # format corpus + native dependency checks
 ```
 
-- vcpkg: root `C:\Users\mei\vcpkg` pinned at the baseline in `vcpkg.json` (currently `9818f30`);
-  tool from VS 2022 Community. `.cargo/config.toml [env]` passes `VCPKG_ROOT` and
-  `VCPKG_VISUAL_STUDIO_PATH` to cargo (defaults are this machine's paths; override for others).
-  For direct `vcpkg` shell calls export both yourself.
-- VS 2026 Community on this machine is incomplete (x86 only); always build with VS 2022 (default for cargo).
+- vcpkg: a git checkout pinned at the baseline in `vcpkg.json` (currently `9818f30`);
+  tool from VS 2022 Community. Export `VCPKG_ROOT` (and `VCPKG_VISUAL_STUDIO_PATH` when the newest
+  Visual Studio lacks the x64 toolset) before cargo/nsh commands.
+- Use VS 2022 (or any Visual Studio with the x64 C++ toolset) for cargo and vcpkg.
 - Before the first `cargo check -p siv-core` / `-p siv-viewer` / `nsh check` in a worktree, install the
   vcpkg manifest there (from the shared binary cache, ~25 s):
-  `VCPKG_ROOT=C:/Users/mei/vcpkg VCPKG_VISUAL_STUDIO_PATH='C:\Program Files\Microsoft Visual Studio\2022\Community' /c/Users/mei/vcpkg/vcpkg.exe install --triplet x64-windows-static`
+  `"$VCPKG_ROOT/vcpkg.exe" install --triplet x64-windows-static` (with `VCPKG_ROOT` exported)
   (run in the worktree root; creates `<worktree>/vcpkg_installed/`, git-ignored).
 - Monkey's Audio SDK: `libraries/monkey-sdk-sys` builds against `3rdparty/monkey-sdk` (upstream CI
   downloads `MAC_1327_SDK.zip` from monkeysaudio.com). Every worktree needs its own copy

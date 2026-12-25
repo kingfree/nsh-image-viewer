@@ -268,7 +268,7 @@ the running gallery unless noted):
 ## 6. Gallery harness, screenshots and verification
 
 The throwaway gallery lives outside the repo at
-`C:\Users\mei\AppData\Local\Temp\opencode\harness-ui` (own `Cargo.toml`, `nsh.json` with
+`%TEMP%\harness-ui` (own `Cargo.toml`, `nsh.json` with
 `"theme": "theme.json"` copied from `crates/siv-ui/src/theme.json`, `src/lib.rs` = `App`
 showing every control, variant, size and state, with top-bar scheme tabs, interactive
 dialogs, alert, settings panel with four tabs, context/dropdown menus, OSD/HUD mock canvas
