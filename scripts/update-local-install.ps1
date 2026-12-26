@@ -31,7 +31,23 @@ if (Test-Path -LiteralPath $staging) {
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src (Join-Path $InstallDir $name) -Force }
   }
   $srcNsh = Join-Path $staging 'nsh'
-  if (Test-Path -LiteralPath $srcNsh) { Copy-Item -LiteralPath $srcNsh (Join-Path $InstallDir 'nsh') -Recurse -Force }
+  if (Test-Path -LiteralPath $srcNsh) {
+    $dstNsh = Join-Path $InstallDir 'nsh'
+    New-Item -ItemType Directory -Force -Path $dstNsh | Out-Null
+    # Sync contents file by file: Copy-Item -Recurse onto an existing directory
+    # would nest the source folder inside it (nsh/nsh).
+    function Sync-Dir([string]$src, [string]$dst) {
+      New-Item -ItemType Directory -Force -Path $dst | Out-Null
+      Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
+        $target = Join-Path $dst $_.Name
+        if ($_.PSIsContainer) { Sync-Dir $_.FullName $target }
+        else { Copy-Item -LiteralPath $_.FullName -Destination $target -Force }
+      }
+    }
+    Sync-Dir $srcNsh $dstNsh
+    $nested = Join-Path $dstNsh 'nsh'
+    if (Test-Path -LiteralPath $nested) { Remove-Item -LiteralPath $nested -Recurse -Force }
+  }
   $oldCn = Join-Path $InstallDir 'README_CN.md'
   if (Test-Path -LiteralPath $oldCn) { Remove-Item -LiteralPath $oldCn -Force }
 }
