@@ -154,7 +154,7 @@ fn window_control_button(
         })
         .child(
             text(glyph)
-                .text_xs()
+                .text_base()
                 .text_color(move || tokens().foreground)
                 .select_none(),
         )

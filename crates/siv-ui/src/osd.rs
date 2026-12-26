@@ -194,7 +194,7 @@ pub fn hud(
                 .gap_2()
                 .child(
                     text("♪")
-                        .text_xs()
+                        .text_sm()
                         .text_color(move || tokens().accent_2)
                         .select_none(),
                 )

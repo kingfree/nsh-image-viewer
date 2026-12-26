@@ -299,12 +299,12 @@ pub fn scroll_area() -> Scroll {
 pub fn icon(glyph: &'static str, size: IconSize) -> Text {
     let text = text(glyph).text_color(move || tokens().icon).select_none();
     match size {
-        IconSize::Small => text.text_xs(),
-        IconSize::Medium => text.text_base(),
+        IconSize::Small => text.text_sm(),
+        IconSize::Medium => text.text_lg(),
     }
 }
 
-/// Icon glyph size: 14 pt (sm) or 16 pt (md).
+/// Icon glyph size: 14 pt (sm) or 18 pt (md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IconSize {
     /// 14 pt, next to small controls.

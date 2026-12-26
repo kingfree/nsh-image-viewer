@@ -27,8 +27,8 @@ fn check_mark(selected: Prop<bool>) -> impl IntoElement {
         move || selected.get(),
         move || {
             text("✓")
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || tokens().primary)
                 .flex_shrink_0()
                 .select_none()

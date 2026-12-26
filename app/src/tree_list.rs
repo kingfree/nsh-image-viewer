@@ -1051,13 +1051,14 @@ fn image_row_view(state: AppState, entry: ImageEntry, index: usize, mode: ImageL
         ),
         ThumbDisplay::Badge(badge_text) => thumb_box.child(
             text(badge_text)
-                .text_xs()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || tokens().muted_foreground)
                 .select_none(),
         ),
         ThumbDisplay::Loading => thumb_box.child(
             text("…")
-                .text_xs()
+                .text_base()
                 .text_color(move || tokens().icon_muted)
                 .select_none(),
         ),

@@ -89,7 +89,7 @@ pub fn select(
         )
         .child(
             text("▾")
-                .text_xs()
+                .text_sm()
                 .text_color(move || tokens().muted_foreground)
                 .flex_shrink_0()
                 .select_none(),

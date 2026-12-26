@@ -240,9 +240,11 @@ pub fn icon_button(
     let t = text(move || glyph_p.get())
         .text_color(move || label_color(variant))
         .select_none();
+    // Function icons read better slightly larger than the label text of the
+    // same control size: 16 pt in the 24 pt button, 18 pt in the 30 pt one.
     let t = match size {
-        ControlSize::Small => t.text_xs(),
-        ControlSize::Medium => t.text_base(),
+        ControlSize::Small => t.text_base(),
+        ControlSize::Medium => t.text_lg(),
     };
     let hover_label = label;
     b.child(

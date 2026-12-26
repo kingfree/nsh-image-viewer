@@ -825,11 +825,11 @@ fn tree_row_view(state: AppState, row: TreeRow) -> impl IntoElement + 'static {
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .w(px(16.0))
+                .w(px(20.0))
                 .flex_shrink_0()
                 .child(
                     text(kind_glyph)
-                        .text_xs()
+                        .text_base()
                         .text_color(move || tokens().icon_muted)
                         .select_none(),
                 ),
@@ -852,7 +852,7 @@ fn tree_row_view(state: AppState, row: TreeRow) -> impl IntoElement + 'static {
 
     let mut column = view().flex_col().w_full().child(row_line);
     if let Some(second) = second {
-        let indent = 4.0 + depth as f32 * TREE_INDENT + TREE_GLYPH_LANE + 16.0 + 8.0;
+        let indent = 4.0 + depth as f32 * TREE_INDENT + TREE_GLYPH_LANE + 20.0 + 8.0;
         let line: AnyElement = match second {
             RowSecondLine::Loading => {
                 let s_loading = state.clone();
