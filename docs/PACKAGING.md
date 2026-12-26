@@ -56,7 +56,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1
 | `nsh-image-viewer-setup.exe` | Inno Setup 安装包（按用户安装到 `%LOCALAPPDATA%\Programs\nsh-image-viewer`） |
 | `latest.json` / `latest.json.sig` | 签名更新清单（应用更新只认这 2 个文件） |
 
-4.2.0 实测数据（最终 fat-LTO 包）：exe 61,556,224 B（无 `.debug_*` 段）、绿色 zip 32,255,368 B、版本化更新 zip 32,255,368 B、安装包 24,031,527 B；Rust description crate 约 50 秒，Windows runner fat-LTO 约 18 分 45 秒，Inno 安装包约 41 秒。
+4.3.0 实测数据（最终 fat-LTO 包）：exe 61,570,560 B（无 `.debug_*` 段）、绿色 zip 32,258,714 B、版本化更新 zip 32,258,714 B、安装包 24,027,359 B；Rust description crate 约 49 秒，Windows runner fat-LTO 约 8–19 分钟（随构建机缓存负载变化），Inno 安装包约 22–41 秒。
 
 ### 打包注意事项
 
